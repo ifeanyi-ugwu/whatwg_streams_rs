@@ -117,7 +117,9 @@ where
     ///
     /// On a default stream, dropping the future before it resolves loses nothing, so it can be raced
     /// in a `select!` or wrapped in a timeout: the next `read()` gets the chunk. With several reads
-    /// in flight, a chunk returned this way can arrive after a later one.
+    /// in flight, a chunk returned this way can arrive after a later one. If the stream has closed
+    /// in the meantime, the next `read()` still gets the chunk, even when another read in flight has
+    /// already returned `None`. [`cancel()`](Self::cancel) discards it.
     pub async fn read(&self) -> StreamResult<Option<T>> {
         PendingRead::begin(&self.0.command_tx)?.await
     }

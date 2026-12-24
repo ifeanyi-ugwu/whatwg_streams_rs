@@ -812,6 +812,25 @@ mod cancelled_reads {
     }
 
     #[test]
+    fn cancel_discards_an_unread_chunk_of_a_closed_stream() {
+        run(|| async {
+            for unread_first in [true, false] {
+                let stream = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+                let (_locked, reader) = stream.get_reader().unwrap();
+                let mut read = Some(Box::pin(reader.read()));
+                assert!(poll!(read.as_mut().unwrap()).is_pending());
+                assert_eq!(timeout(reader.closed()).await, Ok(()));
+                if unread_first {
+                    read = None;
+                }
+                assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+                drop(read);
+                assert_eq!(timeout(reader.read()).await, Ok(None), "{unread_first}");
+            }
+        });
+    }
+
+    #[test]
     fn an_abandoned_read_is_not_demand() {
         #[derive(Clone, Default)]
         struct Slow {

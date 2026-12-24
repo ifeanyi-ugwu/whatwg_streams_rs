@@ -272,6 +272,9 @@ where
     }
 
     fn cancel(&mut self, request: CancelRequest) {
+        // Even a closed stream can hold a chunk that an abandoned read gave back, or get one later.
+        self.cancelled = true;
+        self.clear_queue();
         // Spec ReadableStreamCancel: a closed stream resolves with undefined,
         // an errored stream rejects with the stored error — in both cases
         // without running the controller's cancel steps.
@@ -283,8 +286,6 @@ where
                 let _ = request.completion.send(Err(self.shared.stored_error()));
             }
             StreamState::Readable => {
-                self.cancelled = true;
-                self.clear_queue();
                 self.close();
                 self.cancel_request = Some(request);
                 self.source_call_guard = None;
