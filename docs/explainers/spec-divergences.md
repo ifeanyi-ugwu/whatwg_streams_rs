@@ -78,9 +78,9 @@ the abort and finalizes with the writable's **own** pending error (`error2`); ab
 `errored` one is a no-op, so the pipe falls back to the source error (`error1`).
 
 **Why this impl always gives `error1`:** the writable has only `Writable` / `Closed` / `Errored` — no
-transitional `erroring`. So `writer.ready()` returns `Err(error2)`, the pipe then cancels the errored
-source (`reader.cancel()` → `Err(error1)`), and `error1` surfaces in **both** columns: right for
-`errored`, wrong for `erroring`.
+transitional `erroring`. The pipe checks the source first, as the spec does, and aborts the
+destination with `error1`. Aborting a destination that has already failed is a no-op, so `error1`
+surfaces in **both** columns: right for `errored`, wrong for `erroring`.
 
 **Why it barely matters:** reaching the wrong cell needs a writable that errors *synchronously in
 `start()`* **and** an already-errored source piped in the same tick — piping one broken stream into
@@ -116,9 +116,9 @@ anything useful. The destination is already closed, so it bails immediately with
 closed writable stream"* — the same rule as `pipe_to_closed_dest_cancels_source_and_rejects`, with no
 exception carved out for "…but the source happened to be empty."
 
-**On determinism** (an audit worried this was luck): internally `pipe_to` runs a `select!` racing
-"source produced / is done" against "destination closed" — and here **both** are true at once. The
-fear was a coin flip: sometimes fulfil, sometimes reject. It is not — it rejects **every time**. So
+**On determinism** (an audit worried this was luck): "source is done" and "destination closed" are
+**both** true at once here. The fear was a coin flip: sometimes fulfil, sometimes reject. It is not —
+`pipe_to` checks for a closed destination before a closed source, so it rejects **every time**. So
 this is a fixed, predictable difference from WPT, not a race. That determinism is the whole point of
 the pinning test, `pipe_to_empty_source_into_closed_dest_rejects`.
 

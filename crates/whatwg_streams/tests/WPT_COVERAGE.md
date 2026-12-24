@@ -222,7 +222,9 @@ destination errors — and the read-ahead complement: a HWM > 1 destination is f
 so the pipe reads further chunks into the writable queue while the first write is still in
 flight (`pipe_to_reads_ahead_into_hwm_gt_1_destination`). The zero-HWM case surfaced a
 construction bug: backpressure was hardcoded off at init, so a fresh HWM-0 writable wrongly
-reported `ready`. The remaining tests overlap the covered backpressure behaviour.
+reported `ready`. A zero-HWM destination still hears that the source has closed or errored,
+because the pipe watches the source while it waits for room (`closed_source_reaches_hwm_zero_dest`,
+`errored_source_reaches_hwm_zero_dest` in `regress_c.rs`). The remaining tests overlap the covered backpressure behaviour.
 
 ### `piping/close-propagation-forward.any.js` + `error-propagation-forward.any.js`
 

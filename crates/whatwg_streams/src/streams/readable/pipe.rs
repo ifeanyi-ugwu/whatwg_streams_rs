@@ -7,10 +7,10 @@ use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, join, select},
+    future::{Either, join, poll_fn, select},
     stream::FuturesUnordered,
 };
-use std::{future::Future, pin::pin};
+use std::{future::Future, pin::pin, task::Poll};
 
 /// Why a pipe stopped moving chunks.
 enum End {
@@ -45,22 +45,61 @@ where
 
         let mut writes = FuturesUnordered::new();
         let transfer = async {
+            let mut source_closed = pin!(reader.closed().fuse());
+            let mut destination_closed = pin!(writer.closed().fuse());
+            let mut left_over = None;
             loop {
                 // A failed write also errors the destination, which is checked next.
                 while let Some(Some(_)) = writes.next().now_or_never() {}
 
-                if let Err(err) = writer.ready().await {
-                    return End::DestinationErrored(err);
+                // A destination may never have room, so both ends are watched while waiting for
+                // it. The order of the checks decides which end is reported when both are over.
+                let mut ready = pin!(writer.ready());
+                let end = poll_fn(|cx| {
+                    let source_is_closed = match source_closed.as_mut().poll(cx) {
+                        Poll::Ready(Err(err)) => {
+                            return Poll::Ready(Some(End::SourceErrored(err)));
+                        }
+                        closed => closed.is_ready(),
+                    };
+                    if let Poll::Ready(closed) = destination_closed.as_mut().poll(cx) {
+                        return Poll::Ready(Some(End::of_destination(closed)));
+                    }
+                    if source_is_closed {
+                        return Poll::Ready(Some(End::SourceClosed));
+                    }
+                    ready
+                        .as_mut()
+                        .poll(cx)
+                        .map(|ready| ready.err().map(End::DestinationErrored))
+                })
+                .await;
+                match end {
+                    None => {}
+                    // A closed source can still hold a chunk that an abandoned read gave back.
+                    // Such a chunk waits here for room like any other.
+                    Some(End::SourceClosed) => match reader.read().await {
+                        Ok(Some(chunk)) => {
+                            left_over = Some(chunk);
+                            continue;
+                        }
+                        Ok(None) => return End::SourceClosed,
+                        Err(err) => return End::SourceErrored(err),
+                    },
+                    Some(end) => return end,
                 }
 
-                // The destination can fail while the source has nothing to read.
-                let closed = pin!(writer.closed());
-                let read = pin!(reader.read());
-                let chunk = match select(closed, read).await {
-                    Either::Left((closed, _)) => return End::of_destination(closed),
-                    Either::Right((Ok(Some(chunk)), _)) => chunk,
-                    Either::Right((Ok(None), _)) => return End::SourceClosed,
-                    Either::Right((Err(err), _)) => return End::SourceErrored(err),
+                let chunk = match left_over.take() {
+                    Some(chunk) => chunk,
+                    None => {
+                        let read = pin!(reader.read());
+                        match select(destination_closed.as_mut(), read).await {
+                            Either::Left((closed, _)) => return End::of_destination(closed),
+                            Either::Right((Ok(Some(chunk)), _)) => chunk,
+                            Either::Right((Ok(None), _)) => return End::SourceClosed,
+                            Either::Right((Err(err), _)) => return End::SourceErrored(err),
+                        }
+                    }
                 };
                 // Not awaited yet: the spec fills the destination's queue ahead of the sink.
                 writes.push(writer.write(chunk));

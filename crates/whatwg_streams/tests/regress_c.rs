@@ -2,6 +2,7 @@
 
 mod support;
 
+use futures::poll;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -122,6 +123,113 @@ mod pipe {
             self.log.push(format!("abort {reason:?}"));
             Ok(())
         }
+    }
+
+    #[test]
+    fn closed_source_reaches_hwm_zero_dest() {
+        run(|| async {
+            let log = Log::default();
+            let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(spawn);
+            let dest = WritableStream::builder(GatedSink::new(&log, 0))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            assert_eq!(timeout(source.pipe_to(&dest, None)).await, Ok(()));
+            assert_eq!(log.events(), ["close"]);
+        });
+    }
+
+    #[test]
+    fn errored_source_reaches_hwm_zero_dest() {
+        run(|| async {
+            let log = Log::default();
+            let push = Push::default();
+            let source = ReadableStream::builder(push.clone()).spawn(spawn);
+            let dest = WritableStream::builder(GatedSink::new(&log, 0))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            let mut pipe = Box::pin(source.pipe_to(&dest, None));
+            assert!(poll!(&mut pipe).is_pending());
+            settle().await;
+
+            push.controller().error("boom".into()).unwrap();
+            assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
+            assert_eq!(log.events(), ["abort Some(\"boom\")"]);
+        });
+    }
+
+    // The spec applies the source's error before it looks at the destination.
+    #[test]
+    fn a_source_error_outranks_a_destination_error() {
+        struct Broken;
+        impl WritableSink<u32> for Broken {
+            async fn start(
+                &mut self,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                Err("destination".into())
+            }
+
+            async fn write(
+                &mut self,
+                _chunk: u32,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                Ok(())
+            }
+        }
+
+        run(|| async {
+            for prevent_cancel in [false, true] {
+                let push = Push::default();
+                let source = ReadableStream::builder(push.clone()).spawn(spawn);
+                let dest = WritableStream::builder(Broken).spawn(spawn);
+                settle().await;
+                push.controller().error("source".into()).unwrap();
+                settle().await;
+                let options = StreamPipeOptions {
+                    prevent_cancel,
+                    ..Default::default()
+                };
+                let result = timeout(source.pipe_to(&dest, Some(options))).await;
+                assert_eq!(outcome(result), Err("source".into()), "{prevent_cancel}");
+            }
+        });
+    }
+
+    // Two reads that got their chunks and were then dropped give them back to a stream that has
+    // closed in the meantime. Its `closed()` has resolved, but it is not empty.
+    #[test]
+    fn chunks_given_back_to_a_closed_source_are_piped() {
+        run(|| async {
+            let source = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+            let (_locked, reader) = source.get_reader().unwrap();
+            {
+                let mut first = Box::pin(reader.read());
+                let mut second = Box::pin(reader.read());
+                let mut end = Box::pin(reader.read());
+                assert!(poll!(&mut first).is_pending());
+                assert!(poll!(&mut second).is_pending());
+                assert!(poll!(&mut end).is_pending());
+                settle().await;
+                drop(second);
+                drop(first);
+            }
+            assert_eq!(timeout(reader.closed()).await, Ok(()));
+
+            let log = Log::default();
+            let sink = GatedSink::new(&log, 0);
+            let writes = sink.writes.clone();
+            let dest = WritableStream::builder(sink).spawn(spawn);
+            let source = reader.release_lock();
+            let mut pipe = Box::pin(source.pipe_to(&dest, None));
+            for _ in 0..8 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            writes.add_permits(2);
+            assert_eq!(timeout(pipe).await, Ok(()));
+            assert_eq!(log.events(), ["write 1", "write 2", "close"]);
+        });
     }
 
     /// Pipes three chunks into a destination that has room for them all and has written none,
