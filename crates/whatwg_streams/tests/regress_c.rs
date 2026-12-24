@@ -396,6 +396,22 @@ mod pipe {
         });
     }
 
+    // The spec would write the second chunk before it aborts the destination.
+    #[test]
+    fn a_signal_rejects_queued_writes_at_once() {
+        run(|| async {
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let (result, events) =
+                stop_during_first_write(options, |_| controller.abort(None)).await;
+            assert_eq!(result, outcome(Err(StreamError::Aborted(None))));
+            assert_eq!(events, ["write 1", "returned"]);
+        });
+    }
+
     #[test]
     fn a_signal_with_prevent_abort_waits_for_writes() {
         run(|| async {

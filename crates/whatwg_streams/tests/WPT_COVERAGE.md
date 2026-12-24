@@ -482,6 +482,8 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
 - **`piping` with `preventClose` rejects when a write fails after the source has closed.** The spec
   fulfils. Pinned by `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+- **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
+  read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came

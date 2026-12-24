@@ -167,3 +167,22 @@ rejects. If it fails a moment after, the pipe fulfils although the chunk was los
 
 **Verdict:** `Ok` from `pipe_to` means that the destination took every chunk. Pinned by
 `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+
+## 6. Piping: an abort signal does not wait for queued writes
+
+A pipe reads ahead until the destination's queue is full. **When the signal fires, what happens to the
+chunks in that queue?**
+
+| | queued chunks | `sink.abort()` runs |
+| --- | --- | --- |
+| Spec | all written first | after the last of them |
+| This impl | rejected with `Aborted` | after the write already in the sink, if there is one |
+
+The spec's "shutdown with an action" waits until every chunk that was read has been written, and only
+then performs the action, here cancelling the source and aborting the destination. With a slow sink
+and a long queue, that keeps a stopped pipe working for as long as the queue lasts.
+
+**Verdict:** a signal means "stop now", and `WritableStream::abort` rejects queued writes in the same
+way. With `prevent_abort` the destination stays open, so its queued chunks are still written and the
+pipe waits for them. The source is cancelled at once in both cases. Pinned by
+`a_signal_rejects_queued_writes_at_once` and `a_signal_with_prevent_abort_waits_for_writes`.
