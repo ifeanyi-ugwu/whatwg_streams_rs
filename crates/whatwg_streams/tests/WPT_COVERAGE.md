@@ -365,20 +365,18 @@ also covered by `cancel_that_throws_rejects_readable_cancel` / `abort_that_throw
 
 ## Byte streams (`readable-byte-streams/`)
 
-The Rust byte API is deliberately abstracted: a source implements
-`pull(&mut self, controller, buffer: &mut [u8]) -> usize` — fill the provided buffer,
-return bytes written — plus `controller.enqueue(Vec<u8>)` / `close()` / `error()` /
-`desired_size()`. The reader side is `reader.read() -> Option<Vec<u8>>` (default) and
-`byob.read(&mut [u8]) -> usize` (BYOB).
+A source implements `pull(&mut self, controller)` and calls `controller.enqueue(impl Into<Bytes>)`,
+`close()`, `error()` and `desired_size()`, or fills a waiting read's own buffer through
+`byob_request()` and `respond(n)`. The reader side is `reader.read() -> Option<Bytes>` (default),
+`byob.read(&mut [u8]) -> usize` and `byob.read_owned(BytesMut) -> (BytesMut, usize)` (BYOB).
 
-This collapses the spec's BYOBRequest machinery. There is no `byobRequest`,
-`respond()`, `respondWithNewView()`, or `autoAllocateChunkSize`, and no
+There is no `respondWithNewView()` or `autoAllocateChunkSize`, and no
 `ArrayBuffer`/`TypedArray` object model. So the large majority of
 `general.any.js` (85), and all of `bad-buffers-and-views`,
 `enqueue-with-detached-buffer`, `non-transferable-buffers`, `respond-after-enqueue`, and
 `construct-byob-request`, have no Rust API surface — they test buffer detaching,
 transferable buffers, view element types (`Uint16Array`/`Uint32Array`),
-`respond`/`respondWithNewView` ordering, and direct BYOBReader construction.
+`respondWithNewView`, invalidated requests, and direct BYOBReader construction.
 
 Covered behaviours (existing suite plus additions): default and BYOB reads, EOF,
 cancel with reason, start/pull rejection erroring reads, reader-lock exclusivity, a
@@ -414,7 +412,7 @@ Both branches drain the full content independently (each owns its `Vec<u8>`), ca
 keeps the other live, and canceling both fires the source's `cancel()` exactly once —
 covered by the byte-tee tests plus the generic tee suite in `readable/tee.rs` (the
 coordinator is shared between default and byte tee; it enqueues directly into each
-branch's controller, and a branch's parked read is served by the byte task's serve gate).
+branch's controller, which serves a parked read at once).
 
 This was previously a divergence (byte tee yielded *default* branches). It is now
 implemented: `tee()` stays universal, and the `TeeBuilder` terminal methods are split by
@@ -471,35 +469,28 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   `pipe_to_closed_dest_cancels_source_and_rejects`, and *deterministic* (not `select!`-ordering luck).
   Pinned by `pipe_to_empty_source_into_closed_dest_rejects`.
 
-Previously divergent, now fixed: **a push-model byte source stranded a default reader.** A source
-whose `pull()` produces nothing and that `enqueue`s later, out of band, from another task (a captured
-controller clone) left a *default* reader's `read()` hanging when the read parked before the push
-arrived: `enqueue_bytes` woke `read_wakers` (which BYOB / `AsyncRead` readers register by polling the
-state directly) but not the byte task, so a read parked in the task's `pending_reads` was never
-served. `enqueue`/`close`/`error` now also ring the byte task's serve gate (`notify_serve` /
-`poll_serve_needed`), and the task drains `pending_reads` from the current buffer / terminal state via
-a third `select!` branch — data, EOF, or error reaches a parked read whether the source produces
-inside or outside a pull. BYOB/`AsyncRead` readers and pull-model sources were always fine; the bad
-ordering (read-before-push) is the common one for a push source. Pinned by
-`push_model_default_reader_is_served` and `push_model_default_reader_gets_eof_on_out_of_band_close`;
-full walk-through in `docs/explainers/byte-read-delivery.md`. (The serve gate also serves the `tee`
-byte branches, so a byte branch's `pull()` is a plain coordinator signal — the same as a
-default-stream tee branch — with no special handshake.)
+**A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
+`enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
+from. The same goes for an out-of-band `close` or `error`. Pinned by
+`push_model_default_reader_is_served` and `push_model_default_reader_gets_eof_on_out_of_band_close`.
+See `docs/explainers/byte-read-delivery.md`.
 
-Previously divergent, now fixed: **byte stream pull gate re-fired a progress-less `pull()`.** The
-spec gates both controllers through `CallPullIfNeeded` with `[[pulling]]`/`[[pullAgain]]` —
-edge-triggered: after a pull resolves it re-pulls only if an enqueue/read happened *during* the pull.
-The default task implements this faithfully (`needs_pull` is `[[pullAgain]]`, armed on
-start/enqueue/read). The byte task instead re-armed on pull completion whenever `buffer < hwm`
-(`maybe_trigger_pull` in `mark_pull_completed`) — level-triggered — so a `pull()` that returned
-`Ok(())` without enqueuing and without awaiting re-pulled in a tight loop with no yield point,
-starving a current-thread runtime hard enough to strand the read's own completion. That includes the
-default no-op `pull()`, so the "seed in `start()`, omit `pull()`" pattern the `ReadableByteSource::pull`
-doc suggests could hang. In the byte task's inline `pull().await` an enqueue (buffer growth) is the
-only event that can occur during a pull, so buffer growth *is* the `[[pullAgain]]` edge:
-`mark_pull_completed` now re-arms only when the pull made progress (or a BYOB pull-into is still
-outstanding), never on `desiredSize` alone. Pinned by
-`byte_pull_gate_does_not_spin_on_progressless_pull`.
+**Byte stream pull gate.** `CallPullIfNeeded` is edge-triggered in both controllers: a pull that
+produces nothing is not repeated until a read or an enqueue asks again. A waiting read counts as demand
+at any high-water mark. Pinned by `byte_pull_gate_does_not_spin_on_progressless_pull`,
+`read_owned_on_idle_source_pulls_once`, `dropped_byob_request_does_not_spin` and
+`byte_read_at_hwm_zero`.
+
+**Byte stream `closeRequested`.** After `close()` with bytes queued, the stream stays readable until
+they are drained: `closed()` waits, and `error()` and `cancel()` still apply
+(`byte_closed_waits_for_drain`, `byte_first_error_wins`,
+`byte_cancel_while_closing_calls_source_cancel`).
+
+**`respond()`.** `respond(0)` on an open stream and an over-long count are errors that leave the read
+waiting, and `respond(0)` is the only valid response after `close()` (`respond_zero_is_an_error`,
+`respond_zero_after_close_is_eof`). One difference: the spec invalidates a `byobRequest` when
+the source enqueues, and `respond()` then throws. Here the source keeps the buffer, `respond()`
+succeeds, and the enqueued bytes follow (`enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`).
 
 Previously divergent, now fixed: **readable `tee` exact pull count under backpressure.** The tee
 over-read by one because `should_pull` counted a per-branch *channel backlog* decremented when a

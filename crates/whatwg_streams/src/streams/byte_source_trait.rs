@@ -1,6 +1,12 @@
 use super::{readable::ReadableByteStreamController, shared::StreamResult};
 use crate::platform::MaybeSend;
 
+/// Where a byte stream's bytes come from.
+///
+/// The source is dropped without a call to [`cancel`](Self::cancel) when the reader and every
+/// stream handle are gone, even if `start` or `pull` is still running. It is also dropped once the
+/// stream has closed or errored and no call is running. Put cleanup that must always happen in
+/// `Drop`.
 pub trait ReadableByteSource: MaybeSend + 'static {
     fn start(
         &mut self,
@@ -10,6 +16,10 @@ pub trait ReadableByteSource: MaybeSend + 'static {
     }
 
     /// Produce bytes into the stream.
+    ///
+    /// Called while a read is waiting, or while the queue is below the high-water mark. A call that
+    /// produces nothing is not repeated until there is another read or an enqueue, so a source that
+    /// has nothing yet should either wait here or enqueue later through a clone of the controller.
     ///
     /// Optional (spec: a source with no `pull` gets a no-op pull algorithm) — implement it for the
     /// usual pull-driven source; omit it for one that enqueues everything in `start()` or pushes
@@ -27,6 +37,8 @@ pub trait ReadableByteSource: MaybeSend + 'static {
         async { Ok(()) }
     }
 
+    /// Called when the consumer cancels the stream, unless it has already closed or errored. A
+    /// `start` or `pull` still in flight is dropped first, at whatever `.await` it had reached.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,

@@ -88,6 +88,11 @@ where
         }
     }
 
+    /// Sets the high-water mark, in bytes. A byte stream always counts bytes, and does not call
+    /// the strategy's `size()`.
+    ///
+    /// At 0 the source is pulled only while a read is waiting. Above that, the stream pulls ahead of
+    /// its reads from `start()` on, until that many bytes are queued.
     pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + 'static>(mut self, s: S) -> Self {
         self.strategy = Box::new(s);
         self
