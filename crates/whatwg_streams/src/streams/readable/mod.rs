@@ -102,6 +102,8 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
         async { Ok(()) }
     }
 
+    /// Called when the consumer cancels the stream. A `start` or `pull` still in flight is dropped
+    /// first, at whatever `.await` it had reached.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,

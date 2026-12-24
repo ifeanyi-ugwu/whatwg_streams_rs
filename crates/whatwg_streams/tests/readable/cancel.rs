@@ -136,10 +136,8 @@ async fn stream_cancel_on_locked_stream_rejects() {
 
 // "ReadableStream: cancel() while pull() is in flight calls source.cancel() with the reason"
 //
-// pull_with_cancel uses select! so when the cancel signal fires, the pull future
-// is dropped (releasing the &mut source borrow) and source is returned to the
-// task. The task then calls source.cancel() normally — fully spec-compliant,
-// no API change to ReadableSource required.
+// Cancelling drops the pull future, which releases its &mut borrow of the source. The task then
+// calls source.cancel() normally.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn cancel_while_pull_in_flight_calls_source_cancel() {

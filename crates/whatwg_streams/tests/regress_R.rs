@@ -4,9 +4,12 @@
 mod support;
 
 use futures::poll;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering::SeqCst},
+use std::{
+    future::pending,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
@@ -284,6 +287,82 @@ mod controller_order {
                 .await;
                 assert_eq!(read, Ok(None), "in_start: {in_start}");
                 assert_eq!(closed, Ok(()));
+            }
+        });
+    }
+}
+
+mod cancel {
+    use super::*;
+
+    #[test]
+    fn cancel_resolves_pending_reads_as_done() {
+        run(|| async {
+            let stream = ReadableStream::builder(Push::default()).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let (first, second, cancelled) = timeout(async {
+                futures::join!(reader.read(), reader.read(), reader.cancel(None))
+            })
+            .await;
+            assert_eq!(first, Ok(None));
+            assert_eq!(second, Ok(None));
+            assert_eq!(cancelled, Ok(()));
+        });
+    }
+
+    #[derive(Clone, Default)]
+    struct Stuck {
+        in_start: bool,
+        fail: Arc<Notify>,
+        cancels: Arc<AtomicUsize>,
+    }
+
+    impl ReadableSource<u32> for Stuck {
+        async fn start(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+            if self.in_start {
+                pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+            self.fail.notified().await;
+            Err("pull failed".into())
+        }
+
+        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+            self.cancels.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancel_does_not_wait_for_start() {
+        run(|| async {
+            let source = Stuck {
+                in_start: true,
+                ..Stuck::default()
+            };
+            let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+            settle().await;
+            assert_eq!(timeout(stream.cancel(None)).await, Ok(()));
+            assert_eq!(source.cancels.load(SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn cancel_wins_over_a_pull_failing_at_the_same_time() {
+        run(|| async {
+            for _ in 0..50 {
+                let source = Stuck::default();
+                let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+                let (_locked, reader) = stream.get_reader().unwrap();
+                settle().await;
+                source.fail.notify_one();
+                assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+                assert_eq!(source.cancels.load(SeqCst), 1);
+                assert_eq!(timeout(reader.closed()).await, Ok(()));
+                assert_eq!(timeout(reader.read()).await, Ok(None));
             }
         });
     }

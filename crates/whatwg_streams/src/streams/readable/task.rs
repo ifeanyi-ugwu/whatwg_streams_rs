@@ -6,7 +6,7 @@ use crate::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
 use crate::streams::shared::StreamResult;
 use futures::{
     channel::{mpsc::UnboundedReceiver, oneshot},
-    future::{FutureExt, poll_fn},
+    future::{Either, poll_fn, select},
     pin_mut,
     stream::StreamExt,
 };
@@ -30,16 +30,15 @@ struct CancelRequest {
 ///
 /// Returning on cancel drops the source's future, which gives up its borrow of the source. That is
 /// what lets the task call `source.cancel()` without waiting for a stuck `start()` or `pull()`.
+/// Cancellation is checked first, so a call that fails at the same moment cannot win.
 async fn unless_cancelled(
     call: impl Future<Output = StreamResult<()>>,
     cancel: oneshot::Receiver<()>,
 ) -> StreamResult<()> {
-    let call = call.fuse();
-    let mut cancel = cancel.fuse();
     pin_mut!(call);
-    futures::select! {
-        result = call => result,
-        _ = cancel => Ok(()),
+    match select(cancel, call).await {
+        Either::Left(_) => Ok(()),
+        Either::Right((result, _)) => result,
     }
 }
 
@@ -226,9 +225,6 @@ where
             }
             StreamState::Readable => {
                 self.clear_queue();
-                for completion in self.pending_reads.drain(..) {
-                    let _ = completion.send(Err(StreamError::Canceled));
-                }
                 self.close();
                 self.cancel_request = Some(request);
                 self.source_call_guard = None;
