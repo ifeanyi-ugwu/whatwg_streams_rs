@@ -22,3 +22,20 @@ pin-project = "1.1.10"
 #tokio = "1.44.2"
 tokio = { version = "1.44.2", features = ['full'] }
 tokio_localset_test = { git = "https://github.com/ifeanyi-ugwu/tokio_localset_test.git", rev = "7fa973b8da300ea8ebbb6ff90f59ef760fcf9bfc" }
+
+# The examples spawn onto the multi-threaded tokio runtime.
+[[example]]
+name = "piping"
+required-features = ["send"]
+
+[[example]]
+name = "readable_source"
+required-features = ["send"]
+
+[[example]]
+name = "transform"
+required-features = ["send"]
+
+[[example]]
+name = "writable_sink"
+required-features = ["send"]

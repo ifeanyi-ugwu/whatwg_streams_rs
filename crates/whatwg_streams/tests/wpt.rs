@@ -1,3 +1,6 @@
+// Every test here drives its stream on `tokio::spawn`, which needs `Send` futures.
+#![cfg(feature = "send")]
+
 /// Integration test suite mirroring the WHATWG Streams Web Platform Tests (WPT).
 ///
 /// # WPT reference
