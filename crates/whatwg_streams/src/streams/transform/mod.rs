@@ -101,19 +101,21 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         )
     }
 
-    /// Get the readable side
+    /// Takes the readable side and drops the writable side, which nothing can then write to.
+    #[deprecated(note = "drops the writable side; use `split()` to get both")]
     pub fn readable(
         self,
     ) -> ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked> {
         self.readable
     }
 
-    /// Get the writable side  
+    /// Takes the writable side and drops the readable side, which makes every write fail.
+    #[deprecated(note = "drops the readable side; use `split()` to get both")]
     pub fn writable(self) -> WritableStream<I, TransformWritableSink<I>, Unlocked> {
         self.writable
     }
 
-    /// Split into both sides
+    /// Split into both sides. Keep both: dropping one errors the other.
     #[allow(clippy::type_complexity)]
     pub fn split(
         self,
