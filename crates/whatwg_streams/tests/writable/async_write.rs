@@ -28,7 +28,13 @@ async fn async_write_all_delivers_bytes() {
     stream.flush().await.unwrap();
     stream.close().await.unwrap();
 
-    let written: Vec<u8> = collected.lock().unwrap().iter().flatten().cloned().collect();
+    let written: Vec<u8> = collected
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     assert_eq!(written, b"hello world");
 }
 
@@ -49,7 +55,10 @@ async fn async_write_returns_byte_count() {
         .spawn(tokio::spawn);
 
     let n = stream.write(b"test data").await.unwrap();
-    assert_eq!(n, 9, "write() should report the number of bytes in the slice");
+    assert_eq!(
+        n, 9,
+        "write() should report the number of bytes in the slice"
+    );
 }
 
 // "AsyncWrite: writing an empty slice is a no-op"
@@ -96,7 +105,13 @@ async fn async_write_multiple_writes_in_order() {
     stream.flush().await.unwrap();
     stream.close().await.unwrap();
 
-    let written: Vec<u8> = collected.lock().unwrap().iter().flatten().cloned().collect();
+    let written: Vec<u8> = collected
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     assert_eq!(written, b"foobarbaz");
 }
 
@@ -119,26 +134,36 @@ async fn async_write_flush_waits_for_writes() {
     stream.write_all(b"abc").await.unwrap();
     stream.flush().await.unwrap();
 
-    let written: Vec<u8> = collected.lock().unwrap().iter().flatten().cloned().collect();
-    assert_eq!(written, b"abc", "flush() must ensure prior writes reached the sink");
+    let written: Vec<u8> = collected
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(
+        written, b"abc",
+        "flush() must ensure prior writes reached the sink"
+    );
 }
 
 // "AsyncWrite: poll_close closes the underlying stream"
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn async_write_close_closes_stream() {
-    use futures::AsyncWriteExt;
-
     let closed = std::sync::Arc::new(std::sync::Mutex::new(false));
     let sink = CollectSink::<Vec<u8>> {
         collected: Default::default(),
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
     stream.close().await.unwrap();
-    assert!(*closed.lock().unwrap(), "AsyncWrite::close() should call sink.close()");
+    assert!(
+        *closed.lock().unwrap(),
+        "AsyncWrite::close() should call sink.close()"
+    );
 }
 
 // "AsyncWrite: write() after close() returns an error"
@@ -165,7 +190,7 @@ async fn async_write_after_close_errors() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn async_write_copy_buf_works() {
-    use futures::{AsyncWriteExt, io::Cursor};
+    use futures::io::Cursor;
 
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let sink = CollectSink {
@@ -181,6 +206,12 @@ async fn async_write_copy_buf_works() {
     futures::io::copy_buf(&mut src, &mut stream).await.unwrap();
     stream.close().await.unwrap();
 
-    let written: Vec<u8> = collected.lock().unwrap().iter().flatten().cloned().collect();
+    let written: Vec<u8> = collected
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     assert_eq!(written, b"copy source data");
 }

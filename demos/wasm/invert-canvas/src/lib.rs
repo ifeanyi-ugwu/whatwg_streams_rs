@@ -1,6 +1,6 @@
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 use whatwg_streams::{
@@ -35,8 +35,12 @@ pub async fn run_invert_demo(canvas_id: &str) {
         .unwrap()
         .dyn_into()
         .unwrap();
-    let ctx: CanvasRenderingContext2d =
-        canvas.get_context("2d").unwrap().unwrap().dyn_into().unwrap();
+    let ctx: CanvasRenderingContext2d = canvas
+        .get_context("2d")
+        .unwrap()
+        .unwrap()
+        .dyn_into()
+        .unwrap();
 
     let image_data = ctx
         .get_image_data(0.0, 0.0, canvas.width().into(), canvas.height().into())

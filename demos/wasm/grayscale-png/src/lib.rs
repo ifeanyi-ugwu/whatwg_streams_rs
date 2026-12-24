@@ -1,6 +1,6 @@
 use png::Decoder;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 use whatwg_streams::{
@@ -59,9 +59,8 @@ pub fn grayscale_png_stream_wasm(canvas_id: &str, png_bytes: Vec<u8>) {
 
         while let Ok(Some(chunk)) = reader.read().await {
             let clamped = Clamped(chunk.as_slice());
-            let img =
-                ImageData::new_with_u8_clamped_array_and_sh(clamped, info.width, info.height)
-                    .unwrap();
+            let img = ImageData::new_with_u8_clamped_array_and_sh(clamped, info.width, info.height)
+                .unwrap();
             ctx.put_image_data(&img, 0.0, 0.0).unwrap();
         }
     });

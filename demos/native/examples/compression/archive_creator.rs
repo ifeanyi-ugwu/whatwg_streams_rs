@@ -11,9 +11,7 @@ use flate2::{Compression, write::GzEncoder};
 use std::fs::File as StdFile;
 use std::io::Write;
 use tar::{Builder, Header};
-use whatwg_streams::{
-    StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
-};
+use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
 
 /// Gzips each written chunk straight into a file.
 pub struct TarGzWriter {

@@ -127,6 +127,9 @@ async fn main() {
     let content = tokio::fs::read_to_string(output_path)
         .await
         .expect("read back output");
-    println!("wrote {} ERROR lines to {output_path}:", content.lines().count());
+    println!(
+        "wrote {} ERROR lines to {output_path}:",
+        content.lines().count()
+    );
     print!("{content}");
 }

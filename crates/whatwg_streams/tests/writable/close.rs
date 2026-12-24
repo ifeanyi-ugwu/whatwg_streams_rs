@@ -1,7 +1,10 @@
 // WPT: streams/writable-streams/close.any.js
 
-use crate::helpers::{CollectSink, LifecycleSink, SlowSink};
-use whatwg_streams::{CountQueuingStrategy, StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
+use crate::helpers::{CollectSink, LifecycleSink};
+use whatwg_streams::{
+    CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
+    WritableStreamDefaultController,
+};
 
 // "Closing a WritableStream calls close() on the underlying sink"
 #[cfg(feature = "send")]
@@ -79,8 +82,16 @@ async fn close_on_already_closed_stream_rejects() {
 async fn close_on_errored_stream_rejects() {
     struct FailCloseSink;
     impl WritableSink<u32> for FailCloseSink {
-        async fn write(&mut self, _c: u32, _: &mut WritableStreamDefaultController) -> StreamResult<()> { Ok(()) }
-        async fn close(self) -> StreamResult<()> { Err("close failed".into()) }
+        async fn write(
+            &mut self,
+            _c: u32,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+        async fn close(self) -> StreamResult<()> {
+            Err("close failed".into())
+        }
     }
 
     let stream = WritableStream::builder(FailCloseSink).spawn(tokio::spawn);
@@ -88,7 +99,10 @@ async fn close_on_errored_stream_rejects() {
     // Drive stream into errored state via a failed close
     let _ = writer.close().await;
     // Any subsequent close must also reject
-    assert!(writer.close().await.is_err(), "close() on errored stream must reject");
+    assert!(
+        writer.close().await.is_err(),
+        "close() on errored stream must reject"
+    );
 }
 
 // "a second close() while one is already in flight should reject"
@@ -100,9 +114,17 @@ async fn concurrent_close_calls_second_rejects() {
     let unblock = Arc::new(tokio::sync::Notify::new());
     let unblock2 = unblock.clone();
 
-    struct SlowCloseSink { unblock: Arc<tokio::sync::Notify> }
+    struct SlowCloseSink {
+        unblock: Arc<tokio::sync::Notify>,
+    }
     impl WritableSink<u32> for SlowCloseSink {
-        async fn write(&mut self, _c: u32, _: &mut WritableStreamDefaultController) -> StreamResult<()> { Ok(()) }
+        async fn write(
+            &mut self,
+            _c: u32,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
         async fn close(self) -> StreamResult<()> {
             self.unblock.notified().await;
             Ok(())
@@ -118,7 +140,10 @@ async fn concurrent_close_calls_second_rejects() {
     // Second close while first is still in flight
     let close2_result = w.close().await;
     // Second must reject
-    assert!(close2_result.is_err(), "second concurrent close() must reject");
+    assert!(
+        close2_result.is_err(),
+        "second concurrent close() must reject"
+    );
     // Unblock and let first complete
     unblock.notify_one();
     close1.await.unwrap().unwrap();
@@ -140,7 +165,10 @@ async fn ready_is_fulfilled_when_close_is_called() {
     writer.close().await.unwrap();
     // ready() should still be fulfilled (or stream is now closed — not pending)
     let ready_result = writer.ready().now_or_never();
-    assert!(ready_result.is_some(), "ready() must not be Pending after close()");
+    assert!(
+        ready_result.is_some(),
+        "ready() must not be Pending after close()"
+    );
 }
 
 // "close() should not reject until no sink methods are in flight"
@@ -158,9 +186,17 @@ async fn abort_during_pending_close_resolves() {
     let unblock = Arc::new(tokio::sync::Notify::new());
     let unblock2 = unblock.clone();
 
-    struct SlowCloseSink { unblock: Arc<tokio::sync::Notify> }
+    struct SlowCloseSink {
+        unblock: Arc<tokio::sync::Notify>,
+    }
     impl WritableSink<u32> for SlowCloseSink {
-        async fn write(&mut self, _c: u32, _: &mut WritableStreamDefaultController) -> StreamResult<()> { Ok(()) }
+        async fn write(
+            &mut self,
+            _c: u32,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
         async fn close(self) -> StreamResult<()> {
             self.unblock.notified().await;
             Ok(())
@@ -238,14 +274,14 @@ async fn controller_error_during_close_is_discarded() {
     }
 
     let ctrl = Arc::new(Mutex::new(None));
-    let stream = WritableStream::builder(ErrorOnCloseSink { ctrl: ctrl.clone() }).spawn(tokio::spawn);
+    let stream =
+        WritableStream::builder(ErrorOnCloseSink { ctrl: ctrl.clone() }).spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
 
     writer.close().await.expect("close() must resolve");
-    writer
-        .closed()
-        .await
-        .expect("closed() must resolve — an error raised during close is discarded once close succeeds");
+    writer.closed().await.expect(
+        "closed() must resolve — an error raised during close is discarded once close succeeds",
+    );
 }
 
 // WPT: close.any.js — "when sink calls error asynchronously while sink close is in-flight, the
@@ -308,5 +344,7 @@ async fn controller_error_during_inflight_close_is_discarded() {
     // Let the close complete: it wins, discarding the error.
     resolve_close.notify_one();
     close_fut.await.unwrap().expect("close() must resolve");
-    w.closed().await.expect("closed() must resolve — the mid-close error is discarded");
+    w.closed()
+        .await
+        .expect("closed() must resolve — the mid-close error is discarded");
 }

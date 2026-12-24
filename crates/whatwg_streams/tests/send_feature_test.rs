@@ -1,45 +1,31 @@
-/// Test that send feature works with tokio::spawn (requires Send)
-/// This test will FAIL to compile if LocalBoxFuture breaks Send requirements
+//! Each feature's builder accepts that feature's own spawn function. Under `send`,
+//! `support::spawn` requires a `Send` future, and a stream task that lost `Send` would not
+//! compile here.
 
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn test_send_feature_with_tokio_spawn() {
-    use whatwg_streams::ReadableStream;
+mod support;
 
-    // tokio::spawn requires Send, so if LocalBoxFuture breaks Send, this won't compile
-    let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(tokio::spawn); // This requires Send!
+use whatwg_streams::ReadableStream;
 
-    let (_, mut reader) = stream.get_reader().unwrap();
+async fn reads_every_chunk() {
+    let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(support::spawn);
+    let (_, reader) = stream.get_reader().unwrap();
 
     let mut result = Vec::new();
-    while let Some(val) = reader.read().await.unwrap() {
+    while let Some(val) = support::timeout(reader.read()).await.unwrap() {
         result.push(val);
     }
 
     assert_eq!(result, vec![1, 2, 3]);
 }
 
+#[cfg(feature = "send")]
+#[test]
+fn test_send_feature_with_tokio_spawn() {
+    support::run(reads_every_chunk);
+}
+
 #[cfg(feature = "local")]
-#[tokio::test]
-async fn test_local_feature_with_spawn_local() {
-    use tokio::task::LocalSet;
-    use whatwg_streams::ReadableStream;
-
-    let local = LocalSet::new();
-
-    local
-        .run_until(async {
-            // spawn_local does NOT require Send
-            let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(tokio::task::spawn_local);
-
-            let (_, mut reader) = stream.get_reader().unwrap();
-
-            let mut result = Vec::new();
-            while let Some(val) = reader.read().await.unwrap() {
-                result.push(val);
-            }
-
-            assert_eq!(result, vec![1, 2, 3]);
-        })
-        .await;
+#[test]
+fn test_local_feature_with_spawn_local() {
+    support::run(reads_every_chunk);
 }

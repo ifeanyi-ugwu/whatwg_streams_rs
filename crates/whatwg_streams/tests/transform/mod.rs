@@ -1,7 +1,8 @@
 // WPT: streams/transform-streams/
 
 use whatwg_streams::{
-    CountQueuingStrategy, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+    CountQueuingStrategy, StreamResult, TransformStream, TransformStreamDefaultController,
+    Transformer,
 };
 
 struct DoubleT;
@@ -207,7 +208,10 @@ async fn abort_writable_errors_readable() {
 
     // abort() itself resolves with Ok — it's the readable side that errors.
     let abort_result = writer.abort(Some("aborted".into())).await;
-    assert!(abort_result.is_ok(), "abort() must resolve per spec, got: {abort_result:?}");
+    assert!(
+        abort_result.is_ok(),
+        "abort() must resolve per spec, got: {abort_result:?}"
+    );
 
     // The readable side is now errored
     assert!(reader.read().await.is_err());
@@ -441,9 +445,11 @@ async fn controller_desired_size_reflects_readable_hwm() {
     }
 
     use whatwg_streams::CountQueuingStrategy;
-    let ts = TransformStream::builder(CapturingT { captured: captured2 })
-        .readable_strategy(CountQueuingStrategy::new(4))
-        .spawn(tokio::spawn);
+    let ts = TransformStream::builder(CapturingT {
+        captured: captured2,
+    })
+    .readable_strategy(CountQueuingStrategy::new(4))
+    .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, _reader) = readable.get_reader().unwrap();
@@ -480,14 +486,7 @@ async fn cancel_readable_errors_writable() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn cancel_readable_reason_propagates_to_writable() {
-    use std::sync::{Arc, Mutex};
-
-    let error_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let error_reason2 = error_reason.clone();
-
-    struct TrackingT {
-        error_reason: Arc<Mutex<Option<String>>>,
-    }
+    struct TrackingT;
 
     impl Transformer<u32, u32> for TrackingT {
         async fn transform(
@@ -499,10 +498,7 @@ async fn cancel_readable_reason_propagates_to_writable() {
         }
     }
 
-    let ts = TransformStream::builder(TrackingT {
-        error_reason: error_reason2,
-    })
-    .spawn(tokio::spawn);
+    let ts = TransformStream::builder(TrackingT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, reader) = readable.get_reader().unwrap();
@@ -516,7 +512,6 @@ async fn cancel_readable_reason_propagates_to_writable() {
         write_err.to_string().contains("the reason"),
         "writable error should contain the cancel reason, got: {write_err}"
     );
-    drop(error_reason);
 }
 
 // "TransformStream: read() after readable.cancel() returns None"
@@ -781,10 +776,18 @@ async fn cancel_calling_controller_error_rejects_cancel_and_parallel_close() {
     let cancel_res = cancel_fut.await.unwrap();
     let close_res = close_fut.await.unwrap();
 
-    let cancel_err = cancel_res.expect_err("readable.cancel() must reject with the controller error");
-    assert!(cancel_err.to_string().contains("thrown"), "cancel got: {cancel_err}");
-    let close_err = close_res.expect_err("parallel writable.close() must reject with the controller error");
-    assert!(close_err.to_string().contains("thrown"), "close got: {close_err}");
+    let cancel_err =
+        cancel_res.expect_err("readable.cancel() must reject with the controller error");
+    assert!(
+        cancel_err.to_string().contains("thrown"),
+        "cancel got: {cancel_err}"
+    );
+    let close_err =
+        close_res.expect_err("parallel writable.close() must reject with the controller error");
+    assert!(
+        close_err.to_string().contains("thrown"),
+        "close got: {close_err}"
+    );
 }
 
 // WPT: cancel.any.js test 7 — "writable.abort() and readable.cancel() should reject if a
@@ -833,13 +836,19 @@ async fn abort_calling_controller_error_rejects_abort_and_later_cancel() {
         .abort(Some("original".into()))
         .await
         .expect_err("writable.abort() must reject with the controller error");
-    assert!(abort_err.to_string().contains("thrown"), "abort got: {abort_err}");
+    assert!(
+        abort_err.to_string().contains("thrown"),
+        "abort got: {abort_err}"
+    );
 
     let cancel_err = reader
         .cancel(None)
         .await
         .expect_err("a later readable.cancel() on the errored stream must reject");
-    assert!(cancel_err.to_string().contains("thrown"), "cancel got: {cancel_err}");
+    assert!(
+        cancel_err.to_string().contains("thrown"),
+        "cancel got: {cancel_err}"
+    );
 }
 
 // "readable.cancel() should not call cancel() when flush() is already executing from writable.close()"
@@ -873,7 +882,10 @@ async fn concurrent_cancel_and_close_call_cancel_at_most_once() {
         }
     }
 
-    let ts = TransformStream::builder(CountCancelT { calls: cancel_calls2 }).spawn(tokio::spawn);
+    let ts = TransformStream::builder(CountCancelT {
+        calls: cancel_calls2,
+    })
+    .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, reader) = readable.get_reader().unwrap();
@@ -955,9 +967,18 @@ async fn close_flush_wins_over_parallel_cancel() {
     let cancel_result = reader.cancel(Some("late".into())).await;
     let close_result = close_fut.await.unwrap();
 
-    assert!(close_result.is_ok(), "writer.close() must resolve: {close_result:?}");
-    assert!(cancel_result.is_ok(), "readable.cancel() must resolve: {cancel_result:?}");
-    assert!(*flushed.lock().unwrap(), "transformer.flush() must be called");
+    assert!(
+        close_result.is_ok(),
+        "writer.close() must resolve: {close_result:?}"
+    );
+    assert!(
+        cancel_result.is_ok(),
+        "readable.cancel() must resolve: {cancel_result:?}"
+    );
+    assert!(
+        *flushed.lock().unwrap(),
+        "transformer.flush() must be called"
+    );
     assert!(
         !*cancel_called.lock().unwrap(),
         "transformer.cancel() must not be called once close/flush has won"
@@ -1119,7 +1140,11 @@ async fn transform_backpressure_blocks_second_write_until_consumer_reads() {
 
     // First write: transform fires, chunk enqueued into readable
     writer.write(1u32).await.unwrap();
-    assert_eq!(*transform_count.lock().unwrap(), 1, "first transform must have fired");
+    assert_eq!(
+        *transform_count.lock().unwrap(),
+        1,
+        "first transform must have fired"
+    );
 
     // Queue is now full (HWM=1). Second write should block until we read.
     // Spawn the write so it can proceed concurrently with the read.
@@ -1143,7 +1168,11 @@ async fn transform_backpressure_blocks_second_write_until_consumer_reads() {
 
     // Now the second write can proceed
     write2.await.unwrap().unwrap();
-    assert_eq!(*transform_count.lock().unwrap(), 2, "transform() must fire after backpressure clears");
+    assert_eq!(
+        *transform_count.lock().unwrap(),
+        2,
+        "transform() must fire after backpressure clears"
+    );
 
     // Consume second chunk
     assert_eq!(reader.read().await.unwrap(), Some(2));
@@ -1352,7 +1381,10 @@ async fn abort_rejects_queued_write_through_transform() {
 
     // The queued write rejects with the abort reason; the in-flight one finishes with its own
     // result (it was released, so it succeeds — not the abort error).
-    let queued = write2.await.unwrap().expect_err("a queued write must reject on abort");
+    let queued = write2
+        .await
+        .unwrap()
+        .expect_err("a queued write must reject on abort");
     assert!(
         queued.to_string().contains("aborted"),
         "the queued write rejects with the abort reason, got: {queued}"
@@ -1509,7 +1541,10 @@ async fn flush_error_errors_both_sides() {
 
     writer.write(1u32).await.unwrap();
     // close triggers flush(), which errors → both sides errored, close rejects.
-    assert!(writer.close().await.is_err(), "close must reject when flush() errors");
+    assert!(
+        writer.close().await.is_err(),
+        "close must reject when flush() errors"
+    );
 
     // The readable side must end in an error, not a clean close.
     let mut errored = false;
@@ -1523,7 +1558,10 @@ async fn flush_error_errors_both_sides() {
             }
         }
     }
-    assert!(errored, "readable side must be errored after flush() throws");
+    assert!(
+        errored,
+        "readable side must be errored after flush() throws"
+    );
 }
 
 // "TransformStream transformer.start() rejected promise should error the stream"
@@ -1552,8 +1590,14 @@ async fn start_rejection_errors_stream() {
     let (_lw, writer) = writable.get_writer().unwrap();
     let (_lr, reader) = readable.get_reader().unwrap();
 
-    assert!(writer.write(1u32).await.is_err(), "write must fail when start() rejected");
-    assert!(reader.read().await.is_err(), "readable must be errored when start() rejected");
+    assert!(
+        writer.write(1u32).await.is_err(),
+        "write must fail when start() rejected"
+    );
+    assert!(
+        reader.read().await.is_err(),
+        "readable must be errored when start() rejected"
+    );
 }
 
 // "the readable should be errored with the reason passed to the writable abort()"
@@ -1565,10 +1609,16 @@ async fn abort_reason_propagates_to_readable() {
     let (_lw, writer) = writable.get_writer().unwrap();
     let (_lr, reader) = readable.get_reader().unwrap();
 
-    writer.abort(Some("custom abort reason".into())).await.unwrap();
+    writer
+        .abort(Some("custom abort reason".into()))
+        .await
+        .unwrap();
 
     let read = reader.read().await;
-    assert!(read.is_err(), "readable must be errored after writable.abort()");
+    assert!(
+        read.is_err(),
+        "readable must be errored after writable.abort()"
+    );
     let msg = format!("{read:?}");
     assert!(
         msg.contains("custom abort reason"),
@@ -1634,7 +1684,11 @@ async fn close_waits_for_in_flight_transform() {
         Some(101),
         "the in-flight transform's chunk must arrive before the readable closes"
     );
-    assert_eq!(reader.read().await.unwrap(), None, "readable closes after the final transform");
+    assert_eq!(
+        reader.read().await.unwrap(),
+        None,
+        "readable closes after the final transform"
+    );
 }
 
 // "enqueue() should throw after controller.terminate()"
@@ -1672,7 +1726,11 @@ async fn enqueue_after_terminate_errors() {
 
     let _ = writer.write(1u32).await;
     // terminate() closes the readable side.
-    assert_eq!(reader.read().await.unwrap(), None, "terminate() closes the readable");
+    assert_eq!(
+        reader.read().await.unwrap(),
+        None,
+        "terminate() closes the readable"
+    );
     assert_eq!(
         *enqueue_was_err.lock().unwrap(),
         Some(true),
@@ -1715,16 +1773,25 @@ async fn default_strategy_hwms() {
         readable_ds: Arc<Mutex<Option<Option<isize>>>>,
     }
     impl Transformer<u32, u32> for CaptureStartT {
-        async fn start(&mut self, c: &mut TransformStreamDefaultController<u32>) -> StreamResult<()> {
+        async fn start(
+            &mut self,
+            c: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
             *self.readable_ds.lock().unwrap() = Some(c.desired_size());
             Ok(())
         }
-        async fn transform(&mut self, chunk: u32, c: &mut TransformStreamDefaultController<u32>) -> StreamResult<()> {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            c: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
             c.enqueue(chunk)
         }
     }
-    let ts = TransformStream::builder(CaptureStartT { readable_ds: readable_ds.clone() })
-        .spawn(tokio::spawn);
+    let ts = TransformStream::builder(CaptureStartT {
+        readable_ds: readable_ds.clone(),
+    })
+    .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_lw, writer) = writable.get_writer().unwrap();
     let (_lr, _reader) = readable.get_reader().unwrap();
@@ -1733,7 +1800,11 @@ async fn default_strategy_hwms() {
     }
 
     // Spec defaults: writable HWM 1, readable HWM 0.
-    assert_eq!(writer.desired_size(), Some(1), "default writable strategy is HWM 1");
+    assert_eq!(
+        writer.desired_size(),
+        Some(1),
+        "default writable strategy is HWM 1"
+    );
     assert_eq!(
         *readable_ds.lock().unwrap(),
         Some(Some(0)),

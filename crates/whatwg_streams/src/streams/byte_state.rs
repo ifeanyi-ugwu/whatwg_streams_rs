@@ -386,7 +386,10 @@ where
             // Register behind any waiting reads. Holding the buffer lock keeps an
             // enqueue from slipping a chunk in between the checks and registration.
             let (tx, rx) = oneshot::channel();
-            pending.push_back(PendingPullInto { buf, completion: tx });
+            pending.push_back(PendingPullInto {
+                buf,
+                completion: tx,
+            });
             rx
         };
 
@@ -660,10 +663,7 @@ pub trait ByteStreamStateInterface: MaybeSend + MaybeSync {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<Result<usize, StreamError>>;
-    fn poll_read_chunk(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamError>>;
+    fn poll_read_chunk(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>>;
     fn begin_pull_into(&self, buf: BytesMut) -> PullIntoOutcome;
     fn take_pull_into(&self) -> Option<PendingPullInto>;
     fn return_pull_into(&self, pending: PendingPullInto);
@@ -721,10 +721,7 @@ where
         ByteStreamState::poll_read_into(self, cx, buf)
     }
 
-    fn poll_read_chunk(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamError>> {
+    fn poll_read_chunk(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>> {
         ByteStreamState::poll_read_chunk(self, cx)
     }
 

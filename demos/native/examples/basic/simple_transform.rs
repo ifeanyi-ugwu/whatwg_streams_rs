@@ -78,5 +78,8 @@ async fn main() {
 
     println!("source -> uppercase -> sink:");
     let upper = source.pipe_through(transform, None).spawn(tokio::spawn);
-    upper.pipe_to(&sink, None).await.expect("pipe should complete");
+    upper
+        .pipe_to(&sink, None)
+        .await
+        .expect("pipe should complete");
 }

@@ -1,4 +1,4 @@
 // WPT: streams/readable-streams/
-mod general;
 mod cancel;
+mod general;
 mod tee;

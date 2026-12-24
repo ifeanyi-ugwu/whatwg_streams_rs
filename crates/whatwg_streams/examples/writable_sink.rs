@@ -28,12 +28,18 @@ impl WritableSink<String> for LogSink {
 
     async fn close(self) -> StreamResult<()> {
         let bytes: usize = self.lines.iter().map(String::len).sum();
-        println!("sink closed: {} lines, {bytes} bytes total", self.lines.len());
+        println!(
+            "sink closed: {} lines, {bytes} bytes total",
+            self.lines.len()
+        );
         Ok(())
     }
 
     async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        println!("sink aborted: {}", reason.unwrap_or_else(|| "<no reason>".into()));
+        println!(
+            "sink aborted: {}",
+            reason.unwrap_or_else(|| "<no reason>".into())
+        );
         Ok(())
     }
 }
@@ -48,7 +54,10 @@ async fn main() {
     for line in ["hello", "from", "whatwg_streams"] {
         // `write` resolves once the sink has processed the chunk — this is where
         // backpressure is applied if the sink is slow.
-        writer.write(line.to_string()).await.expect("write should not error");
+        writer
+            .write(line.to_string())
+            .await
+            .expect("write should not error");
     }
 
     // Closing drains any pending writes, then calls the sink's `close`.

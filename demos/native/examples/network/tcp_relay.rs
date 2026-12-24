@@ -82,7 +82,9 @@ async fn main() {
     let addr = "tcpbin.com:4242"; // public echo server
 
     let source = ReadableStream::builder_bytes(TcpSource::new(addr)).spawn(tokio::spawn);
-    let (_rlock, reader) = source.get_byob_reader().expect("a fresh stream is unlocked");
+    let (_rlock, reader) = source
+        .get_byob_reader()
+        .expect("a fresh stream is unlocked");
 
     let sink_socket = TcpStream::connect(addr).await.expect("connect sink socket");
     let sink = WritableStream::builder(TcpSink {

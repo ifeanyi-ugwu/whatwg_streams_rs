@@ -12,10 +12,7 @@ struct ChunkedByteSource {
 }
 
 impl ReadableByteSource for ChunkedByteSource {
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableByteStreamController,
-    ) -> StreamResult<()> {
+    async fn pull(&mut self, controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         let idx = {
             let mut i = self.index.lock().unwrap();
             let v = *i;
@@ -43,10 +40,7 @@ impl ReadableByteSource for FailingByteStart {
         Err("start failed".into())
     }
 
-    async fn pull(
-        &mut self,
-        _controller: &mut ReadableByteStreamController,
-    ) -> StreamResult<()> {
+    async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         Ok(())
     }
 }
@@ -54,10 +48,7 @@ impl ReadableByteSource for FailingByteStart {
 struct FailingBytePull;
 
 impl ReadableByteSource for FailingBytePull {
-    async fn pull(
-        &mut self,
-        _controller: &mut ReadableByteStreamController,
-    ) -> StreamResult<()> {
+    async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         Err("pull failed".into())
     }
 }
@@ -107,7 +98,10 @@ async fn default_reader_closes_at_eof() {
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
-    assert_eq!(reader.read().await.unwrap(), Some(Bytes::from_static(b"data")));
+    assert_eq!(
+        reader.read().await.unwrap(),
+        Some(Bytes::from_static(b"data"))
+    );
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
@@ -223,7 +217,10 @@ async fn byob_release_lock_allows_new_reader() {
     let (_locked, byob) = stream.get_byob_reader().unwrap();
     let stream = byob.release_lock();
     let (_locked, reader) = stream.get_reader().unwrap();
-    assert_eq!(reader.read().await.unwrap(), Some(Bytes::from_static(b"abc")));
+    assert_eq!(
+        reader.read().await.unwrap(),
+        Some(Bytes::from_static(b"abc"))
+    );
 }
 
 // "BYOB reader: cancel() calls source cancel() with the given reason"
@@ -260,7 +257,11 @@ async fn cancel_closes_byte_stream_default_reader() {
 
     reader.cancel(Some("stop".into())).await.unwrap();
     // A read after cancel must return EOF, not a dropped-task error.
-    assert_eq!(reader.read().await.unwrap(), None, "read after cancel must be EOF");
+    assert_eq!(
+        reader.read().await.unwrap(),
+        None,
+        "read after cancel must be EOF"
+    );
     // closed() must resolve, not hang.
     reader.closed().await.unwrap();
 }
@@ -279,7 +280,11 @@ async fn cancel_closes_byte_stream_byob_reader() {
     byob.cancel(None).await.unwrap();
     // A BYOB read after cancel must return EOF (0 bytes), not hang.
     let mut buf = [0u8; 8];
-    assert_eq!(byob.read(&mut buf).await.unwrap(), 0, "BYOB read after cancel must be EOF");
+    assert_eq!(
+        byob.read(&mut buf).await.unwrap(),
+        0,
+        "BYOB read after cancel must be EOF"
+    );
     byob.closed().await.unwrap();
 }
 
@@ -297,7 +302,10 @@ async fn cancel_on_errored_byte_stream_rejects() {
 
     let stream = ReadableStream::builder_bytes(ErroringByteSource).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
-    assert!(reader.read().await.is_err(), "read must surface the pull error");
+    assert!(
+        reader.read().await.is_err(),
+        "read must surface the pull error"
+    );
 
     let err = reader
         .cancel(None)
@@ -349,7 +357,11 @@ async fn byob_partial_read_serves_remainder() {
 
     let mut buf2 = [0u8; 3];
     let n2 = byob.read(&mut buf2).await.unwrap();
-    assert_eq!(&buf2[..n2], b"lo", "the remainder is served on the next read");
+    assert_eq!(
+        &buf2[..n2],
+        b"lo",
+        "the remainder is served on the next read"
+    );
 }
 
 // "Throw on enqueue() after close()" + "Throw if close()-ed more than once"
@@ -387,8 +399,16 @@ async fn byte_controller_guards_after_close() {
     let (_locked, reader) = stream.get_reader().unwrap();
 
     assert_eq!(reader.read().await.unwrap(), None, "stream closes");
-    assert_eq!(*enqueue_err.lock().unwrap(), Some(true), "enqueue() after close() must error");
-    assert_eq!(*close_again_err.lock().unwrap(), Some(true), "close() twice must error");
+    assert_eq!(
+        *enqueue_err.lock().unwrap(),
+        Some(true),
+        "enqueue() after close() must error"
+    );
+    assert_eq!(
+        *close_again_err.lock().unwrap(),
+        Some(true),
+        "close() twice must error"
+    );
 }
 
 // ── Teeing ───────────────────────────────────────────────────────────────────
@@ -431,8 +451,8 @@ async fn byte_tee_both_branches_receive_all_bytes() {
 #[tokio::test]
 async fn byte_tee_cancelling_both_branches_cancels_source() {
     use std::sync::{
-        atomic::{AtomicU32, Ordering},
         Arc,
+        atomic::{AtomicU32, Ordering},
     };
 
     struct CancelCountingByteSource {
@@ -543,8 +563,8 @@ impl ReadableByteSource for DirectFillSource {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn read_owned_direct_fill_uses_byob_request() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let used = Arc::new(AtomicBool::new(false));
     let source = DirectFillSource {
         data: b"hello byob".to_vec(),
@@ -625,7 +645,10 @@ async fn read_owned_rejects_when_source_errors() {
     let (_locked, byob) = stream.get_byob_reader().unwrap();
 
     let result = byob.read_owned(BytesMut::zeroed(8)).await;
-    assert!(result.is_err(), "a source error must reject a pending read_owned");
+    assert!(
+        result.is_err(),
+        "a source error must reject a pending read_owned"
+    );
 }
 
 // read_owned: pipelined concurrent reads are served in FIFO order (not dropped)
@@ -775,7 +798,8 @@ async fn byte_parked_read_then_error_rejects() {
     }
 
     let fire = Arc::new(tokio::sync::Notify::new());
-    let stream = ReadableStream::builder_bytes(ParkThenError { fire: fire.clone() }).spawn(tokio::spawn);
+    let stream =
+        ReadableStream::builder_bytes(ParkThenError { fire: fire.clone() }).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     let read_fut = tokio::spawn(async move { reader.read().await });
@@ -799,8 +823,8 @@ async fn byte_parked_read_then_error_rejects() {
 #[cfg(feature = "send")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn byte_pull_gate_does_not_spin_on_progressless_pull() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     struct SeedThenIdle {
@@ -832,7 +856,10 @@ async fn byte_pull_gate_does_not_spin_on_progressless_pull() {
 
     // Drains the seed; the buffer is now empty (below HWM) but the source produces nothing
     // more. This is the read whose completion a busy loop would strand.
-    assert_eq!(reader.read().await.unwrap(), Some(Bytes::from_static(b"hi")));
+    assert_eq!(
+        reader.read().await.unwrap(),
+        Some(Bytes::from_static(b"hi"))
+    );
 
     // Give the task ample real time to (wrongly) spin the progress-less pull.
     tokio::time::sleep(Duration::from_millis(50)).await;

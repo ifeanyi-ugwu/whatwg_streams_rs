@@ -6,9 +6,7 @@
 //!
 //! Run with: `cargo run --example simple_writable`
 
-use whatwg_streams::{
-    StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
-};
+use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
 
 /// Sink that prints each chunk to stdout.
 pub struct ConsoleSink;

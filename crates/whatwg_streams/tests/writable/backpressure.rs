@@ -1,8 +1,8 @@
 // WPT: streams/writable-streams/backpressure.any.js
 
 use crate::helpers::{CollectSink, LifecycleSink, SlowSink};
-use whatwg_streams::{CountQueuingStrategy, WritableStream};
 use std::sync::Arc;
+use whatwg_streams::{CountQueuingStrategy, WritableStream};
 
 // "Backpressure: desired_size equals HWM when queue is empty"
 #[cfg(feature = "send")]
@@ -103,9 +103,9 @@ async fn flush_resolves_after_prior_writes() {
         .spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
 
-    let _ = writer.write(10u32);
-    let _ = writer.write(20u32);
-    let _ = writer.write(30u32);
+    drop(writer.write(10u32));
+    drop(writer.write(20u32));
+    drop(writer.write(30u32));
     writer.flush().await.unwrap();
 
     assert_eq!(*collected.lock().unwrap(), vec![10, 20, 30]);

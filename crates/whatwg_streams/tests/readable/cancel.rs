@@ -172,9 +172,7 @@ async fn cancel_while_pull_in_flight_calls_source_cancel() {
     let stream = ReadableStream::builder(source).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
 
-    let cancel_fut = tokio::spawn(async move {
-        reader.cancel(Some("in-flight".into())).await
-    });
+    let cancel_fut = tokio::spawn(async move { reader.cancel(Some("in-flight".into())).await });
 
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -193,8 +191,8 @@ async fn cancel_while_pull_in_flight_calls_source_cancel() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn cancel_before_start_finishes_prevents_pull() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
 
     struct SlowStartSource {

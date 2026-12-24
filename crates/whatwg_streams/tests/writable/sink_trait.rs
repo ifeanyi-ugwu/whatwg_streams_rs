@@ -36,7 +36,7 @@ async fn sink_send_delivers_chunk() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_send_all_delivers_all_chunks() {
-    use futures::{SinkExt, StreamExt, stream};
+    use futures::{SinkExt, stream};
 
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
     let sink = CollectSink {
@@ -48,8 +48,13 @@ async fn sink_send_all_delivers_all_chunks() {
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
 
-    let items = vec![10u32, 20, 30];
-    let mut src = stream::iter(items.iter().cloned().map(Ok::<u32, whatwg_streams::StreamError>));
+    let items = [10u32, 20, 30];
+    let mut src = stream::iter(
+        items
+            .iter()
+            .cloned()
+            .map(Ok::<u32, whatwg_streams::StreamError>),
+    );
     stream.send_all(&mut src).await.unwrap();
 
     stream.close().await.unwrap();
@@ -88,29 +93,31 @@ async fn sink_flush_waits_for_writes() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_close_calls_sink_close() {
-    use futures::SinkExt;
-
     let closed = std::sync::Arc::new(std::sync::Mutex::new(false));
     let sink = LifecycleSink {
         closed: closed.clone(),
         ..Default::default()
     };
-    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
     stream.close().await.unwrap();
-    assert!(*closed.lock().unwrap(), "sink.close() should have been called");
+    assert!(
+        *closed.lock().unwrap(),
+        "sink.close() should have been called"
+    );
 }
 
 // "Sink: poll_close on an already-closed stream returns Ok"
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_close_on_already_closed_is_ok() {
-    use futures::SinkExt;
-
-    let mut stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
+    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
     stream.close().await.unwrap();
     // Per spec (WPT close.any.js test 24): second close rejects — does not panic or hang
-    assert!(stream.close().await.is_err(), "second close() must reject per spec");
+    assert!(
+        stream.close().await.is_err(),
+        "second close() must reject per spec"
+    );
 }
 
 // ── poll_ready ────────────────────────────────────────────────────────────────
@@ -127,12 +134,12 @@ async fn sink_poll_ready_resolves_when_no_backpressure() {
         .spawn(tokio::spawn);
 
     // Drive poll_ready as a future via poll_fn
-    let result = futures::future::poll_fn(|cx| {
-        Pin::new(&mut stream).poll_ready(cx)
-    })
-    .await;
+    let result = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_ready(cx)).await;
 
-    assert!(result.is_ok(), "poll_ready should resolve Ok when queue is empty");
+    assert!(
+        result.is_ok(),
+        "poll_ready should resolve Ok when queue is empty"
+    );
 }
 
 // "Sink: send() after close() returns an error"
