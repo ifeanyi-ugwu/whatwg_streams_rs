@@ -799,6 +799,58 @@ mod accepting {
         });
     }
 
+    #[test]
+    fn flush_after_cancelled_flush_covers_another_handles_write() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let mut stream = probe.stream(4);
+            timeout(stream.feed(1)).await.unwrap();
+            assert!(SinkExt::flush(&mut stream).now_or_never().is_none());
+            let (_locked, writer) = stream.get_writer().unwrap();
+            writer.enqueue(2).unwrap();
+
+            timeout(probe.started.notified()).await;
+            probe.release_write();
+            timeout(probe.started.notified()).await;
+            let mut flush = SinkExt::flush(&mut stream);
+            assert!((&mut flush).now_or_never().is_none());
+            probe.release_write();
+            timeout(flush).await.unwrap();
+            assert_eq!(probe.calls(), ["write 1", "write 2"]);
+        });
+    }
+
+    struct Huge;
+
+    impl QueuingStrategy<u32> for Huge {
+        fn size(&self, _chunk: &u32) -> usize {
+            usize::MAX
+        }
+
+        fn high_water_mark(&self) -> usize {
+            1
+        }
+    }
+
+    #[test]
+    fn huge_sizes_stay_counted() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let stream = WritableStream::builder(ProbeSink(probe.clone()))
+                .strategy(Huge)
+                .spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let (first, second) = (writer.write(1), writer.write(2));
+            probe.release_write();
+            timeout(first).await.unwrap();
+            assert_eq!(writer.desired_size(), Some(0));
+
+            probe.release_write();
+            timeout(second).await.unwrap();
+            assert_eq!(writer.desired_size(), Some(1));
+        });
+    }
+
     /// Reports a larger size on every call, so a size taken twice for one chunk differs.
     struct Growing(AtomicUsize);
 

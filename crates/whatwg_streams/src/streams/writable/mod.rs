@@ -52,8 +52,10 @@ struct Status {
     /// Chunks accepted and not yet written: those in the sink, in the queue, and on their way
     /// to the task.
     unwritten: usize,
-    /// Total size of the unwritten chunks.
-    queued_size: usize,
+    /// Total size of the unwritten chunks. Wider than one size, so the sum stays exact.
+    queued_size: u128,
+    /// How many chunks were ever accepted.
+    accepted: u64,
 }
 
 impl Status {
@@ -77,6 +79,7 @@ impl<T> Shared<T> {
                 closing: false,
                 unwritten: 0,
                 queued_size: 0,
+                accepted: 0,
             }),
             ready_wakers: WakerSet::new(),
             closed_wakers: WakerSet::new(),
@@ -113,7 +116,7 @@ impl<T> Shared<T> {
         match &status.state {
             StreamState::Errored(error) => Poll::Ready(Err(error.clone())),
             StreamState::Writable
-                if !status.closing && status.queued_size >= self.high_water_mark =>
+                if !status.closing && status.queued_size >= self.high_water_mark as u128 =>
             {
                 Poll::Pending
             }
@@ -126,7 +129,10 @@ impl<T> Shared<T> {
         match status.state {
             StreamState::Errored(_) => None,
             StreamState::Closed => Some(0),
-            StreamState::Writable => Some(self.high_water_mark.saturating_sub(status.queued_size)),
+            StreamState::Writable => {
+                let queued = usize::try_from(status.queued_size).unwrap_or(usize::MAX);
+                Some(self.high_water_mark.saturating_sub(queued))
+            }
         }
     }
 
@@ -152,7 +158,8 @@ impl<T> Shared<T> {
             return Err(rejection);
         }
         status.unwritten += 1;
-        status.queued_size = status.queued_size.saturating_add(size);
+        status.accepted += 1;
+        status.queued_size += size as u128;
         Ok(())
     }
 
@@ -160,12 +167,16 @@ impl<T> Shared<T> {
     fn written(&self, size: usize) {
         let mut status = self.status.lock();
         status.unwritten = status.unwritten.saturating_sub(1);
-        status.queued_size = status.queued_size.saturating_sub(size);
-        let full = status.queued_size >= self.high_water_mark;
+        status.queued_size = status.queued_size.saturating_sub(size as u128);
+        let full = status.queued_size >= self.high_water_mark as u128;
         drop(status);
         if !full {
             self.ready_wakers.wake_all();
         }
+    }
+
+    fn accepted(&self) -> u64 {
+        self.status.lock().accepted
     }
 
     fn all_written(&self) -> bool {
@@ -182,6 +193,12 @@ impl<T> Shared<T> {
         self.ready_wakers.wake_all();
         self.closed_wakers.wake_all();
     }
+}
+
+struct PendingFlush {
+    result: oneshot::Receiver<StreamResult<()>>,
+    /// [`Status::accepted`] when the flush was requested.
+    accepted: u64,
 }
 
 /// Checks again after registering, because the change being waited for may have come, and woken
@@ -236,7 +253,7 @@ pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
     locked: SharedPtr<AtomicBool>,
     _sink: PhantomData<Sink>,
     _state: PhantomData<S>,
-    flush_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
+    flush_receiver: Option<PendingFlush>,
     close_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
     /// Where this handle waits as a `Sink` or an `AsyncWrite`.
     ready_waiter: WakerSlot,
