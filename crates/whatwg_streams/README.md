@@ -362,6 +362,9 @@ A `ReadableByteSource` produces bytes, and a BYOB reader reads them into a buffe
 you own. With a non-empty buffer, an `n` of `0` from `read` is the end of the
 stream.
 
+The source is pulled only while a read is waiting. To read ahead, give the
+builder a strategy: its high-water mark is a number of queued bytes.
+
 ```rust
 use futures::io::{AsyncRead, AsyncReadExt, Cursor};
 use tokio::task::{LocalSet, spawn_local};

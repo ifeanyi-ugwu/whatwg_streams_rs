@@ -84,7 +84,7 @@ It is asked for where the spec runs `CallPullIfNeeded`: after `start()`, when a 
 line, when a read takes from the queue, on `enqueue` and on `respond`. Asking sets `needs_pull`.
 
 It is justified if a read is waiting, at any high-water mark, or if the queue is below the
-high-water mark. At a mark of 0, waiting reads are the only reason.
+high-water mark. The default mark is 0, which leaves waiting reads as the only reason.
 
 The task looks at `needs_pull` when no pull is running, clears it, and pulls if that is
 justified. Two things follow:

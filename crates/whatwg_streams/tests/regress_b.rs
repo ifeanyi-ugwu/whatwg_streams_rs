@@ -267,6 +267,17 @@ mod demand {
     }
 
     #[test]
+    fn default_byte_stream_does_not_prefill() {
+        run(|| async {
+            let source = Push::default();
+            let _stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
+            settle().await;
+            assert_eq!(source.pulls(), 0);
+            assert_eq!(source.controller().desired_size(), Some(0));
+        });
+    }
+
+    #[test]
     fn byte_hwm_above_isize_max_still_prefills() {
         run(|| async {
             let (_stream, source) = push_stream(usize::MAX).await;

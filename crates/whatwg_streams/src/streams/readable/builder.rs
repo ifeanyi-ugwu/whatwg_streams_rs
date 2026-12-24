@@ -83,7 +83,7 @@ where
     fn new_bytes(source: Source) -> Self {
         Self {
             source,
-            strategy: Box::new(CountQueuingStrategy::new(1)),
+            strategy: Box::new(CountQueuingStrategy::new(0)),
             _phantom: PhantomData,
         }
     }
@@ -91,8 +91,8 @@ where
     /// Sets the high-water mark, in bytes. A byte stream always counts bytes, and does not call
     /// the strategy's `size()`.
     ///
-    /// At 0 the source is pulled only while a read is waiting. Above that, the stream pulls ahead of
-    /// its reads from `start()` on, until that many bytes are queued.
+    /// The default is 0, which pulls only while a read is waiting. Above that, the stream pulls
+    /// ahead of its reads from `start()` on, until that many bytes are queued.
     pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + 'static>(mut self, s: S) -> Self {
         self.strategy = Box::new(s);
         self
@@ -198,7 +198,8 @@ impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
 where
     Source: ReadableByteSource,
 {
-    /// Returns a builder for byte streams
+    /// Returns a builder for byte streams. The source is not pulled until something is read, unless
+    /// [`strategy`](ReadableStreamBuilder::strategy) sets a high-water mark.
     pub fn builder_bytes(source: Source) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {
         ReadableStreamBuilder::new_bytes(source)
     }

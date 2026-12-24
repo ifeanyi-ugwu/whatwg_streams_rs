@@ -479,7 +479,8 @@ See `docs/explainers/byte-read-delivery.md`.
 produces nothing is not repeated until a read or an enqueue asks again. A waiting read counts as demand
 at any high-water mark. Pinned by `byte_pull_gate_does_not_spin_on_progressless_pull`,
 `read_owned_on_idle_source_pulls_once`, `dropped_byob_request_does_not_spin` and
-`byte_read_at_hwm_zero`.
+`byte_read_at_hwm_zero`. The byte default high-water mark is 0, as in the spec
+(`default_byte_stream_does_not_prefill`).
 
 **Byte stream `closeRequested`.** After `close()` with bytes queued, the stream stays readable until
 they are drained: `closed()` waits, and `error()` and `cancel()` still apply
