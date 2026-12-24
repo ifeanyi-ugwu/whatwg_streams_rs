@@ -50,7 +50,10 @@ async fn main() {
     // source -> doubler -> sink. pipe_through yields the doubled readable; pipe_to
     // drives it into the sink and resolves when the whole pipeline is done.
     let doubled = source.pipe_through(doubler, None).spawn(tokio::spawn);
-    doubled.pipe_to(&sink, None).await.expect("pipe should complete");
+    doubled
+        .pipe_to(&sink, None)
+        .await
+        .expect("pipe should complete");
 
     println!("done.");
 }

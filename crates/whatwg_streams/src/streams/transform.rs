@@ -6,13 +6,13 @@ use super::{
 };
 use crate::platform::{MaybeSend, SharedPtr};
 use futures::{
+    FutureExt,
     channel::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
         oneshot,
     },
     future::{self, Future, poll_fn},
     stream::StreamExt,
-    FutureExt,
 };
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
@@ -205,7 +205,10 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         if self.readable_controller.is_closed_or_errored() {
             return None;
         }
-        let pending = self.space_signal.pending.load(std::sync::atomic::Ordering::Acquire);
+        let pending = self
+            .space_signal
+            .pending
+            .load(std::sync::atomic::Ordering::Acquire);
         Some(self.space_signal.hwm as isize - pending as isize)
     }
 
@@ -324,7 +327,11 @@ impl SpaceSignal {
     /// resolving immediately, which is what keeps the readable drive loop from
     /// re-firing pull in a tight synchronous loop while the async upstream is
     /// still delivering.
-    fn poll_backpressure(&self, cx: &mut std::task::Context<'_>, closed: bool) -> std::task::Poll<()> {
+    fn poll_backpressure(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        closed: bool,
+    ) -> std::task::Poll<()> {
         if closed || !self.has_space.load(AtomicOrdering::Acquire) {
             return std::task::Poll::Ready(());
         }

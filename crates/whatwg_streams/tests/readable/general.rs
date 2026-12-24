@@ -230,7 +230,10 @@ async fn controller_error_rejects_pending_read() {
     fire.notify_one();
 
     let result = read_fut.await.unwrap();
-    assert!(result.is_err(), "pending read should be rejected by controller.error()");
+    assert!(
+        result.is_err(),
+        "pending read should be rejected by controller.error()"
+    );
 }
 
 // WPT: default-reader.any.js — "Reading twice on a stream that gets errored"
@@ -331,7 +334,10 @@ async fn controller_surplus_error_is_noop_first_wins() {
 
     let stream = ReadableStream::builder(DoubleErrorSource).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
-    let err = reader.read().await.expect_err("read must reject on the errored stream");
+    let err = reader
+        .read()
+        .await
+        .expect_err("read must reject on the errored stream");
     assert!(
         err.to_string().contains("first"),
         "the first controller.error() wins; the surplus call is a no-op, got: {err}"
@@ -624,8 +630,8 @@ async fn controller_desired_size_reflects_queue_depth() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn pull_loops_autonomously_until_hwm_with_no_reads() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct CountingPullSource {
         pulls: Arc<AtomicU32>,
@@ -678,8 +684,8 @@ async fn pull_loops_autonomously_until_hwm_with_no_reads() {
 #[cfg(feature = "send")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pull_called_once_on_idle_started_stream() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     struct IdlePullSource {
@@ -719,8 +725,8 @@ async fn pull_called_once_on_idle_started_stream() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn read_succeeds_when_dequeue_triggers_throwing_pull() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct DequeueThrowSource {
         should_throw: Arc<AtomicBool>,
@@ -815,7 +821,11 @@ async fn default_controller_desired_size_when_closed_and_errored() {
     let (_locked, reader) = stream.get_reader().unwrap();
     let _ = reader.read().await; // drive the task through start()
 
-    assert_eq!(*initial.lock().unwrap(), Some(10), "desiredSize starts at the HWM");
+    assert_eq!(
+        *initial.lock().unwrap(),
+        Some(10),
+        "desiredSize starts at the HWM"
+    );
     assert_eq!(
         *after_close.lock().unwrap(),
         Some(0),
@@ -958,8 +968,14 @@ async fn controller_enqueue_on_errored_stream_returns_error() {
     .spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
     let result = reader.read().await;
-    assert!(result.is_err(), "read() on an errored stream must return Err");
-    assert!(reader.read().await.is_err(), "subsequent reads must also return Err");
+    assert!(
+        result.is_err(),
+        "read() on an errored stream must return Err"
+    );
+    assert!(
+        reader.read().await.is_err(),
+        "subsequent reads must also return Err"
+    );
 
     assert_eq!(
         *enqueue_result.lock().unwrap(),
@@ -1051,8 +1067,8 @@ async fn pull_not_called_while_queue_full() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn pull_not_called_after_close_while_draining() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct CloseWithQueueSource {
         pulls: Arc<AtomicU32>,
@@ -1137,7 +1153,11 @@ async fn cancel_during_deferred_close_drain_succeeds() {
 
     // Cancel during the drain window must resolve (clears the queue and closes the stream).
     reader.cancel(None).await.unwrap();
-    assert_eq!(reader.read().await.unwrap(), None, "read after cancel is EOF");
+    assert_eq!(
+        reader.read().await.unwrap(),
+        None,
+        "read after cancel is EOF"
+    );
     reader.closed().await.unwrap();
 }
 

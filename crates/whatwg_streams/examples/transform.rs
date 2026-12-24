@@ -11,7 +11,9 @@
 //!
 //! Run with: `cargo run --example transform`
 
-use whatwg_streams::{StreamResult, TransformStream, TransformStreamDefaultController, Transformer};
+use whatwg_streams::{
+    StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+};
 
 /// Numbers and upcases each line; emits a `(N lines)` trailer on close.
 struct NumberLines {
@@ -47,7 +49,10 @@ async fn main() {
     let (_wlock, writer) = writable.get_writer().expect("a fresh stream is unlocked");
     let producer = tokio::spawn(async move {
         for line in ["hello", "from", "a transform"] {
-            writer.write(line.to_string()).await.expect("write should not error");
+            writer
+                .write(line.to_string())
+                .await
+                .expect("write should not error");
         }
         writer.close().await.expect("close should not error");
     });

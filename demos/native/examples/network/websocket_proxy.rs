@@ -36,7 +36,10 @@ impl<S> WebSocketByobSource<S> {
 
 impl<S> ReadableByteSource for WebSocketByobSource<S>
 where
-    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin
+        + Send
+        + 'static,
 {
     async fn pull(&mut self, controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         match self.ws_stream.next().await {
@@ -114,17 +117,21 @@ pub async fn start_proxy() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let (upstream_sink, upstream_stream) = upstream_ws.split();
 
                 // client -> upstream
-                let c2u_read = ReadableStream::builder_bytes(WebSocketByobSource::new(client_stream))
-                    .spawn(tokio::spawn);
+                let c2u_read =
+                    ReadableStream::builder_bytes(WebSocketByobSource::new(client_stream))
+                        .spawn(tokio::spawn);
                 let (_, client_reader) = c2u_read.get_byob_reader().expect("unlocked");
-                let u_write = WritableStream::builder(WebSocketSink::new(upstream_sink)).spawn(tokio::spawn);
+                let u_write =
+                    WritableStream::builder(WebSocketSink::new(upstream_sink)).spawn(tokio::spawn);
                 let (_, upstream_writer) = u_write.get_writer().expect("unlocked");
 
                 // upstream -> client
-                let u2c_read = ReadableStream::builder_bytes(WebSocketByobSource::new(upstream_stream))
-                    .spawn(tokio::spawn);
+                let u2c_read =
+                    ReadableStream::builder_bytes(WebSocketByobSource::new(upstream_stream))
+                        .spawn(tokio::spawn);
                 let (_, upstream_reader) = u2c_read.get_byob_reader().expect("unlocked");
-                let c_write = WritableStream::builder(WebSocketSink::new(client_sink)).spawn(tokio::spawn);
+                let c_write =
+                    WritableStream::builder(WebSocketSink::new(client_sink)).spawn(tokio::spawn);
                 let (_, client_writer) = c_write.get_writer().expect("unlocked");
 
                 tokio::spawn(async move {
@@ -191,7 +198,10 @@ async fn run_test_client() -> Result<(), Box<dyn std::error::Error>> {
         match msg? {
             Message::Binary(data) => {
                 let matched = data == payload;
-                println!("client received {} bytes (echo match: {matched})", data.len());
+                println!(
+                    "client received {} bytes (echo match: {matched})",
+                    data.len()
+                );
                 break;
             }
             Message::Close(_) => break,

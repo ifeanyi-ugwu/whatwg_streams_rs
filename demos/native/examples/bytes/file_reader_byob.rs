@@ -57,7 +57,9 @@ async fn main() {
         .expect("write sample file");
 
     let stream = ReadableStream::builder_bytes(FileByobSource::new(path)).spawn(tokio::spawn);
-    let (_lock, reader) = stream.get_byob_reader().expect("a fresh stream is unlocked");
+    let (_lock, reader) = stream
+        .get_byob_reader()
+        .expect("a fresh stream is unlocked");
 
     // The caller picks each read's buffer size; BYOB fills exactly that buffer.
     let sizes = [4096usize, 8192, 16384];
@@ -67,7 +69,10 @@ async fn main() {
     loop {
         let size = sizes[reads % sizes.len()];
         let mut buffer = vec![0u8; size];
-        let n = reader.read(&mut buffer).await.expect("read should not error");
+        let n = reader
+            .read(&mut buffer)
+            .await
+            .expect("read should not error");
         if n == 0 {
             break;
         }

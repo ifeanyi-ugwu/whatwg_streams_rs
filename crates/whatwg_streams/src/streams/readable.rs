@@ -407,7 +407,6 @@ impl<T: MaybeSend + 'static, Source> ReadableStreamInner<T, Source> {
             .clone()
             .unwrap_or_else(|| StreamError::from("Stream is errored"))
     }
-
 }
 
 // ----------- Main ReadableStream with Typestate -----------
@@ -872,10 +871,7 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
 // mutable; Bytes is immutable, so sharing is observably identical and safe — BYOB reads
 // copy into the caller's own buffer, never mutating the shared chunk).
 impl ReadableByteSource for TeeSource<Bytes> {
-    async fn pull(
-        &mut self,
-        _controller: &mut ReadableByteStreamController,
-    ) -> StreamResult<()> {
+    async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         // Identical to the default branch: signal the coordinator and return. This pull
         // enqueues nothing, so the byte task's pull gate (edge-triggered on buffer growth
         // — see mark_pull_completed) does not re-arm, so no busy loop. The coordinator's
@@ -2154,7 +2150,9 @@ where
             PullIntoOutcome::Ready(buf, n) => Ok((buf, n)),
             PullIntoOutcome::Errored(err) => Err(err),
             PullIntoOutcome::Registered(rx) => rx.await.unwrap_or_else(|_canceled| {
-                Err(StreamError::from("stream dropped before the read completed"))
+                Err(StreamError::from(
+                    "stream dropped before the read completed",
+                ))
             }),
         }
     }
@@ -2594,8 +2592,7 @@ async fn readable_byte_stream_task<Source>(
     let _ = byte_state.start_source(&controller).await;
 
     // Pending read requests queued while no data is available
-    let mut pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<Bytes>>>> =
-        VecDeque::new();
+    let mut pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<Bytes>>>> = VecDeque::new();
 
     loop {
         let pull_fut = poll_fn(|cx| byte_state.poll_pull_needed(cx)).fuse();

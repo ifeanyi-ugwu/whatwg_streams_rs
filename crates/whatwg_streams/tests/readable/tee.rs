@@ -164,11 +164,17 @@ async fn tee_source_error_propagates_to_both_branches() {
     let (_locked, r2) = branch2.get_reader().unwrap();
 
     assert_eq!(r1.read().await.unwrap(), Some(1));
-    let err1 = r1.read().await.expect_err("r1 should receive the source error");
+    let err1 = r1
+        .read()
+        .await
+        .expect_err("r1 should receive the source error");
 
     // r2 may deliver the buffered chunk before the error, or error immediately
     let err2 = match r2.read().await {
-        Ok(Some(_)) => r2.read().await.expect_err("r2 second read should be the source error"),
+        Ok(Some(_)) => r2
+            .read()
+            .await
+            .expect_err("r2 second read should be the source error"),
         Err(e) => e,
         Ok(None) => panic!("expected source error, got EOF on r2"),
     };
@@ -454,8 +460,8 @@ async fn tee_failing_source_cancel_propagates_to_branch_cancel() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn tee_pulls_source_once_to_fill_branches() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use whatwg_streams::CountQueuingStrategy;
 
     struct CountingIdleSource {
@@ -496,8 +502,8 @@ async fn tee_pulls_source_once_to_fill_branches() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn tee_does_not_pull_when_source_already_errored() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct FailStartCountPull {
         pulls: Arc<AtomicU32>,
@@ -547,8 +553,8 @@ async fn tee_does_not_pull_when_source_already_errored() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn tee_pulls_only_enough_to_fill_emptiest_queue() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use whatwg_streams::CountQueuingStrategy;
 
     struct CountingEnqueueSource {
@@ -614,8 +620,16 @@ async fn tee_enqueue_then_close_reaches_both_branches() {
 
     // Both branches read concurrently (mid-read when the enqueue+close lands).
     let (a1, a2) = tokio::join!(r1.read(), r2.read());
-    assert_eq!(a1.unwrap(), Some(42), "branch1 must receive the enqueued chunk");
-    assert_eq!(a2.unwrap(), Some(42), "branch2 must receive the enqueued chunk");
+    assert_eq!(
+        a1.unwrap(),
+        Some(42),
+        "branch1 must receive the enqueued chunk"
+    );
+    assert_eq!(
+        a2.unwrap(),
+        Some(42),
+        "branch2 must receive the enqueued chunk"
+    );
     let (e1, e2) = tokio::join!(r1.read(), r2.read());
     assert_eq!(e1.unwrap(), None, "branch1 must see EOF from the close");
     assert_eq!(e2.unwrap(), None, "branch2 must see EOF from the close");
@@ -627,8 +641,8 @@ async fn tee_enqueue_then_close_reaches_both_branches() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn tee_source_error_while_reading_errors_both_and_stops_pulling() {
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct ErrorOnPullSource {
         pulls: Arc<AtomicU32>,
@@ -654,11 +668,20 @@ async fn tee_source_error_while_reading_errors_both_and_stops_pulling() {
 
     // Both read → the source pulls and errors → both reads reject.
     let (a1, a2) = tokio::join!(r1.read(), r2.read());
-    assert!(a1.is_err(), "branch1 read must reject with the source error");
-    assert!(a2.is_err(), "branch2 read must reject with the source error");
+    assert!(
+        a1.is_err(),
+        "branch1 read must reject with the source error"
+    );
+    assert!(
+        a2.is_err(),
+        "branch2 read must reject with the source error"
+    );
     // Further reads on the now-errored branches also reject...
     let (f1, f2) = tokio::join!(r1.read(), r2.read());
-    assert!(f1.is_err() && f2.is_err(), "further reads on an errored tee must reject");
+    assert!(
+        f1.is_err() && f2.is_err(),
+        "further reads on an errored tee must reject"
+    );
     // ...and no runaway pulling continues after the error.
     let after = pulls.load(Ordering::Acquire);
     for _ in 0..16 {

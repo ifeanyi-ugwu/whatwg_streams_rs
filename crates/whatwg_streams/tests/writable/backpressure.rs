@@ -1,8 +1,8 @@
 // WPT: streams/writable-streams/backpressure.any.js
 
 use crate::helpers::{CollectSink, LifecycleSink, SlowSink};
-use whatwg_streams::{CountQueuingStrategy, WritableStream};
 use std::sync::Arc;
+use whatwg_streams::{CountQueuingStrategy, WritableStream};
 
 // "Backpressure: desired_size equals HWM when queue is empty"
 #[cfg(feature = "send")]

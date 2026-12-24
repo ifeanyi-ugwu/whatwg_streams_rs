@@ -824,7 +824,9 @@ fn process_command<T, Sink>(
             }
             // Already closed or a close is already in-flight — reject per spec
             if inner.state == StreamState::Closed || inner.close_requested {
-                let _ = completion.send(Err(StreamError::from("stream is already closing or closed")));
+                let _ = completion.send(Err(StreamError::from(
+                    "stream is already closing or closed",
+                )));
                 return;
             }
             inner.close_requested = true;
@@ -1099,14 +1101,17 @@ async fn stream_task<T, Sink>(
         if let Some(inflight_op) = &mut inflight {
             match inflight_op {
                 InFlight::Write {
-                    fut, completion, chunk_size,
+                    fut,
+                    completion,
+                    chunk_size,
                 } => {
                     match fut.as_mut().poll(cx) {
                         Poll::Ready((mut sink, result)) => {
                             // Decrement here — write is done, release backpressure now.
                             // Use saturating_sub: the stream may have been errored mid-write
                             // (e.g. terminate() inside transform()), which zeroes queue_total_size.
-                            inner.queue_total_size = inner.queue_total_size.saturating_sub(*chunk_size);
+                            inner.queue_total_size =
+                                inner.queue_total_size.saturating_sub(*chunk_size);
                             decrement_flush_counters(&mut inner);
 
                             if inner.abort_requested {
@@ -2289,8 +2294,8 @@ mod tests {
     async fn desired_size_returns_none_when_closed_or_errored() {
         // closed → Some(0)
         {
-            let stream = WritableStream::builder(DummySink::default())
-                .spawn(tokio::task::spawn_local);
+            let stream =
+                WritableStream::builder(DummySink::default()).spawn(tokio::task::spawn_local);
             let (_locked, writer) = stream.get_writer().expect("get writer");
             writer.close().await.expect("close");
             assert_eq!(
@@ -2313,8 +2318,8 @@ mod tests {
                     async { Err(StreamError::from("write failed")) }
                 }
             }
-            let stream = WritableStream::builder(AlwaysFailSink::default())
-                .spawn(tokio::task::spawn_local);
+            let stream =
+                WritableStream::builder(AlwaysFailSink::default()).spawn(tokio::task::spawn_local);
             let (_locked, writer) = stream.get_writer().expect("get writer");
             let _ = writer.write(1u32).await; // force errored state
             assert_eq!(
@@ -2423,8 +2428,14 @@ mod tests {
         // Per spec: first close() succeeds; subsequent close() calls on an already-closed
         // or closing stream must reject (WPT close.any.js tests 24 and 25).
         writer.close().await.expect("first close failed");
-        assert!(writer.close().await.is_err(), "second close() must reject after stream is closed");
-        assert!(writer.close().await.is_err(), "third close() must reject after stream is closed");
+        assert!(
+            writer.close().await.is_err(),
+            "second close() must reject after stream is closed"
+        );
+        assert!(
+            writer.close().await.is_err(),
+            "third close() must reject after stream is closed"
+        );
 
         let closed_res = writer.closed().await;
         assert!(
@@ -2843,8 +2854,14 @@ mod sink_integration_tests {
 
         // Per spec: first close() succeeds; subsequent ones reject (WPT close.any.js tests 24/25)
         sink_handle.close().await.unwrap();
-        assert!(sink_handle.close().await.is_err(), "second close() must reject");
-        assert!(sink_handle.close().await.is_err(), "third close() must reject");
+        assert!(
+            sink_handle.close().await.is_err(),
+            "second close() must reject"
+        );
+        assert!(
+            sink_handle.close().await.is_err(),
+            "third close() must reject"
+        );
 
         let log = sink.get_operation_log();
         let close_count = log

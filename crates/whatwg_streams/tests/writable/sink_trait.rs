@@ -49,7 +49,12 @@ async fn sink_send_all_delivers_all_chunks() {
         .spawn(tokio::spawn);
 
     let items = vec![10u32, 20, 30];
-    let mut src = stream::iter(items.iter().cloned().map(Ok::<u32, whatwg_streams::StreamError>));
+    let mut src = stream::iter(
+        items
+            .iter()
+            .cloned()
+            .map(Ok::<u32, whatwg_streams::StreamError>),
+    );
     stream.send_all(&mut src).await.unwrap();
 
     stream.close().await.unwrap();
@@ -98,7 +103,10 @@ async fn sink_close_calls_sink_close() {
     let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
     stream.close().await.unwrap();
-    assert!(*closed.lock().unwrap(), "sink.close() should have been called");
+    assert!(
+        *closed.lock().unwrap(),
+        "sink.close() should have been called"
+    );
 }
 
 // "Sink: poll_close on an already-closed stream returns Ok"
@@ -110,7 +118,10 @@ async fn sink_close_on_already_closed_is_ok() {
     let mut stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
     stream.close().await.unwrap();
     // Per spec (WPT close.any.js test 24): second close rejects — does not panic or hang
-    assert!(stream.close().await.is_err(), "second close() must reject per spec");
+    assert!(
+        stream.close().await.is_err(),
+        "second close() must reject per spec"
+    );
 }
 
 // ── poll_ready ────────────────────────────────────────────────────────────────
@@ -127,12 +138,12 @@ async fn sink_poll_ready_resolves_when_no_backpressure() {
         .spawn(tokio::spawn);
 
     // Drive poll_ready as a future via poll_fn
-    let result = futures::future::poll_fn(|cx| {
-        Pin::new(&mut stream).poll_ready(cx)
-    })
-    .await;
+    let result = futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_ready(cx)).await;
 
-    assert!(result.is_ok(), "poll_ready should resolve Ok when queue is empty");
+    assert!(
+        result.is_ok(),
+        "poll_ready should resolve Ok when queue is empty"
+    );
 }
 
 // "Sink: send() after close() returns an error"

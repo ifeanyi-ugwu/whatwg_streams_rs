@@ -24,9 +24,9 @@
 /// Shared sink/source helpers live in [`helpers`].
 pub mod helpers;
 
-mod readable;
-mod writable;
 mod byte_stream;
 mod piping;
-mod transform;
 mod queuing_strategies;
+mod readable;
+mod transform;
+mod writable;

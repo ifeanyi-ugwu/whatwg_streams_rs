@@ -1,5 +1,5 @@
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use web_sys::HtmlElement;
 use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
 
@@ -33,7 +33,8 @@ pub async fn run_append_demo(element_id: &str) {
         .dyn_into()
         .unwrap();
 
-    let writable = WritableStream::builder(AppendChildSink { parent }).spawn(wasm_bindgen_futures::spawn_local);
+    let writable = WritableStream::builder(AppendChildSink { parent })
+        .spawn(wasm_bindgen_futures::spawn_local);
     let (_lock, writer) = writable.get_writer().unwrap();
 
     for chunk in [

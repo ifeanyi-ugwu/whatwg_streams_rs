@@ -2,7 +2,10 @@
 // https://github.com/web-platform-tests/wpt/blob/master/streams/writable-streams/write.any.js
 
 use crate::helpers::{CollectSink, FailAfterSink, LifecycleSink};
-use whatwg_streams::{CountQueuingStrategy, StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
+use whatwg_streams::{
+    CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
+    WritableStreamDefaultController,
+};
 
 // ── Write ordering ────────────────────────────────────────────────────────────
 
@@ -55,9 +58,11 @@ async fn sink_receives_chunks_in_enqueue_order() {
         }
     }
 
-    let stream = WritableStream::builder(OrderSink { collected: collected2 })
-        .strategy(CountQueuingStrategy::new(10))
-        .spawn(tokio::spawn);
+    let stream = WritableStream::builder(OrderSink {
+        collected: collected2,
+    })
+    .strategy(CountQueuingStrategy::new(10))
+    .spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
 
     writer.write(10u32).await.unwrap();
@@ -186,8 +191,7 @@ async fn write_while_closing_returns_error() {
         }
     }
 
-    let stream = WritableStream::builder(SlowCloseSink { unblock: unblock2 })
-        .spawn(tokio::spawn);
+    let stream = WritableStream::builder(SlowCloseSink { unblock: unblock2 }).spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
     let writer = std::sync::Arc::new(writer);
 
@@ -313,7 +317,11 @@ async fn desired_size_tracks_queue_depth() {
 
     // After writing and letting it process, size returns to HWM
     writer.write(1u32).await.unwrap();
-    assert_eq!(writer.desired_size(), Some(3), "desired_size should recover after write completes");
+    assert_eq!(
+        writer.desired_size(),
+        Some(3),
+        "desired_size should recover after write completes"
+    );
 }
 
 // ── WPT gaps: writable-streams/write.any.js ──────────────────────────────────
@@ -325,14 +333,22 @@ async fn desired_size_tracks_queue_depth() {
 #[tokio::test]
 async fn desired_size_tracks_queue_depth_with_inflight() {
     use std::sync::Arc;
-    use whatwg_streams::{CountQueuingStrategy, StreamResult, WritableSink, WritableStreamDefaultController};
+    use whatwg_streams::{
+        CountQueuingStrategy, StreamResult, WritableSink, WritableStreamDefaultController,
+    };
 
     let unblock = Arc::new(tokio::sync::Notify::new());
     let unblock2 = unblock.clone();
 
-    struct BlockingSink { unblock: Arc<tokio::sync::Notify> }
+    struct BlockingSink {
+        unblock: Arc<tokio::sync::Notify>,
+    }
     impl WritableSink<u32> for BlockingSink {
-        async fn write(&mut self, _c: u32, _: &mut WritableStreamDefaultController) -> StreamResult<()> {
+        async fn write(
+            &mut self,
+            _c: u32,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
             self.unblock.notified().await;
             Ok(())
         }
@@ -344,7 +360,11 @@ async fn desired_size_tracks_queue_depth_with_inflight() {
     let (_locked, writer) = stream.get_writer().unwrap();
 
     // Before any write: desiredSize = HWM = 1
-    assert_eq!(writer.desired_size(), Some(1), "desiredSize must start at HWM");
+    assert_eq!(
+        writer.desired_size(),
+        Some(1),
+        "desiredSize must start at HWM"
+    );
 
     let w = Arc::new(writer);
     let wc = w.clone();
@@ -353,14 +373,22 @@ async fn desired_size_tracks_queue_depth_with_inflight() {
     tokio::task::yield_now().await;
 
     // While write is in-flight: desiredSize = 0 (write is counted until sink.write() completes)
-    assert_eq!(w.desired_size(), Some(0), "desiredSize must be 0 while write is in-flight");
+    assert_eq!(
+        w.desired_size(),
+        Some(0),
+        "desiredSize must be 0 while write is in-flight"
+    );
 
     // Unblock sink — write completes, slot freed
     unblock.notify_one();
     write_fut.await.unwrap().unwrap();
 
     // After write completes: desiredSize = HWM = 1 again
-    assert_eq!(w.desired_size(), Some(1), "desiredSize must restore to HWM after write completes");
+    assert_eq!(
+        w.desired_size(),
+        Some(1),
+        "desiredSize must restore to HWM after write completes"
+    );
 }
 
 // "WritableStream should complete asynchronous writes before close resolves"
@@ -390,9 +418,11 @@ async fn close_waits_for_all_pending_writes() {
         }
     }
 
-    let stream = WritableStream::builder(YieldSink { collected: collected2 })
-        .strategy(CountQueuingStrategy::new(10))
-        .spawn(tokio::spawn);
+    let stream = WritableStream::builder(YieldSink {
+        collected: collected2,
+    })
+    .strategy(CountQueuingStrategy::new(10))
+    .spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
 
     // Queue five writes fire-and-forget, then close without awaiting them individually.
@@ -436,7 +466,10 @@ async fn large_queue_processed_completely() {
     assert_eq!(got.len(), 1000, "every queued chunk must reach the sink");
     assert_eq!(got.first(), Some(&0));
     assert_eq!(got.last(), Some(&999));
-    assert!(got.iter().copied().eq(0u32..1000), "chunks must arrive in enqueue order");
+    assert!(
+        got.iter().copied().eq(0u32..1000),
+        "chunks must arrive in enqueue order"
+    );
 }
 
 // "when write returns a rejected promise, queued writes and close should be cleared"
@@ -465,12 +498,18 @@ async fn write_rejection_clears_pending_queue_and_close() {
     let queued_write = tokio::time::timeout(timeout, writer.write(2u32))
         .await
         .expect("write queued behind a failing write must resolve, not hang");
-    assert!(queued_write.is_err(), "a write queued behind a failing write must be rejected");
+    assert!(
+        queued_write.is_err(),
+        "a write queued behind a failing write must be rejected"
+    );
 
     let pending_close = tokio::time::timeout(timeout, writer.close())
         .await
         .expect("close behind a failing write must resolve, not hang");
-    assert!(pending_close.is_err(), "a pending close must reject when an earlier write fails");
+    assert!(
+        pending_close.is_err(),
+        "a pending close must reject when an earlier write fails"
+    );
 }
 
 // WPT: write.any.js —
@@ -502,7 +541,10 @@ async fn controller_error_before_write_rejection_wins_stream_error() {
         "write() rejects with the sink's returned error, got: {write_err}"
     );
 
-    let closed_err = writer.closed().await.expect_err("closed() must reject on the errored stream");
+    let closed_err = writer
+        .closed()
+        .await
+        .expect_err("closed() must reject on the errored stream");
     assert!(
         closed_err.to_string().contains("error1"),
         "the stream's stored error is the controller.error() value (first error wins), got: {closed_err}"

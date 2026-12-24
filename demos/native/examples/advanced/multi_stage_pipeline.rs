@@ -278,11 +278,13 @@ async fn main() {
 
     let source = ReadableStream::builder(LogDataSource::new()).spawn(tokio::spawn);
     let parser = TransformStream::builder(LogParser).spawn(tokio::spawn);
-    let filter = TransformStream::builder(LogLevelFilter::new(vec![LogLevel::Error, LogLevel::Warn]))
-        .spawn(tokio::spawn);
+    let filter =
+        TransformStream::builder(LogLevelFilter::new(vec![LogLevel::Error, LogLevel::Warn]))
+            .spawn(tokio::spawn);
     let enricher = TransformStream::builder(MetadataEnricher::default()).spawn(tokio::spawn);
     let compressor = TransformStream::builder(JsonlGzipCompressor::default()).spawn(tokio::spawn);
-    let writer = WritableStream::builder(CompressedJsonWriter::new(output_file)).spawn(tokio::spawn);
+    let writer =
+        WritableStream::builder(CompressedJsonWriter::new(output_file)).spawn(tokio::spawn);
 
     println!("running: source -> parse -> filter(ERROR,WARN) -> enrich -> gzip -> file");
     let parsed = source.pipe_through(parser, None).spawn(tokio::spawn);
@@ -305,7 +307,9 @@ async fn verify_output(path: &str) {
     let compressed = tokio::fs::read(path).await.expect("read output");
     let mut decoder = GzDecoder::new(&compressed[..]);
     let mut text = String::new();
-    decoder.read_to_string(&mut text).expect("decompress output");
+    decoder
+        .read_to_string(&mut text)
+        .expect("decompress output");
 
     let entries: Vec<EnrichedLogEntry> = text
         .lines()

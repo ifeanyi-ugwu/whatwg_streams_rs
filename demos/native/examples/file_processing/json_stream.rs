@@ -66,7 +66,10 @@ pub struct PersonParser {
 }
 
 impl PersonParser {
-    fn parse_line(line: &[u8], controller: &mut TransformStreamDefaultController<Person>) -> StreamResult<()> {
+    fn parse_line(
+        line: &[u8],
+        controller: &mut TransformStreamDefaultController<Person>,
+    ) -> StreamResult<()> {
         let text = std::str::from_utf8(line).map_err(|e| e.to_string())?.trim();
         if !text.is_empty() {
             let person: Person = serde_json::from_str(text).map_err(|e| e.to_string())?;

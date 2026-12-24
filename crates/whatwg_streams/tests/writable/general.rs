@@ -90,7 +90,11 @@ async fn start_rejection_rejects_writes() {
 async fn desired_size_initial_value() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
-    assert_eq!(writer.desired_size(), Some(1), "desiredSize must equal HWM=1 initially");
+    assert_eq!(
+        writer.desired_size(),
+        Some(1),
+        "desiredSize must equal HWM=1 initially"
+    );
 }
 
 // "desiredSize on a writer for a closed stream"
@@ -136,7 +140,10 @@ async fn get_writer_on_closed_stream_succeeds() {
         writer.close().await.unwrap();
         // _locked drops → lock released
     }
-    assert!(stream.get_writer().is_ok(), "get_writer() must succeed on an already-closed stream");
+    assert!(
+        stream.get_writer().is_ok(),
+        "get_writer() must succeed on an already-closed stream"
+    );
 }
 
 // "desiredSize on a writer for an errored stream"
@@ -147,7 +154,10 @@ async fn get_writer_on_closed_stream_succeeds() {
 async fn desired_size_is_none_on_errored_stream() {
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
-    assert!(writer.write(1u32).await.is_err(), "the write should error the stream");
+    assert!(
+        writer.write(1u32).await.is_err(),
+        "the write should error the stream"
+    );
     assert_eq!(
         writer.desired_size(),
         None,
@@ -179,7 +189,10 @@ async fn get_writer_on_aborted_stream_succeeds() {
 async fn get_writer_on_errored_stream_succeeds() {
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
-    assert!(writer.write(1u32).await.is_err(), "the write should error the stream");
+    assert!(
+        writer.write(1u32).await.is_err(),
+        "the write should error the stream"
+    );
     writer.release_lock().unwrap();
     assert!(
         stream.get_writer().is_ok(),
@@ -196,7 +209,10 @@ async fn locked_getter_true_when_writer_held() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
     assert!(!stream.locked(), "fresh stream is unlocked");
     let (_locked, _writer) = stream.get_writer().unwrap();
-    assert!(stream.locked(), "locked() must be true while a writer is held");
+    assert!(
+        stream.locked(),
+        "locked() must be true while a writer is held"
+    );
 }
 
 // Skipped from general.any.js — untranslatable to the Rust API, not coverage gaps:
