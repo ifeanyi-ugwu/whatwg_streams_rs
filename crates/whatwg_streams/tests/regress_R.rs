@@ -25,6 +25,10 @@ async fn settle() {
     }
 }
 
+fn message<T: std::fmt::Debug>(result: StreamResult<T>) -> String {
+    result.expect_err("expected an error").to_string()
+}
+
 /// Enqueues nothing by itself. The test drives it through the controller it captures.
 #[derive(Clone, Default)]
 struct Push {
@@ -189,6 +193,98 @@ mod sizes {
             settle().await;
             source.controller().enqueue(1).unwrap();
             assert_eq!(timeout(reader.ready()).await, Ok(()));
+        });
+    }
+}
+
+mod controller_order {
+    use super::*;
+
+    /// Makes its controller calls and settles once the test has parked a read.
+    struct Scripted {
+        go: Arc<Notify>,
+        in_start: bool,
+        script: fn(&Controller) -> StreamResult<()>,
+    }
+
+    impl ReadableSource<u32> for Scripted {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            if self.in_start {
+                self.go.notified().await;
+                (self.script)(controller)?;
+            }
+            Ok(())
+        }
+
+        async fn pull(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            self.go.notified().await;
+            (self.script)(controller)
+        }
+    }
+
+    /// Returns the outcome of a read parked before the script ran, and of `closed()`.
+    async fn run_script(
+        in_start: bool,
+        script: fn(&Controller) -> StreamResult<()>,
+    ) -> (StreamResult<Option<u32>>, StreamResult<()>) {
+        let go = Arc::new(Notify::new());
+        let stream = ReadableStream::builder(Scripted {
+            go: go.clone(),
+            in_start,
+            script,
+        })
+        .spawn(spawn);
+        let (_locked, reader) = stream.get_reader().unwrap();
+        let mut read = Box::pin(reader.read());
+        assert!(poll!(&mut read).is_pending());
+        settle().await;
+        go.notify_one();
+        let read = timeout(read).await;
+        (read, timeout(reader.closed()).await)
+    }
+
+    #[test]
+    fn enqueue_then_pull_err_delivers_chunk() {
+        run(|| async {
+            for in_start in [false, true] {
+                let (read, closed) = run_script(in_start, |controller| {
+                    controller.enqueue(7)?;
+                    Err("late".into())
+                })
+                .await;
+                assert_eq!(read, Ok(Some(7)), "in_start: {in_start}");
+                assert_eq!(message(closed), "late");
+            }
+        });
+    }
+
+    #[test]
+    fn first_controller_error_wins_over_pull_err() {
+        run(|| async {
+            for in_start in [false, true] {
+                let (read, closed) = run_script(in_start, |controller| {
+                    controller.error("first".into())?;
+                    Err("second".into())
+                })
+                .await;
+                assert_eq!(message(read), "first", "in_start: {in_start}");
+                assert_eq!(message(closed), "first");
+            }
+        });
+    }
+
+    #[test]
+    fn pull_err_after_close_is_ignored() {
+        run(|| async {
+            for in_start in [false, true] {
+                let (read, closed) = run_script(in_start, |controller| {
+                    controller.close()?;
+                    Err("late".into())
+                })
+                .await;
+                assert_eq!(read, Ok(None), "in_start: {in_start}");
+                assert_eq!(closed, Ok(()));
+            }
         });
     }
 }

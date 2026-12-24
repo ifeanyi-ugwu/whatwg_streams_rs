@@ -26,10 +26,10 @@ struct CancelRequest {
     completion: oneshot::Sender<StreamResult<()>>,
 }
 
-/// Drives `pull()` until it settles or `cancel` is dropped, whichever is first.
+/// Drives `start()` or `pull()` until it settles or `cancel` is dropped, whichever is first.
 ///
 /// Returning on cancel drops the source's future, which gives up its borrow of the source. That is
-/// what lets the task call `source.cancel()` without waiting for a stuck `pull()`.
+/// what lets the task call `source.cancel()` without waiting for a stuck `start()` or `pull()`.
 async fn unless_cancelled(
     call: impl Future<Output = StreamResult<()>>,
     cancel: oneshot::Receiver<()>,
@@ -57,7 +57,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     /// Absent while a `source_call` or the `cancel_call` has it, and after `start()` or `pull()`
     /// fails.
     source: Option<Source>,
-    /// The `pull()` in flight.
+    /// The `start()` or `pull()` in flight.
     source_call: Option<PlatformBoxFutureStatic<(Source, StreamResult<()>)>>,
     /// Dropping this stops the `source_call`, which then returns the source.
     source_call_guard: Option<oneshot::Sender<()>>,
@@ -83,11 +83,17 @@ where
     Source: ReadableSource<T>,
 {
     pub(super) fn new(
-        source: Source,
+        mut source: Source,
         command_rx: UnboundedReceiver<StreamCommand<T>>,
         ctrl_rx: UnboundedReceiver<ControllerMsg<T>>,
         controller: ReadableStreamDefaultController<T>,
     ) -> Self {
+        let (guard, cancelled) = oneshot::channel();
+        let mut ctrl = controller.clone();
+        let start = Box::pin(async move {
+            let result = unless_cancelled(source.start(&mut ctrl), cancelled).await;
+            (source, result)
+        });
         Self {
             command_rx,
             ctrl_rx,
@@ -96,9 +102,9 @@ where
             state: StreamState::Readable,
             queue: VecDeque::new(),
             pending_reads: VecDeque::new(),
-            source: Some(source),
-            source_call: None,
-            source_call_guard: None,
+            source: None,
+            source_call: Some(start),
+            source_call_guard: Some(guard),
             cancel_request: None,
             cancel_call: None,
             needs_pull: true,
@@ -107,15 +113,6 @@ where
     }
 
     pub(super) async fn run(mut self) {
-        if let Some(mut source) = self.source.take() {
-            match source.start(&mut self.controller).await {
-                Ok(()) => self.source = Some(source),
-                Err(err) => {
-                    self.state = StreamState::Errored;
-                    self.shared.set_errored(err);
-                }
-            }
-        }
         poll_fn(|cx| self.poll(cx)).await
     }
 
@@ -282,15 +279,11 @@ where
         if let Poll::Ready((source, result)) = call.as_mut().poll(cx) {
             self.source_call = None;
             self.source_call_guard = None;
+            // What the source did through its controller came before its return value.
+            self.apply_controller_msgs(cx);
             match result {
                 Ok(()) => self.source = Some(source),
-                Err(err) => {
-                    self.state = StreamState::Errored;
-                    self.shared.set_errored(err.clone());
-                    for completion in self.pending_reads.drain(..) {
-                        let _ = completion.send(Err(err.clone()));
-                    }
-                }
+                Err(err) => self.error(err),
             }
         }
     }
