@@ -62,6 +62,28 @@ impl From<std::io::Error> for StreamError {
     }
 }
 
+/// Keeps the [`ErrorKind`](std::io::ErrorKind) of a wrapped `io::Error`; every other
+/// `StreamError` becomes [`ErrorKind::Other`](std::io::ErrorKind::Other).
+///
+/// Under `send` the result holds the `StreamError`, and its `source()` is the wrapped
+/// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
+/// only the kind and the message are kept.
+impl From<StreamError> for std::io::Error {
+    fn from(e: StreamError) -> Self {
+        let kind = match &e {
+            StreamError::Other(inner) => inner
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+            _ => std::io::ErrorKind::Other,
+        };
+        #[cfg(feature = "send")]
+        let payload = e;
+        #[cfg(feature = "local")]
+        let payload = e.to_string();
+        std::io::Error::new(kind, payload)
+    }
+}
+
 #[cfg(feature = "send")]
 impl From<Box<dyn Error + Send + Sync>> for StreamError {
     fn from(e: Box<dyn Error + Send + Sync>) -> Self {
