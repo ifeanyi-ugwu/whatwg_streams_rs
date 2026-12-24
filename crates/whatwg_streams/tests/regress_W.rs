@@ -963,3 +963,30 @@ mod controller_futures {
         });
     }
 }
+
+#[test]
+fn async_write_keeps_error_kind() {
+    struct Full;
+    impl WritableSink<Vec<u8>> for Full {
+        async fn write(
+            &mut self,
+            _: Vec<u8>,
+            _: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+        }
+    }
+
+    run(|| async {
+        let mut stream = WritableStream::builder(Full).spawn(spawn);
+
+        let result = timeout(async {
+            futures::AsyncWriteExt::write_all(&mut stream, b"x").await?;
+            futures::AsyncWriteExt::flush(&mut stream).await
+        })
+        .await;
+
+        let error = result.expect_err("the sink failed");
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    });
+}

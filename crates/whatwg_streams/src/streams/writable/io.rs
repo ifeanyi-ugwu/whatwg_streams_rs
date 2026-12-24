@@ -77,13 +77,12 @@ fn poll_completion(
 }
 
 fn io_error(error: StreamError) -> IoError {
-    let kind = match error {
+    match error {
         StreamError::Closing | StreamError::Closed | StreamError::TaskDropped => {
-            ErrorKind::BrokenPipe
+            IoError::new(ErrorKind::BrokenPipe, error.to_string())
         }
-        _ => ErrorKind::Other,
-    };
-    IoError::new(kind, error.to_string())
+        _ => error.into(),
+    }
 }
 
 impl<T, Sink> AsyncWrite for WritableStream<T, Sink, Unlocked>
