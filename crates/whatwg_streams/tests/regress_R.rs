@@ -4,19 +4,192 @@
 mod support;
 
 use futures::poll;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamResult,
+    CountQueuingStrategy, QueuingStrategy, ReadableSource, ReadableStream,
+    ReadableStreamDefaultController, StreamError, StreamResult,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
+type Captured = Arc<Mutex<Option<Controller>>>;
 
 /// Lets every task that can make progress do so, on the single thread `run` provides.
 async fn settle() {
     for _ in 0..32 {
         yield_now().await;
+    }
+}
+
+/// Enqueues nothing by itself. The test drives it through the controller it captures.
+#[derive(Clone, Default)]
+struct Push {
+    controller: Captured,
+    pulls: Arc<AtomicUsize>,
+    cancels: Arc<AtomicUsize>,
+}
+
+impl Push {
+    fn controller(&self) -> Controller {
+        let controller = self.controller.lock().unwrap();
+        controller.clone().expect("start() has run")
+    }
+}
+
+impl ReadableSource<u32> for Push {
+    async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+        *self.controller.lock().unwrap() = Some(controller.clone());
+        Ok(())
+    }
+
+    async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+        self.pulls.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        self.cancels.fetch_add(1, SeqCst);
+        Ok(())
+    }
+}
+
+mod sizes {
+    use super::*;
+
+    struct Fill {
+        enqueued: Arc<AtomicUsize>,
+        in_start: bool,
+    }
+
+    impl Fill {
+        fn fill(&self, controller: &Controller) -> StreamResult<()> {
+            // The cap stops a stale size from exhausting memory.
+            while controller.desired_size().unwrap_or(0) > 0 && self.enqueued.load(SeqCst) < 10_000
+            {
+                controller.enqueue(0)?;
+                self.enqueued.fetch_add(1, SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    impl ReadableSource<u32> for Fill {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            if self.in_start {
+                self.fill(controller)?;
+            }
+            Ok(())
+        }
+
+        async fn pull(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            self.fill(controller)
+        }
+    }
+
+    #[test]
+    fn fill_to_desired_size_terminates() {
+        run(|| async {
+            for in_start in [false, true] {
+                let enqueued = Arc::new(AtomicUsize::new(0));
+                let _stream = ReadableStream::builder(Fill {
+                    enqueued: enqueued.clone(),
+                    in_start,
+                })
+                .strategy(CountQueuingStrategy::new(3))
+                .spawn(spawn);
+                settle().await;
+                assert_eq!(enqueued.load(SeqCst), 3, "in_start: {in_start}");
+            }
+        });
+    }
+
+    #[test]
+    fn desired_size_drops_with_each_enqueue() {
+        run(|| async {
+            let source = Push::default();
+            let _stream = ReadableStream::builder(source.clone()).spawn(spawn);
+            settle().await;
+            let controller = source.controller();
+            let mut sizes = vec![controller.desired_size()];
+            for chunk in 0..3 {
+                controller.enqueue(chunk).unwrap();
+                sizes.push(controller.desired_size());
+            }
+            assert_eq!(sizes, [Some(1), Some(0), Some(-1), Some(-2)]);
+        });
+    }
+
+    #[test]
+    fn growing_size_does_not_underflow() {
+        struct Growing(AtomicUsize);
+        impl QueuingStrategy<u32> for Growing {
+            fn size(&self, _chunk: &u32) -> usize {
+                self.0.fetch_add(1, SeqCst) * 5 + 1
+            }
+            fn high_water_mark(&self) -> usize {
+                1
+            }
+        }
+
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32, 2, 3])
+                .strategy(Growing(AtomicUsize::new(0)))
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            settle().await;
+            for expected in [Some(1), Some(2), Some(3), None] {
+                assert_eq!(timeout(reader.read()).await, Ok(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn desired_size_counts_the_queue_while_closing() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(CountQueuingStrategy::new(4))
+                .spawn(spawn);
+            settle().await;
+            let controller = source.controller();
+            controller.enqueue(1).unwrap();
+            controller.close().unwrap();
+            assert_eq!(controller.desired_size(), Some(3));
+            settle().await;
+            assert_eq!(controller.desired_size(), Some(3));
+
+            let (_locked, reader) = stream.get_reader().unwrap();
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(controller.desired_size(), Some(0));
+        });
+    }
+
+    #[test]
+    fn ready_resolves_for_a_chunk_of_size_zero() {
+        struct Weightless;
+        impl QueuingStrategy<u32> for Weightless {
+            fn size(&self, _chunk: &u32) -> usize {
+                0
+            }
+            fn high_water_mark(&self) -> usize {
+                0
+            }
+        }
+
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(Weightless)
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            settle().await;
+            source.controller().enqueue(1).unwrap();
+            assert_eq!(timeout(reader.ready()).await, Ok(()));
+        });
     }
 }
 

@@ -16,6 +16,11 @@ use std::{
     task::{Context, Poll},
 };
 
+struct QueuedChunk<T> {
+    chunk: T,
+    size: usize,
+}
+
 struct CancelRequest {
     reason: Option<String>,
     completion: oneshot::Sender<StreamResult<()>>,
@@ -46,7 +51,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     shared: SharedPtr<SharedState<T>>,
 
     state: StreamState,
-    queue: VecDeque<T>,
+    queue: VecDeque<QueuedChunk<T>>,
     pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<T>>>>,
 
     /// Absent while a `source_call` or the `cancel_call` has it, and after `start()` or `pull()`
@@ -133,20 +138,21 @@ where
     fn apply_controller_msgs(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(msg)) = self.ctrl_rx.poll_next_unpin(cx) {
             match msg {
-                ControllerMsg::Enqueue { chunk } => {
+                ControllerMsg::Enqueue { chunk, size } => {
                     // No chunk may enter the queue once the stream is closing (close_pending),
                     // closed, or errored. The controller's enqueue() rejects this synchronously in
                     // the usual single-task case; this also drops a stray enqueue from a cross-task
                     // enqueue/close race (the controller is Clone and Send, so that race is real in
                     // Rust even though it cannot happen in single-threaded JS).
                     if self.close_pending || self.state != StreamState::Readable {
+                        self.shared.uncount(size);
                         continue;
                     }
                     if let Some(completion) = self.pending_reads.pop_front() {
+                        self.shared.uncount(size);
                         let _ = completion.send(Ok(Some(chunk)));
                     } else {
-                        self.shared.count(&chunk);
-                        self.queue.push_back(chunk);
+                        self.queue.push_back(QueuedChunk { chunk, size });
                         self.queue_changed();
                     }
                     // Enqueue re-arms the pull (spec: enqueue calls CallPullIfNeeded). This is
@@ -188,7 +194,7 @@ where
             let _ = completion.send(Err(self.shared.stored_error()));
             return;
         }
-        let Some(chunk) = self.queue.pop_front() else {
+        let Some(QueuedChunk { chunk, size }) = self.queue.pop_front() else {
             if self.state == StreamState::Closed {
                 let _ = completion.send(Ok(None));
             } else {
@@ -197,8 +203,8 @@ where
             }
             return;
         };
-        self.shared.uncount(self.shared.size_of(&chunk));
         let _ = completion.send(Ok(Some(chunk)));
+        self.shared.uncount(size);
         self.queue_changed();
         // A read's pull steps re-arm the pull (spec: PullSteps calls CallPullIfNeeded), whether it
         // dequeued or parked as a pending read.
@@ -259,8 +265,8 @@ where
     }
 
     fn clear_queue(&mut self) {
-        for chunk in self.queue.drain(..) {
-            self.shared.uncount(self.shared.size_of(&chunk));
+        for QueuedChunk { size, .. } in self.queue.drain(..) {
+            self.shared.uncount(size);
         }
         self.queue_changed();
     }

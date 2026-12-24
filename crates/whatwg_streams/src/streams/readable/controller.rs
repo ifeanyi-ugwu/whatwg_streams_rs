@@ -10,7 +10,7 @@ use std::{
 
 // ----------- Controller Messages -----------
 pub(super) enum ControllerMsg<T> {
-    Enqueue { chunk: T },
+    Enqueue { chunk: T, size: usize },
     Close,
     Error(StreamError),
 }
@@ -23,8 +23,10 @@ pub(super) struct SharedState<T> {
     // Locked only for a call to `size()`, which is user code: nothing else may need this lock.
     strategy: Mutex<BoxedStrategyStatic<T>>,
     high_water_mark: SharedPtr<AtomicUsize>,
+    /// Includes chunks `enqueue()` has accepted that the task has not processed yet.
     queue_total_size: SharedPtr<AtomicUsize>,
-    /// Chunks a `read()` would get at once.
+    /// Chunks a `read()` would get at once. Unlike `queue_total_size`, this leaves out chunks the
+    /// task has yet to process, since an earlier read may be waiting for those.
     readable_chunks: AtomicUsize,
     closed: SharedPtr<AtomicBool>,
     errored: SharedPtr<AtomicBool>,
@@ -63,13 +65,12 @@ impl<T> SharedState<T> {
         }
     }
 
-    pub(super) fn size_of(&self, chunk: &T) -> usize {
-        self.strategy.lock().size(chunk)
-    }
-
-    pub(super) fn count(&self, chunk: &T) {
-        self.queue_total_size
-            .fetch_add(self.size_of(chunk), Ordering::AcqRel);
+    /// Measures a chunk and counts it as queued. The caller keeps the size and hands it to
+    /// [`uncount`](Self::uncount), because `size()` may answer differently the next time.
+    pub(super) fn count(&self, chunk: &T) -> usize {
+        let size = self.strategy.lock().size(chunk);
+        self.queue_total_size.fetch_add(size, Ordering::AcqRel);
+        size
     }
 
     pub(super) fn uncount(&self, size: usize) {
@@ -198,6 +199,12 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         self.is_stream_unusable()
     }
 
+    /// How much more the queue can take before it reaches the high-water mark. Negative when it
+    /// is over, `Some(0)` once closed, and `None` once errored.
+    ///
+    /// A chunk counts from the moment [`enqueue`](Self::enqueue) returns, so a source can fill the
+    /// queue with `while controller.desired_size() > Some(0)`. A chunk meant for a `read()` that is
+    /// already waiting counts too, until the stream's task delivers it.
     pub fn desired_size(&self) -> Option<isize> {
         self.shared.desired_size()
     }
@@ -243,9 +250,13 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             ));
         }
 
+        let size = self.shared.count(&chunk);
         self.tx
-            .unbounded_send(ControllerMsg::Enqueue { chunk })
-            .map_err(|_| StreamError::from("Failed to enqueue chunk"))
+            .unbounded_send(ControllerMsg::Enqueue { chunk, size })
+            .map_err(|_| {
+                self.shared.uncount(size);
+                StreamError::from("Failed to enqueue chunk")
+            })
     }
 
     pub fn error(&self, error: StreamError) -> StreamResult<()> {

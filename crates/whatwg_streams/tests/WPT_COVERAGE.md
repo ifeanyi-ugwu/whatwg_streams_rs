@@ -88,7 +88,7 @@ controller `desired_size`/`close`/`enqueue`/`error` guards, and reader-lock excl
 Added behaviours: two concurrently-pending `read()`s resolve together with `None` on close
 and reject with the same error on error (`two_pending_reads_*`); cancelling before `start()`
 finishes prevents `pull()` from ever running (`cancel_before_start_finishes_prevents_pull`);
-and `desired_size` reflects HWM minus the committed queue depth, not just the empty-queue
+and `desired_size` reflects HWM minus the queue depth, not just the empty-queue
 case (`controller_desired_size_reflects_queue_depth`). A surplus `controller.error()` is a
 no-op — the first error wins (`controller_surplus_error_is_noop_first_wins`), matching the
 writable side; the `ControllerMsg::Error` handler applies only while the stream is still
@@ -117,12 +117,12 @@ the same frame (`default_controller_desired_size_when_closed_and_errored`). A cl
 still draining stays `readable`, keeping `HWM − queue` until it empties. `desired_size()` previously
 collapsed closed to `None`, the same divergence fixed for byte streams.
 
-`desired_size`'s synchronous per-enqueue decrement and negative overshoot (WPT
-`count-queuing-strategy-integration.any.js`) are **not portable**. `controller.enqueue()` is
-an async channel message the stream task commits later, not a synchronous queue mutation, and
-`pull()` fires only while `desired_size > 0` — so a negative `desired_size` is never surfaced
-through the source API. Only the committed, quiescent depth is observable, which the added
-test pins. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
+`desired_size` drops with each `controller.enqueue()` and goes negative past the high-water mark
+(WPT `count-queuing-strategy-integration.any.js`), pinned by
+`desired_size_drops_with_each_enqueue` and `fill_to_desired_size_terminates` in
+`regress_R.rs`. One difference remains: a chunk meant for a `read()` that is already waiting
+is measured with `size()` and counted until the stream task delivers it, where the spec hands it
+over inside `enqueue()` and never measures it. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
 reason: the queue total is a `usize` and `QueuingStrategy::size(&T) -> usize`, so the f64
 precision drift and clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
 constructor-ordering (§6); `read-task-handling` / `templated` are microtask-scheduling and
