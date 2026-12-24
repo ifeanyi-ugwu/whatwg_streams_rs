@@ -22,8 +22,7 @@ async fn reads_items_sequentially_from_iterator() {
 #[tokio_localset_test::localset_test]
 async fn transitions_to_closed_state_after_exhaustion() {
     let data = vec![1, 2, 3];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     assert!(!reader.0.closed.load(std::sync::atomic::Ordering::Acquire));
@@ -50,8 +49,7 @@ async fn handles_empty_stream_immediately() {
 #[tokio_localset_test::localset_test]
 async fn enforces_stream_locking_correctly() {
     let data = vec![1, 2, 3];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
     assert!(!stream.locked());
 
@@ -63,8 +61,7 @@ async fn enforces_stream_locking_correctly() {
 #[tokio_localset_test::localset_test]
 async fn auto_unlocks_on_reader_drop() {
     let data = vec![1, 2, 3];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let locked_ref = SharedPtr::clone(&stream.locked);
 
     {
@@ -77,8 +74,7 @@ async fn auto_unlocks_on_reader_drop() {
 #[tokio_localset_test::localset_test]
 async fn cancels_stream_and_stops_reading() {
     let data = vec![1, 2, 3, 4, 5];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));
@@ -94,8 +90,7 @@ async fn cancels_stream_and_stops_reading() {
 #[tokio_localset_test::localset_test]
 async fn cancels_without_reason() {
     let data = vec![1, 2, 3];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     reader.cancel(None).await.unwrap();
@@ -146,8 +141,7 @@ async fn integrates_with_async_streams() {
     let items = vec![10, 20, 30];
     let async_stream = stream::iter(items.clone());
 
-    let readable_stream =
-        ReadableStream::from_stream(async_stream).spawn(tokio::task::spawn_local);
+    let readable_stream = ReadableStream::from_stream(async_stream).spawn(tokio::task::spawn_local);
     let (_locked, reader) = readable_stream.get_reader().unwrap();
 
     for expected in items {
@@ -414,8 +408,7 @@ async fn controller_errors_stream_correctly() {
 #[tokio_localset_test::localset_test]
 async fn handles_concurrent_read_attempts() {
     let data: Vec<i32> = (0..10).collect();
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     let read1 = reader.read();
@@ -431,8 +424,7 @@ async fn handles_concurrent_read_attempts() {
 #[tokio_localset_test::localset_test]
 async fn notifies_when_closed() {
     let data = vec![1];
-    let stream =
-        ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let (_locked, reader) = stream.get_reader().unwrap();
 
     let close_future = reader.closed();

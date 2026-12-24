@@ -35,8 +35,7 @@ async fn transforms_data_through_pipe() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let transform =
-        TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
+    let transform = TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
 
     let result_stream = source_stream
         .pipe_through(transform, None)
@@ -87,8 +86,7 @@ async fn handles_empty_input_stream() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let transform =
-        TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
+    let transform = TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
     let result_stream = source_stream.pipe_through(transform, None).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
@@ -103,14 +101,12 @@ async fn chains_multiple_transformations() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let transform1 =
-        TransformStream::builder(DoubleTransformer).spawn(tokio::task::spawn_local);
+    let transform1 = TransformStream::builder(DoubleTransformer).spawn(tokio::task::spawn_local);
     let intermediate_stream = source_stream.pipe_through(transform1, None).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
 
-    let transform2 =
-        TransformStream::builder(DoubleTransformer).spawn(tokio::task::spawn_local);
+    let transform2 = TransformStream::builder(DoubleTransformer).spawn(tokio::task::spawn_local);
     let result_stream = intermediate_stream
         .pipe_through(transform2, None)
         .spawn(|fut| {
@@ -130,8 +126,7 @@ async fn respects_pipe_options() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let transform =
-        TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
+    let transform = TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
 
     let options = StreamPipeOptions {
         prevent_close: false,

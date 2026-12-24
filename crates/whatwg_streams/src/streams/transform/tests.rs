@@ -180,8 +180,7 @@ async fn test_transform_error_handling() {
 #[tokio_localset_test::localset_test]
 async fn test_empty_stream() {
     let transformer = UppercaseTransformer;
-    let transform_stream =
-        TransformStream::builder(transformer).spawn(tokio::task::spawn_local);
+    let transform_stream = TransformStream::builder(transformer).spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
     let (_, writer) = writable.get_writer().unwrap();
     let (_, reader) = readable.get_reader().unwrap();

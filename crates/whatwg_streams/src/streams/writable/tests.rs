@@ -329,8 +329,7 @@ impl WritableSink<Vec<u8>> for DummySink {
 async fn desired_size_returns_none_when_closed_or_errored() {
     // closed → Some(0)
     {
-        let stream =
-            WritableStream::builder(DummySink::default()).spawn(tokio::task::spawn_local);
+        let stream = WritableStream::builder(DummySink::default()).spawn(tokio::task::spawn_local);
         let (_locked, writer) = stream.get_writer().expect("get writer");
         writer.close().await.expect("close");
         assert_eq!(
