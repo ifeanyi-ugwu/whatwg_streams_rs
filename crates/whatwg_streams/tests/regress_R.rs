@@ -916,6 +916,54 @@ mod cancelled_reads {
         });
     }
 
+    #[test]
+    fn byte_unread_chunk_is_discarded_by_cancel() {
+        run(|| async {
+            // One chunk leaves the stream closed when it is cancelled, three leave it open.
+            for chunks in [vec![&b"ab"[..]], vec![b"ab", b"cd", b"ef"]] {
+                for unread_first in [true, false] {
+                    let stream = byte_stream(chunks.clone());
+                    let (_locked, reader) = stream.get_reader().unwrap();
+                    let mut read = Some(Box::pin(reader.read()));
+                    assert!(poll!(read.as_mut().unwrap()).is_pending());
+                    settle().await;
+                    if unread_first {
+                        read = None;
+                    }
+                    assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+                    drop(read);
+                    assert_eq!(timeout(reader.read()).await, Ok(None), "{unread_first}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn byte_cancel_returns_when_the_stream_closed_and_then_failed() {
+        struct CloseThenFail;
+        impl ReadableByteSource for CloseThenFail {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                controller.enqueue(&b"ab"[..])?;
+                controller.close()?;
+                Err("late".into())
+            }
+        }
+
+        run(|| async {
+            let stream = ReadableStream::builder_bytes(CloseThenFail)
+                .strategy(CountQueuingStrategy::new(8))
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            // Too small for the chunk, so the queue still holds a byte.
+            let _ = timeout(reader.read(&mut [0u8; 1])).await;
+            settle().await;
+            let _ = timeout(reader.cancel(None)).await;
+        });
+    }
+
     // Delivery and abandonment race here, so this needs tasks on separate threads.
     #[cfg(feature = "send")]
     #[test]
