@@ -6,16 +6,27 @@ use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
 use futures::future::{Either, select};
-use std::future::Future;
+use std::{future::Future, pin::pin};
+
+/// Why a pipe stopped moving chunks.
+enum End {
+    SourceClosed,
+    SourceErrored(StreamError),
+    DestinationClosed,
+    DestinationErrored(StreamError),
+    Signalled(Option<String>),
+}
+
+impl End {
+    fn of_destination(closed: StreamResult<()>) -> Self {
+        closed.map_or_else(Self::DestinationErrored, |()| Self::DestinationClosed)
+    }
+}
 
 impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
 where
     S: StreamTypeMarker,
 {
-    #[allow(
-        clippy::collapsible_if,
-        reason = "let chains would raise the minimum Rust version to 1.88"
-    )]
     async fn pipe_to_inner<Sink>(
         self,
         destination: &WritableStream<T, Sink>,
@@ -28,125 +39,78 @@ where
         let (_, writer) = destination.get_writer()?;
         let (_stream, reader) = self.get_reader()?;
 
-        let pipe_loop = async {
-            use futures::FutureExt;
+        let transfer = async {
             loop {
-                // Check writer state before pulling (detects backpressure and errors
-                // from the *previous* iteration's fire-and-forget write, if they have
-                // already propagated by the time we loop back).
-                if let Err(write_err) = writer.ready().await {
-                    // Spec shutdown-with-action: cancel the source; a rejected cancel
-                    // takes precedence over the write error as the pipe's rejection
-                    // (finalize(r)), otherwise reject with the original write error.
-                    if !options.prevent_cancel {
-                        reader.cancel(Some(write_err.to_string())).await?;
-                    }
-                    return Err(write_err);
+                if let Err(err) = writer.ready().await {
+                    return End::DestinationErrored(err);
                 }
 
-                // Race: wait for the next chunk vs. the writer reaching a final state.
-                //
-                // A fire-and-forget write that errors the sink propagates asynchronously.
-                // If the source then blocks in pull(), writer.ready() at the top of the
-                // next iteration will never be reached — the pipe deadlocks. Selecting
-                // writer.closed() alongside reader.read() breaks that deadlock: when the
-                // writer enters an errored state the closed arm fires immediately, we
-                // cancel the source, and the pipe terminates cleanly.
-                let read_result = {
-                    let read_fut = reader.read().fuse();
-                    let mut closed_fut = writer.closed().fuse();
-                    futures::pin_mut!(read_fut);
-
-                    futures::select! {
-                        r = read_fut => r,
-                        c = closed_fut => {
-                            match c {
-                                Err(write_err) => {
-                                    // A prior write errored the stream while source blocked.
-                                    // Shutdown-with-action: a rejected source.cancel() takes
-                                    // precedence over the write error (spec finalize(r)).
-                                    if !options.prevent_cancel {
-                                        reader.cancel(Some(write_err.to_string())).await?;
-                                    }
-                                    return Err(write_err);
-                                }
-                                Ok(()) => {
-                                    // The destination closed while the pipe was still
-                                    // live (it started closed, or was closed by someone
-                                    // else). Closing propagates backward: cancel the
-                                    // source so it can release resources, and reject —
-                                    // a chunk cannot be piped into a closed stream. If
-                                    // the cancel itself fails, that failure is what
-                                    // pipeTo rejects with.
-                                    let reason =
-                                        "cannot pipe to a closed writable stream".to_string();
-                                    let mut result_err = StreamError::from(reason.clone());
-                                    if !options.prevent_cancel {
-                                        if let Err(cancel_err) =
-                                            reader.cancel(Some(reason)).await
-                                        {
-                                            result_err = cancel_err;
-                                        }
-                                    }
-                                    return Err(result_err);
-                                }
-                            }
-                        }
-                    }
+                // The destination can fail while the source has nothing to read.
+                let closed = pin!(writer.closed());
+                let read = pin!(reader.read());
+                let chunk = match select(closed, read).await {
+                    Either::Left((closed, _)) => return End::of_destination(closed),
+                    Either::Right((Ok(Some(chunk)), _)) => chunk,
+                    Either::Right((Ok(None), _)) => return End::SourceClosed,
+                    Either::Right((Err(err), _)) => return End::SourceErrored(err),
                 };
-
-                match read_result {
-                    Ok(Some(chunk)) => {
-                        // Fire-and-forget: spec-faithful pipelined write.
-                        drop(writer.write(chunk));
-                    }
-                    Ok(None) => {
-                        if !options.prevent_close {
-                            writer.close().await?;
-                        }
-                        return Ok(());
-                    }
-                    Err(read_err) => {
-                        if !options.prevent_abort {
-                            writer.abort(Some(read_err.to_string())).await?;
-                        }
-                        return Err(read_err);
-                    }
-                }
+                // Not awaited: the spec fills the destination's queue ahead of the sink.
+                drop(writer.write(chunk));
             }
         };
 
-        // Run with abort support if provided
-        if let Some(signal) = options.signal {
-            let abort_fut = signal.aborted_future();
-            futures::pin_mut!(pipe_loop, abort_fut);
-            // `select` polls the abort future first, so an already-fired signal
-            // wins before the pipe does any work.
-            match select(abort_fut, pipe_loop).await {
-                Either::Right((result, _)) => result,
-                Either::Left(((), _pipe_loop)) => {
-                    // Spec shutdown-with-action: cancel the source and abort the
-                    // destination with the signal's reason, then reject with the
-                    // action's failure if one occurred — a sink.abort() rejection
-                    // preferred over a source.cancel() one — otherwise with the
-                    // abort reason itself.
-                    let reason = signal.reason();
-                    let mut action_error = None;
-                    if !options.prevent_cancel {
-                        if let Err(e) = reader.cancel(reason.clone()).await {
-                            action_error = Some(e);
-                        }
-                    }
-                    if !options.prevent_abort {
-                        if let Err(e) = writer.abort(reason.clone()).await {
-                            action_error = Some(e);
-                        }
-                    }
-                    Err(action_error.unwrap_or(StreamError::Aborted(reason)))
-                }
+        let end = match &options.signal {
+            // The signal is polled first, so one that has already fired stops the pipe before it
+            // does any work. From here on it is not watched: a shutdown that has started runs to
+            // its end.
+            Some(signal) => match select(pin!(signal.aborted_future()), pin!(transfer)).await {
+                Either::Left(_) => End::Signalled(signal.reason()),
+                Either::Right((end, _)) => end,
+            },
+            None => transfer.await,
+        };
+
+        let cancel_source = |reason| async {
+            if options.prevent_cancel {
+                return Ok(());
             }
-        } else {
-            pipe_loop.await
+            reader.cancel(reason).await
+        };
+        let abort_destination = |reason| async {
+            if options.prevent_abort {
+                return Ok(());
+            }
+            writer.abort(reason).await
+        };
+
+        // Each arm is the spec's "shutdown with an action": if the action fails, that failure is
+        // what the pipe reports.
+        match end {
+            End::SourceClosed => {
+                if options.prevent_close {
+                    return Ok(());
+                }
+                writer.close().await
+            }
+            End::SourceErrored(err) => {
+                abort_destination(Some(err.to_string())).await?;
+                Err(err)
+            }
+            End::DestinationClosed => {
+                let reason = "cannot pipe to a closed writable stream";
+                cancel_source(Some(reason.to_string())).await?;
+                Err(reason.into())
+            }
+            End::DestinationErrored(err) => {
+                cancel_source(Some(err.to_string())).await?;
+                Err(err)
+            }
+            End::Signalled(reason) => {
+                let cancelled = cancel_source(reason.clone()).await;
+                let aborted = abort_destination(reason.clone()).await;
+                aborted.and(cancelled)?;
+                Err(StreamError::Aborted(reason))
+            }
         }
     }
 
@@ -259,5 +223,8 @@ pub struct StreamPipeOptions {
     pub prevent_close: bool,
     pub prevent_abort: bool,
     pub prevent_cancel: bool,
+    /// Stops the pipe: the source is cancelled and the destination aborted, both with the signal's
+    /// reason, and chunks still queued in the destination are rejected. Ignored once the pipe has
+    /// begun to shut down because one of its ends closed or failed.
     pub signal: Option<AbortSignal>,
 }
