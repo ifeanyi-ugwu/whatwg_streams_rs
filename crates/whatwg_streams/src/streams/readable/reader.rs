@@ -1,4 +1,6 @@
-use super::{ReadableStream, StreamCommand, StreamError, StreamTypeMarker};
+use super::{
+    ReadableStream, ReadableStreamDefaultController, StreamCommand, StreamError, StreamTypeMarker,
+};
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::shared::StreamResult;
@@ -21,36 +23,15 @@ where
         ReadableStreamDefaultReader(stream)
     }
 
-    fn is_byte_stream(&self) -> bool {
-        self.0.byte_state.is_some()
+    fn default_controller(&self) -> Option<&ReadableStreamDefaultController<T>> {
+        StreamType::as_default_controller(&self.0.controller)
     }
 
     pub async fn closed(&self) -> StreamResult<()> {
-        if self.is_byte_stream() {
-            return self.0.byte_state.as_ref().unwrap().closed().await;
+        match self.default_controller() {
+            Some(controller) => poll_fn(|cx| controller.shared.poll_closed(cx)).await,
+            None => self.0.byte_state.as_ref().unwrap().closed().await,
         }
-
-        poll_fn(|cx| {
-            if self.0.errored.load(Ordering::Acquire) {
-                let error = self
-                    .0
-                    .stored_error
-                    .read()
-                    .clone()
-                    .unwrap_or_else(|| "Stream is errored".into());
-                return Poll::Ready(Err(error));
-            }
-            if self.0.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            let waker = cx.waker().clone();
-            let _ = self
-                .0
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterClosedWaker { waker });
-            Poll::Pending
-        })
-        .await
     }
 
     pub async fn cancel(&self, reason: Option<String>) -> StreamResult<()> {
@@ -73,42 +54,10 @@ where
     /// Useful for back-pressure-aware producers that want to avoid building up an
     /// unbounded queue of inflight reads.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
-        poll_fn(|cx| {
-            if self.0.errored.load(Ordering::Acquire) {
-                let error = self
-                    .0
-                    .stored_error
-                    .read()
-                    .clone()
-                    .unwrap_or_else(|| "Stream is errored".into());
-                return Poll::Ready(Err(error));
-            }
-            if self.0.closed.load(Ordering::Acquire)
-                || self.0.queue_total_size.load(Ordering::Acquire) > 0
-            {
-                return Poll::Ready(Ok(()));
-            }
-            let waker = cx.waker().clone();
-            let _ = self
-                .0
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
-            // Re-check after registration to close the race between checking and registering.
-            if self.0.errored.load(Ordering::Acquire) {
-                let error = self
-                    .0
-                    .stored_error
-                    .read()
-                    .clone()
-                    .unwrap_or_else(|| "Stream is errored".into());
-                return Poll::Ready(Err(error));
-            }
-            if self.0.closed.load(Ordering::Acquire)
-                || self.0.queue_total_size.load(Ordering::Acquire) > 0
-            {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
+        poll_fn(|cx| match self.default_controller() {
+            Some(controller) => controller.shared.poll_ready(cx),
+            // A byte stream does not report readiness to its default reader.
+            None => Poll::Pending,
         })
     }
 

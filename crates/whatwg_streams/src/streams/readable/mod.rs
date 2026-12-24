@@ -22,8 +22,8 @@ pub use super::{
     writable::{WritableSink, WritableStream},
 };
 
-use self::task::readable_stream_task;
-use super::shared::{StreamResult, WakerSet};
+use self::{controller::SharedState, task::ReadableStreamTask};
+use super::shared::StreamResult;
 use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
@@ -36,13 +36,12 @@ use futures::{
 };
 use parking_lot::RwLock;
 use std::{
-    collections::VecDeque,
     future::Future,
     io::Result as IoResult,
     marker::PhantomData,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +58,25 @@ pub struct ByteStream;
 // ----------- Stream Type Marker Trait -----------
 pub trait StreamTypeMarker: MaybeSend + 'static {
     type Controller<T: MaybeSend + 'static>: MaybeSend + MaybeSync + Clone + 'static;
+
+    /// The controller, for a stream type whose state lives behind the default controller. Lets the
+    /// reader, which serves both stream types, reach that state.
+    #[doc(hidden)]
+    fn as_default_controller<T: MaybeSend + 'static>(
+        _controller: &Self::Controller<T>,
+    ) -> Option<&ReadableStreamDefaultController<T>> {
+        None
+    }
 }
 
 impl StreamTypeMarker for DefaultStream {
     type Controller<T: MaybeSend + 'static> = ReadableStreamDefaultController<T>;
+
+    fn as_default_controller<T: MaybeSend + 'static>(
+        controller: &Self::Controller<T>,
+    ) -> Option<&ReadableStreamDefaultController<T>> {
+        Some(controller)
+    }
 }
 
 impl StreamTypeMarker for ByteStream {
@@ -105,55 +119,6 @@ enum StreamCommand<T> {
         reason: Option<String>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
-    RegisterReadyWaker {
-        waker: Waker,
-    },
-    RegisterClosedWaker {
-        waker: Waker,
-    },
-}
-
-// ----------- Inner State -----------
-struct ReadableStreamInner<T, Source> {
-    state: StreamState,
-    queue: VecDeque<T>,
-    queue_total_size: usize,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
-    source: Option<Source>,
-    cancel_requested: bool,
-    cancel_reason: Option<String>,
-    cancel_completions: Vec<oneshot::Sender<StreamResult<()>>>,
-    pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<T>>>>,
-    ready_wakers: WakerSet,
-    closed_wakers: WakerSet,
-    stored_error: Option<StreamError>,
-    pulling: bool,
-}
-
-impl<T: MaybeSend + 'static, Source> ReadableStreamInner<T, Source> {
-    fn new(source: Source, strategy: crate::platform::BoxedStrategyStatic<T>) -> Self {
-        Self {
-            state: StreamState::Readable,
-            queue: VecDeque::new(),
-            queue_total_size: 0,
-            strategy,
-            source: Some(source),
-            cancel_requested: false,
-            cancel_reason: None,
-            cancel_completions: Vec::new(),
-            pending_reads: VecDeque::new(),
-            ready_wakers: WakerSet::new(),
-            closed_wakers: WakerSet::new(),
-            stored_error: None,
-            pulling: false,
-        }
-    }
-
-    fn get_stored_error(&self) -> StreamError {
-        self.stored_error
-            .clone()
-            .unwrap_or_else(|| StreamError::from("Stream is errored"))
-    }
 }
 
 // ----------- Main ReadableStream with Typestate -----------
@@ -168,6 +133,7 @@ where
     errored: SharedPtr<AtomicBool>,
     locked: SharedPtr<AtomicBool>,
     stored_error: SharedPtr<RwLock<Option<StreamError>>>,
+    /// Set once at construction. The controllers compute the current value.
     desired_size: SharedPtr<AtomicIsize>,
     pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
     pub(crate) byte_state: Option<SharedPtr<dyn ByteStreamStateInterface>>,
@@ -222,35 +188,16 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
         let desired_size = SharedPtr::new(AtomicIsize::new(strategy.high_water_mark() as isize));
 
-        let inner = ReadableStreamInner::new(source, strategy);
-
-        let close_requested = SharedPtr::new(AtomicBool::new(false));
-        let error_requested = SharedPtr::new(AtomicBool::new(false));
-
-        let controller = ReadableStreamDefaultController::new(
-            ctrl_tx.clone(),
-            SharedPtr::clone(&queue_total_size),
+        let shared = SharedPtr::new(SharedState::new(
+            strategy,
             SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&desired_size),
-            SharedPtr::clone(&closed),
-            SharedPtr::clone(&errored),
-            SharedPtr::clone(&close_requested),
-            SharedPtr::clone(&error_requested),
-        );
-
-        let task_fut = readable_stream_task(
-            command_rx,
-            ctrl_rx,
-            inner,
             SharedPtr::clone(&queue_total_size),
-            SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&desired_size),
             SharedPtr::clone(&closed),
             SharedPtr::clone(&errored),
             SharedPtr::clone(&stored_error),
-            ctrl_tx,
-            controller.clone(),
-        );
+        ));
+        let controller = ReadableStreamDefaultController::new(ctrl_tx, shared);
+        let task = ReadableStreamTask::new(source, command_rx, ctrl_rx, controller.clone());
 
         let stream = Self {
             command_tx,
@@ -267,7 +214,7 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
             _phantom: PhantomData,
         };
 
-        (stream, Box::pin(task_fut))
+        (stream, Box::pin(task.run()))
     }
 }
 

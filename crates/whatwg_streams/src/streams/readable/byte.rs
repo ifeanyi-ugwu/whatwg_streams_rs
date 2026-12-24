@@ -525,7 +525,6 @@ async fn readable_byte_stream_task<Source>(
                         }
                         let _ = completion.send(cancel_result);
                     }
-                    Some(_) => {}
                     None => {
                         // Command channel closed - exit only if no pending reads
                         if pending_reads.is_empty() {
