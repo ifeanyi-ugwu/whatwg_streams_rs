@@ -328,9 +328,7 @@ where
     ) -> Poll<IoResult<usize>> {
         match self.byte_state.as_ref().unwrap().poll_read_into(cx, buf) {
             Poll::Ready(Ok(bytes)) => Poll::Ready(Ok(bytes)),
-            Poll::Ready(Err(stream_err)) => {
-                Poll::Ready(Err(std::io::Error::other(stream_err.to_string())))
-            }
+            Poll::Ready(Err(stream_err)) => Poll::Ready(Err(stream_err.into())),
             Poll::Pending => Poll::Pending,
         }
     }

@@ -840,3 +840,22 @@ mod cancelled_reads {
         assert_eq!(received, (0..CHUNKS).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn async_read_keeps_error_kind() {
+    struct Truncated;
+    impl ReadableByteSource for Truncated {
+        async fn pull(&mut self, _: &mut ReadableByteStreamController) -> StreamResult<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
+        }
+    }
+
+    run(|| async {
+        let mut stream = ReadableStream::builder_bytes(Truncated).spawn(spawn);
+
+        let result = timeout(futures::AsyncReadExt::read(&mut stream, &mut [0u8; 4])).await;
+
+        let error = result.expect_err("the source errored");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    });
+}
