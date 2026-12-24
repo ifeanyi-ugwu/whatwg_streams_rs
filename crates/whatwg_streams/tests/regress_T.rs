@@ -9,7 +9,8 @@ use std::sync::{
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
-    QueuingStrategy, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+    QueuingStrategy, StreamError, StreamResult, TransformStream, TransformStreamDefaultController,
+    Transformer,
 };
 
 type Controller = TransformStreamDefaultController<u32>;
@@ -30,11 +31,16 @@ fn message<T: std::fmt::Debug>(result: StreamResult<T>) -> String {
 #[derive(Clone, Default)]
 struct Identity {
     transformed: Arc<AtomicUsize>,
+    cancelled_with: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl Identity {
     fn transformed(&self) -> usize {
         self.transformed.load(SeqCst)
+    }
+
+    fn cancelled_with(&self) -> Vec<Option<String>> {
+        self.cancelled_with.lock().unwrap().clone()
     }
 }
 
@@ -42,6 +48,11 @@ impl Transformer<u32, u32> for Identity {
     async fn transform(&mut self, chunk: u32, controller: &mut Controller) -> StreamResult<()> {
         self.transformed.fetch_add(1, SeqCst);
         controller.enqueue(chunk)
+    }
+
+    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        self.cancelled_with.lock().unwrap().push(reason);
+        Ok(())
     }
 }
 
@@ -227,6 +238,94 @@ mod flush {
             assert_eq!(message(timeout(writer.close()).await), expected);
             assert_eq!(message(timeout(writer.closed()).await), expected);
             assert_eq!(message(timeout(reader.closed()).await), expected);
+        });
+    }
+}
+
+mod parked_write {
+    use super::*;
+
+    type Captured = Arc<Mutex<Option<Controller>>>;
+
+    #[test]
+    fn abort_rejects_write_parked_on_backpressure() {
+        run(|| async {
+            let transformer = Identity::default();
+            let (readable, writable) = TransformStream::builder(transformer.clone())
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let parked = writer.write(1);
+            settle().await;
+
+            let reason = Some("stop".to_string());
+            assert_eq!(timeout(writer.abort(reason.clone())).await, Ok(()));
+            let aborted = StreamError::Aborted(reason.clone());
+            assert_eq!(timeout(parked).await, Err(aborted.clone()));
+            assert_eq!(transformer.transformed(), 0, "transform() ran after abort");
+            assert_eq!(transformer.cancelled_with(), [reason]);
+            assert_eq!(timeout(reader.read()).await, Err(aborted));
+        });
+    }
+
+    #[test]
+    fn cancel_rejects_write_parked_on_backpressure() {
+        run(|| async {
+            let transformer = Identity::default();
+            let (readable, writable) = TransformStream::builder(transformer.clone())
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let parked = writer.write(1);
+            settle().await;
+
+            let reason = Some("enough".to_string());
+            assert_eq!(timeout(reader.cancel(reason.clone())).await, Ok(()));
+            let expected = "enough";
+            assert_eq!(message(timeout(parked).await), expected);
+            assert_eq!(message(timeout(writer.closed()).await), expected);
+            assert_eq!(transformer.transformed(), 0, "transform() ran after cancel");
+            assert_eq!(transformer.cancelled_with(), [reason]);
+        });
+    }
+
+    #[test]
+    fn controller_error_rejects_write_parked_on_backpressure() {
+        struct Leaky {
+            controller: Captured,
+            transformed: Arc<AtomicUsize>,
+        }
+        impl Transformer<u32, u32> for Leaky {
+            async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+                *self.controller.lock().unwrap() = Some(controller.clone());
+                Ok(())
+            }
+
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                self.transformed.fetch_add(1, SeqCst);
+                Ok(())
+            }
+        }
+        run(|| async {
+            let controller = Captured::default();
+            let transformed = Arc::new(AtomicUsize::new(0));
+            let (_readable, writable) = TransformStream::builder(Leaky {
+                controller: controller.clone(),
+                transformed: transformed.clone(),
+            })
+            .spawn(spawn)
+            .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let parked = writer.write(1);
+            settle().await;
+
+            let controller = controller.lock().unwrap().clone().expect("start() has run");
+            controller.error("upstream failed".into()).unwrap();
+            let expected = "upstream failed";
+            assert_eq!(message(timeout(parked).await), expected);
+            assert_eq!(transformed.load(SeqCst), 0, "transform() ran after error");
         });
     }
 }

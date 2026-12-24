@@ -346,7 +346,7 @@ readable is canceled" tests assert a *rejection* in their bodies — the title i
 naming quirk — matching the covered reject-on-cancel behaviour.) Added: a write parked on
 readable backpressure rejects when the writable is aborted (`errors.any.js` — the abort-side
 complement to the covered cancel-side `readable_cancel_clears_backpressure_and_closes_writer`),
-pinned by `abort_rejects_write_parked_on_backpressure`; and when `writable.close()` wins a
+pinned by `abort_rejects_write_parked_on_backpressure` in `regress_T.rs`; and when `writable.close()` wins a
 race with a parallel `readable.cancel()`, `flush()` runs, `transformer.cancel()` is not
 called, and both sides resolve cleanly (`flush.any.js` — `close_flush_wins_over_parallel_cancel`),
 the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`.

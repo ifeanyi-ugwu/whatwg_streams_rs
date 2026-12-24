@@ -1353,7 +1353,10 @@ async fn abort_rejects_queued_write_through_transform() {
     }
 
     let gate = Arc::new(tokio::sync::Notify::new());
-    let ts = TransformStream::builder(GateT { gate: gate.clone() }).spawn(tokio::spawn);
+    // Readable HWM 1, so that write(1) reaches transform() with nobody reading.
+    let ts = TransformStream::builder(GateT { gate: gate.clone() })
+        .readable_strategy(CountQueuingStrategy::new(1))
+        .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, _reader) = readable.get_reader().unwrap();
