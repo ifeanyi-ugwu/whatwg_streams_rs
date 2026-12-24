@@ -14,7 +14,7 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
+    BackpressureMode, ByteStream, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
     ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
     StreamError, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
 };
@@ -152,6 +152,43 @@ mod sizes {
             for expected in [Some(1), Some(2), Some(3), None] {
                 assert_eq!(timeout(reader.read()).await, Ok(expected));
             }
+        });
+    }
+
+    #[test]
+    fn size_can_enqueue_on_its_own_stream() {
+        struct Reentrant {
+            controller: Captured,
+            entered: AtomicUsize,
+        }
+        impl QueuingStrategy<u32> for Reentrant {
+            fn size(&self, _chunk: &u32) -> usize {
+                if self.entered.fetch_add(1, SeqCst) == 0 {
+                    let controller = self.controller.lock().unwrap().clone().unwrap();
+                    controller.enqueue(99).unwrap();
+                }
+                1
+            }
+            fn high_water_mark(&self) -> usize {
+                5
+            }
+        }
+
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(Reentrant {
+                    controller: source.controller.clone(),
+                    entered: AtomicUsize::new(0),
+                })
+                .spawn(spawn);
+            settle().await;
+            source.controller().enqueue(1).unwrap();
+            assert_eq!(source.controller().desired_size(), Some(3));
+
+            let (_locked, reader) = stream.get_reader().unwrap();
+            assert_eq!(timeout(reader.read()).await, Ok(Some(99)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
         });
     }
 
@@ -767,26 +804,32 @@ mod cancelled_reads {
         });
     }
 
-    #[test]
-    fn byte_read_dropped_after_delivery_keeps_chunk() {
-        struct Chunks(std::vec::IntoIter<&'static [u8]>);
-        impl ReadableByteSource for Chunks {
-            async fn pull(
-                &mut self,
-                controller: &mut ReadableByteStreamController,
-            ) -> StreamResult<()> {
-                match self.0.next() {
-                    Some(chunk) => controller.enqueue(chunk),
-                    None => controller.close(),
-                }
+    struct Chunks(std::vec::IntoIter<&'static [u8]>);
+
+    impl ReadableByteSource for Chunks {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            match self.0.next() {
+                Some(chunk) => controller.enqueue(chunk),
+                None => controller.close(),
             }
         }
+    }
 
+    fn byte_stream(
+        chunks: Vec<&'static [u8]>,
+    ) -> ReadableStream<whatwg_streams::Bytes, Chunks, ByteStream> {
+        ReadableStream::builder_bytes(Chunks(chunks.into_iter()))
+            .strategy(CountQueuingStrategy::new(4))
+            .spawn(spawn)
+    }
+
+    #[test]
+    fn byte_read_dropped_after_delivery_keeps_chunk() {
         run(|| async {
-            let chunks: Vec<&'static [u8]> = vec![b"ab", b"cd", b"ef"];
-            let stream = ReadableStream::builder_bytes(Chunks(chunks.into_iter()))
-                .strategy(CountQueuingStrategy::new(4))
-                .spawn(spawn);
+            let stream = byte_stream(vec![b"ab", b"cd", b"ef"]);
             let (_locked, reader) = stream.get_reader().unwrap();
             {
                 let mut read = Box::pin(reader.read());
@@ -798,6 +841,20 @@ mod cancelled_reads {
                 received.extend_from_slice(&chunk);
             }
             assert_eq!(received, b"abcdef");
+        });
+    }
+
+    #[test]
+    fn byte_unread_chunk_is_served_after_the_stream_closed() {
+        run(|| async {
+            let stream = byte_stream(vec![b"ab"]);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let mut read = Box::pin(reader.read());
+            assert!(poll!(&mut read).is_pending());
+            assert_eq!(timeout(reader.closed()).await, Ok(()));
+            drop(read);
+            assert_eq!(timeout(reader.read()).await.unwrap().unwrap(), "ab");
+            assert_eq!(timeout(reader.read()).await, Ok(None));
         });
     }
 

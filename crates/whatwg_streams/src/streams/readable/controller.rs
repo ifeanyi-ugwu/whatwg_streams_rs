@@ -2,7 +2,7 @@ use super::StreamError;
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
 use crate::streams::shared::{StreamResult, WakerSet};
 use futures::channel::mpsc::UnboundedSender;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{ReentrantMutex, RwLock};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
@@ -20,8 +20,9 @@ pub(super) enum ControllerMsg<T> {
 /// Only the task moves the stream to closed or errored. Everything here can be read or awaited
 /// without the task's help, which is what lets a waiter find out that the task has died.
 pub(super) struct SharedState<T> {
-    // Locked only for a call to `size()`, which is user code: nothing else may need this lock.
-    strategy: Mutex<BoxedStrategyStatic<T>>,
+    /// Reentrant because `size()` is user code that may hold a controller for this stream and
+    /// enqueue on it.
+    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
     high_water_mark: SharedPtr<AtomicUsize>,
     /// Includes chunks `enqueue()` has accepted that the task has not processed yet.
     queue_total_size: SharedPtr<AtomicUsize>,
@@ -51,7 +52,7 @@ impl<T> SharedState<T> {
         stored_error: SharedPtr<RwLock<Option<StreamError>>>,
     ) -> Self {
         Self {
-            strategy: Mutex::new(strategy),
+            strategy: ReentrantMutex::new(strategy),
             high_water_mark,
             queue_total_size,
             readable_chunks: AtomicUsize::new(0),

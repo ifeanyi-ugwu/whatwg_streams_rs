@@ -251,7 +251,9 @@ where
         }
         // An abandoned `next()` would otherwise take the reader's first chunk.
         if let Some(read) = &self.poll_read_rx {
-            read.lock().take();
+            // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
+            let abandoned = read.lock().take();
+            drop(abandoned);
         }
 
         let locked_stream = ReadableStream {
