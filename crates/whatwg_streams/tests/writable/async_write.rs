@@ -157,9 +157,9 @@ async fn async_write_close_closes_stream() {
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
-    stream.close().await.unwrap();
+    futures::AsyncWriteExt::close(&mut stream).await.unwrap();
     assert!(
         *closed.lock().unwrap(),
         "AsyncWrite::close() should call sink.close()"
