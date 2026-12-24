@@ -81,7 +81,7 @@ where
 
     pub async fn closed(&self) -> StreamResult<()> {
         match self.default_controller() {
-            Some(controller) => poll_fn(|cx| controller.shared.poll_closed(cx)).await,
+            Some(controller) => controller.shared.closed().await,
             None => self.0.byte_state.as_ref().unwrap().closed().await,
         }
     }
@@ -106,8 +106,11 @@ where
     /// Useful for back-pressure-aware producers that want to avoid building up an
     /// unbounded queue of inflight reads.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
-        poll_fn(|cx| match self.default_controller() {
-            Some(controller) => controller.shared.poll_ready(cx),
+        let waiting = self
+            .default_controller()
+            .map(|controller| (controller, controller.shared.ready_waiter()));
+        poll_fn(move |cx| match &waiting {
+            Some((controller, waiter)) => controller.shared.poll_ready(waiter, cx),
             // A byte stream does not report readiness to its default reader.
             None => Poll::Pending,
         })

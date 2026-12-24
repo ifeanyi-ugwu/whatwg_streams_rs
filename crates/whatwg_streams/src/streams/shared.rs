@@ -3,7 +3,7 @@ use futures::future::poll_fn;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 pub type StreamResult<T> = Result<T, super::error::StreamError>;
 
@@ -41,22 +41,11 @@ impl WakerSet {
         Self::default()
     }
 
-    /// A place in the set for one waiter. Whoever may stop waiting before the change comes needs
-    /// one, since [`register`](Self::register) keeps a waker until then.
+    /// A place in the set for one waiter.
     pub fn slot(&self) -> WakerSlot {
         WakerSlot {
             key: self.0.lock().new_key(),
             set: self.clone(),
-        }
-    }
-
-    /// Adds a waker to the set, where it stays until the next [`wake_all`](Self::wake_all).
-    /// If a waker that would wake the same task is already present, it does not add a duplicate.
-    pub fn register(&self, waker: &Waker) {
-        let mut wakers = self.0.lock();
-        if !wakers.by_key.values().any(|w| w.will_wake(waker)) {
-            let key = wakers.new_key();
-            wakers.by_key.insert(key, waker.clone());
         }
     }
 
@@ -81,6 +70,17 @@ impl WakerSlot {
         let waker = waker.clone();
         // Bound to a name so that the old waker drops after the lock is released.
         let _replaced = self.set.0.lock().by_key.insert(self.key, waker);
+    }
+
+    /// Resolves with what `check` returns. Until that is something, the waker stays in the slot,
+    /// and whoever changes the outcome has to wake the set.
+    pub fn poll_until<T>(&self, cx: &mut Context<'_>, check: impl Fn() -> Option<T>) -> Poll<T> {
+        if let Some(result) = check() {
+            return Poll::Ready(result);
+        }
+        self.register(cx.waker());
+        // Checked again because the state may have changed before the waker was in place.
+        check().map_or(Poll::Pending, Poll::Ready)
     }
 }
 

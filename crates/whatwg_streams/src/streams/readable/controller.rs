@@ -1,7 +1,7 @@
 use super::StreamError;
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
-use crate::streams::shared::{StreamResult, WakerSet, remaining_capacity};
-use futures::channel::mpsc::UnboundedSender;
+use crate::streams::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
+use futures::{channel::mpsc::UnboundedSender, future::poll_fn};
 use parking_lot::{ReentrantMutex, RwLock};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -128,28 +128,24 @@ impl<T> SharedState<T> {
         }
     }
 
-    pub(super) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        Self::poll_registered(&self.closed_wakers, cx, || self.outcome())
+    pub(super) async fn closed(&self) -> StreamResult<()> {
+        let waiter = self.closed_wakers.slot();
+        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
     }
 
-    pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        Self::poll_registered(&self.ready_wakers, cx, || {
+    pub(super) fn ready_waiter(&self) -> WakerSlot {
+        self.ready_wakers.slot()
+    }
+
+    pub(super) fn poll_ready(
+        &self,
+        waiter: &WakerSlot,
+        cx: &mut Context<'_>,
+    ) -> Poll<StreamResult<()>> {
+        waiter.poll_until(cx, || {
             self.outcome()
                 .or_else(|| (self.readable_chunks.load(Ordering::Acquire) > 0).then_some(Ok(())))
         })
-    }
-
-    fn poll_registered(
-        wakers: &WakerSet,
-        cx: &mut Context<'_>,
-        check: impl Fn() -> Option<StreamResult<()>>,
-    ) -> Poll<StreamResult<()>> {
-        if let Some(result) = check() {
-            return Poll::Ready(result);
-        }
-        wakers.register(cx.waker());
-        // Checked again because the state may have changed before the waker was in place.
-        check().map_or(Poll::Pending, Poll::Ready)
     }
 
     pub(super) fn desired_size(&self) -> Option<isize> {
