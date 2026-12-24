@@ -446,3 +446,143 @@ mod ending {
         });
     }
 }
+
+mod abandoned {
+    use super::*;
+    use futures::SinkExt;
+
+    async fn wait_until_dropped(probe: &Probe) {
+        timeout(async {
+            while !probe.calls().contains(&"dropped".to_string()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn dropping_handles_drains_accepted_writes() {
+        run(|| async {
+            let probe = Probe::default();
+            let stream = probe.stream(1);
+            let (locked, writer) = stream.get_writer().unwrap();
+            writer.enqueue(1).unwrap();
+            writer.enqueue(2).unwrap();
+            drop((writer, locked, stream));
+
+            wait_until_dropped(&probe).await;
+            assert_eq!(probe.calls(), ["write 1", "write 2", "dropped"]);
+        });
+    }
+
+    #[test]
+    fn dropping_handles_finishes_requested_close() {
+        run(|| async {
+            let probe = Probe::default();
+            let stream = probe.stream(1);
+            stream.close().now_or_never();
+            drop(stream);
+            wait_until_dropped(&probe).await;
+            assert_eq!(probe.calls(), ["close", "dropped"]);
+
+            let probe = Probe::default();
+            let (locked, writer) = probe.stream(1).get_writer().unwrap();
+            writer.enqueue(1).unwrap();
+            writer.close().now_or_never();
+            drop((writer, locked));
+            wait_until_dropped(&probe).await;
+            assert_eq!(probe.calls(), ["write 1", "close", "dropped"]);
+        });
+    }
+
+    #[test]
+    fn dropping_handles_finishes_requested_abort() {
+        run(|| async {
+            let probe = Probe::default();
+            let stream = probe.stream(1);
+            stream.abort(None).now_or_never();
+            drop(stream);
+            wait_until_dropped(&probe).await;
+            assert_eq!(probe.calls(), ["abort None", "dropped"]);
+        });
+    }
+
+    struct PanickingSink;
+
+    impl WritableSink<Vec<u8>> for PanickingSink {
+        async fn write(
+            &mut self,
+            _chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            panic!("sink panicked (expected by this test)");
+        }
+    }
+
+    #[test]
+    fn waiters_get_task_dropped_after_sink_panic() {
+        run(|| async {
+            let mut stream = WritableStream::builder(PanickingSink).spawn(spawn);
+            let (locked, writer) = stream.get_writer().unwrap();
+
+            let (write, ready, closed, close) = timeout(async {
+                futures::join!(
+                    writer.write(vec![1]),
+                    writer.ready(),
+                    writer.closed(),
+                    writer.close()
+                )
+            })
+            .await;
+            assert_eq!(write, Err(StreamError::TaskDropped));
+            // The queued close lifts backpressure, so `ready()` may resolve before the panic.
+            assert!(matches!(ready, Ok(()) | Err(StreamError::TaskDropped)));
+            assert_eq!(closed, Err(StreamError::TaskDropped));
+            assert_eq!(close, Err(StreamError::TaskDropped));
+
+            assert_eq!(timeout(writer.ready()).await, Err(StreamError::TaskDropped));
+            assert_eq!(timeout(writer.flush()).await, Err(StreamError::TaskDropped));
+            assert_eq!(
+                timeout(writer.abort(None)).await,
+                Err(StreamError::TaskDropped)
+            );
+            assert_eq!(writer.enqueue(vec![2]), Err(StreamError::TaskDropped));
+            assert_eq!(writer.desired_size(), None);
+            drop((writer, locked));
+            assert_eq!(
+                timeout(SinkExt::flush(&mut stream)).await,
+                Err(StreamError::TaskDropped)
+            );
+            assert_eq!(
+                timeout(stream.send(vec![3])).await,
+                Err(StreamError::TaskDropped)
+            );
+        });
+    }
+
+    #[test]
+    fn waiters_get_task_dropped_when_task_never_polled() {
+        run(|| async {
+            let (stream, task) = WritableStream::builder(ProbeSink(Probe::default()))
+                .strategy(CountQueuingStrategy::new(0))
+                .prepare();
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let mut ready = Box::pin(writer.ready());
+            let mut closed = Box::pin(writer.closed());
+            assert!(ready.as_mut().now_or_never().is_none());
+            assert!(closed.as_mut().now_or_never().is_none());
+            drop(task);
+
+            assert_eq!(timeout(ready).await, Err(StreamError::TaskDropped));
+            assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
+
+            let mut stream = WritableStream::<u32, _>::builder(ProbeSink(Probe::default()))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(drop);
+            assert_eq!(
+                timeout(futures::future::poll_fn(|cx| stream.poll_ready_unpin(cx))).await,
+                Err(StreamError::TaskDropped)
+            );
+        });
+    }
+}

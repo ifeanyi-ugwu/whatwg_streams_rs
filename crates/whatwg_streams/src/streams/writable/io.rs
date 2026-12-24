@@ -7,7 +7,7 @@ use futures::channel::oneshot;
 use std::future::Future;
 use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 impl<T, SinkType> futures::Sink<T> for WritableStream<T, SinkType, Unlocked>
 where
@@ -16,15 +16,7 @@ where
 {
     type Error = StreamError;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let Some(rejection) = self.shared.write_rejection() {
-            return Poll::Ready(Err(rejection));
-        }
-        if !self.shared.backpressure() {
-            return Poll::Ready(Ok(()));
-        }
-        let waker = cx.waker().clone();
-        let _ = self.send_command(StreamCommand::RegisterReadyWaker { waker });
-        Poll::Pending
+        self.shared.poll_accepting(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
@@ -129,6 +121,16 @@ where
     }
 }
 
+fn io_error(error: StreamError) -> IoError {
+    let kind = match error {
+        StreamError::Closing | StreamError::Closed | StreamError::TaskDropped => {
+            ErrorKind::BrokenPipe
+        }
+        _ => ErrorKind::Other,
+    };
+    IoError::new(kind, error.to_string())
+}
+
 impl<T, Sink> AsyncWrite for WritableStream<T, Sink, Unlocked>
 where
     T: for<'a> From<&'a [u8]> + MaybeSend + 'static,
@@ -146,26 +148,8 @@ where
             return Poll::Ready(Ok(0));
         }
 
-        // Check error state
-        if let StreamState::Errored(error) = this.shared.state() {
-            return Poll::Ready(Err(IoError::other(error.to_string())));
-        }
-
-        // Check closed state
-        if matches!(this.shared.state(), StreamState::Closed) {
-            return Poll::Ready(Err(IoError::new(ErrorKind::BrokenPipe, "Stream is closed")));
-        }
-
-        // Backpressure check
-        if this.shared.backpressure() {
-            let waker = cx.waker().clone();
-            let _ = this
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
-
-            if this.shared.backpressure() {
-                return Poll::Pending;
-            }
+        if let Err(error) = ready!(this.shared.poll_accepting(cx)) {
+            return Poll::Ready(Err(io_error(error)));
         }
 
         // If no write in progress, start one

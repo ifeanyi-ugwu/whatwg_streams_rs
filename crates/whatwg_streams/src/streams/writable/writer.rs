@@ -1,4 +1,4 @@
-use super::{StreamCommand, StreamState, WritableSink, WritableStream};
+use super::{StreamCommand, WritableSink, WritableStream};
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::Locked;
 use crate::streams::error::StreamError;
@@ -7,15 +7,11 @@ use futures::channel::oneshot;
 use futures::future::poll_fn;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 
 pub struct WritableStreamDefaultWriter<T: MaybeSend + 'static, Sink> {
     stream: WritableStream<T, Sink, Locked>,
-    // Refcounted lock guard. The writer is Clone — ready()/closed()/write() clone
-    // it internally to build 'static futures — so releasing on the first clone's
-    // Drop would free the stream's writer lock while the original handle is still
-    // live, letting a second get_writer() wrongly succeed mid-use. The lock clears
-    // only when the last handle (this guard's final refcount) drops.
+    // Refcounted because the writer is Clone: releasing the lock when the first clone
+    // drops would let a second get_writer() succeed while another clone is in use.
     lock: SharedPtr<WriterLockGuard>,
 }
 
@@ -228,33 +224,21 @@ where
         self.stream.shared.desired_size()
     }
 
+    /// Waits until the queue has room, or reports why it never will.
+    ///
+    /// The future does not keep the stream or the writer lock: if every handle is dropped
+    /// first, it resolves with [`StreamError::TaskDropped`] once the stream's task ends.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> {
-        let writer = self.clone();
-        poll_fn(move |cx| {
-            if let Poll::Ready(result) = writer.stream.shared.poll_ready() {
-                return Poll::Ready(result);
-            }
-            let waker = cx.waker().clone();
-            let _ = writer
-                .stream
-                .send_command(StreamCommand::RegisterReadyWaker { waker });
-            Poll::Pending
-        })
+        let shared = SharedPtr::clone(&self.stream.shared);
+        poll_fn(move |cx| shared.poll_ready(cx))
     }
 
+    /// Waits until the stream has closed, or reports the error that ended it.
+    ///
+    /// The future does not keep the stream or the writer lock, as with [`ready()`](Self::ready).
     pub fn closed(&self) -> impl Future<Output = StreamResult<()>> {
-        let writer = self.clone();
-        poll_fn(move |cx| match writer.stream.shared.state() {
-            StreamState::Errored(error) => Poll::Ready(Err(error)),
-            StreamState::Closed => Poll::Ready(Ok(())),
-            StreamState::Writable => {
-                let waker = cx.waker().clone();
-                let _ = writer
-                    .stream
-                    .send_command(StreamCommand::RegisterClosedWaker { waker });
-                Poll::Pending
-            }
-        })
+        let shared = SharedPtr::clone(&self.stream.shared);
+        poll_fn(move |cx| shared.poll_closed(cx))
     }
 }
 
@@ -264,8 +248,7 @@ where
 {
     pub fn release_lock(self) -> StreamResult<()> {
         // Dropping self releases this handle's share of the lock guard. The lock
-        // clears once the last writer handle — including any held by in-flight
-        // ready()/closed() futures — is gone.
+        // clears once the last clone of the writer is gone.
         drop(self);
         Ok(())
     }

@@ -43,7 +43,25 @@ struct AbortRequest {
     completions: Vec<Completion>,
 }
 
+/// Tells everyone waiting on the stream that nothing more will happen to it.
+///
+/// It runs on every way out of the task: its normal end, a panic in the sink, and a runtime that
+/// drops the task, even one that never polled it.
+struct TaskEnd(SharedPtr<Shared>);
+
+impl Drop for TaskEnd {
+    fn drop(&mut self) {
+        if matches!(self.0.state(), StreamState::Writable) {
+            self.0
+                .finish(StreamState::Errored(StreamError::TaskDropped));
+        }
+    }
+}
+
 pub(super) struct StreamTask<T, Sink> {
+    /// Fields drop in order, so waiting calls hear of the task's end before the sink's own
+    /// `Drop` runs.
+    _end: TaskEnd,
     shared: SharedPtr<Shared>,
     strategy: BoxedStrategyStatic<T>,
     controller: WritableStreamDefaultController,
@@ -61,6 +79,8 @@ pub(super) struct StreamTask<T, Sink> {
     /// The first abort or controller error raised while `sink.close()` runs. It counts only if
     /// that close fails.
     error_during_close: Option<StreamError>,
+    /// Every handle is gone. What they asked for is still carried out, then the task ends.
+    abandoned: bool,
 }
 
 pub(super) async fn stream_task<T, Sink>(mut task: StreamTask<T, Sink>)
@@ -93,6 +113,7 @@ where
             operation: Operation::Start,
         };
         Self {
+            _end: TaskEnd(SharedPtr::clone(&shared)),
             shared,
             strategy,
             controller,
@@ -105,24 +126,30 @@ where
             pending_abort: None,
             flushes: Vec::new(),
             error_during_close: None,
+            abandoned: false,
         }
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        loop {
+        while !self.abandoned {
             match self.command_rx.poll_next_unpin(cx) {
                 Poll::Ready(Some(command)) => self.handle_command(command),
-                Poll::Ready(None) => return Poll::Ready(()),
+                Poll::Ready(None) => self.abandoned = true,
                 Poll::Pending => break,
             }
         }
+        // After the commands, so an abort sent just before the last handle dropped is seen.
         self.handle_controller_msgs(cx);
 
         if self.in_flight.is_none() {
             self.in_flight = self.next_operation();
         }
         let Some(in_flight) = &mut self.in_flight else {
-            return Poll::Pending;
+            return if self.abandoned {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            };
         };
         let (sink, result) = ready!(in_flight.fut.as_mut().poll(cx));
         self.sink = sink;
@@ -306,18 +333,6 @@ where
                     let _ = completion.send(Err(rejection));
                 }
             },
-            StreamCommand::RegisterReadyWaker { waker } => {
-                self.shared.ready_wakers.register(&waker);
-                if self.shared.poll_ready().is_ready() {
-                    self.shared.ready_wakers.wake_all();
-                }
-            }
-            StreamCommand::RegisterClosedWaker { waker } => {
-                self.shared.closed_wakers.register(&waker);
-                if !matches!(self.shared.state(), StreamState::Writable) {
-                    self.shared.closed_wakers.wake_all();
-                }
-            }
         }
     }
 

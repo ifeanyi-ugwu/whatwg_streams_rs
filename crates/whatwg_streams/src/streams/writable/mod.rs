@@ -23,7 +23,7 @@ use pin_project::pin_project;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll};
 
 type Completion = oneshot::Sender<StreamResult<()>>;
 
@@ -74,7 +74,27 @@ impl Shared {
     }
 
     /// What `writer.ready()` reports: a stream that is closing has nothing left to wait for.
-    fn poll_ready(&self) -> Poll<StreamResult<()>> {
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(&self.ready_wakers, cx, || self.readiness())
+    }
+
+    /// Waits until a write can be accepted, and fails once none ever will be.
+    fn poll_accepting(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(&self.ready_wakers, cx, || match self.write_rejection() {
+            Some(rejection) => Poll::Ready(Err(rejection)),
+            None => self.readiness(),
+        })
+    }
+
+    fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(&self.closed_wakers, cx, || match self.state() {
+            StreamState::Errored(error) => Poll::Ready(Err(error)),
+            StreamState::Closed => Poll::Ready(Ok(())),
+            StreamState::Writable => Poll::Pending,
+        })
+    }
+
+    fn readiness(&self) -> Poll<StreamResult<()>> {
         let status = self.status.lock();
         match &status.state {
             StreamState::Errored(error) => Poll::Ready(Err(error.clone())),
@@ -149,6 +169,20 @@ impl Shared {
     }
 }
 
+/// Checks again after registering, because the change being waited for may have come, and woken
+/// everyone, between the first check and the registration.
+fn poll_registered(
+    wakers: &WakerSet,
+    cx: &mut Context<'_>,
+    check: impl Fn() -> Poll<StreamResult<()>>,
+) -> Poll<StreamResult<()>> {
+    if let Poll::Ready(result) = check() {
+        return Poll::Ready(result);
+    }
+    wakers.register(cx.waker());
+    check()
+}
+
 struct PendingWrite<T> {
     chunk: T,
     size: usize,
@@ -168,14 +202,20 @@ enum StreamCommand<T> {
     Close {
         completion: Completion,
     },
-    RegisterReadyWaker {
-        waker: Waker,
-    },
-    RegisterClosedWaker {
-        waker: Waker,
-    },
 }
 
+/// A handle to a stream of chunks going into a [`WritableSink`]. A task, which the builder
+/// spawns, drives the sink.
+///
+/// # Dropping
+///
+/// Dropping every handle does not close or abort the stream. The task writes the chunks it
+/// has accepted, finishes a `close()` or `abort()` that was already requested, and then drops
+/// the sink. [`WritableSink::close`] runs only if `close()` was called, so a stream whose end
+/// matters to its destination needs an explicit `close()`.
+///
+/// If the task itself ends early, because the sink panicked or the runtime dropped it, every
+/// waiting and later call returns [`StreamError::TaskDropped`].
 #[pin_project]
 pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
     command_tx: UnboundedSender<StreamCommand<T>>,
