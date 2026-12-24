@@ -74,6 +74,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     /// "readable" (closing) until the queue drains, so a controller.error() in that window still
     /// errors the stream. The Closed transition is deferred until the read that empties the queue.
     close_pending: bool,
+    cancelled: bool,
     handles_dropped: bool,
 }
 
@@ -109,6 +110,7 @@ where
             cancel_call: None,
             needs_pull: true,
             close_pending: false,
+            cancelled: false,
             handles_dropped: false,
         }
     }
@@ -167,12 +169,11 @@ where
                         self.shared.uncount(size);
                         continue;
                     }
-                    if let Some(completion) = self.pending_reads.pop_front() {
-                        self.shared.uncount(size);
-                        let _ = completion.send(Ok(Some(chunk)));
-                    } else {
+                    if let Some(chunk) = self.offer_to_waiting_read(chunk) {
                         self.queue.push_back(QueuedChunk { chunk, size });
                         self.queue_changed();
+                    } else {
+                        self.shared.uncount(size);
                     }
                     // Enqueue re-arms the pull (spec: enqueue calls CallPullIfNeeded). This is
                     // what lets an autonomous source pull again after enqueueing while a pull
@@ -201,6 +202,7 @@ where
         while !self.handles_dropped {
             match self.command_rx.poll_next_unpin(cx) {
                 Poll::Ready(Some(StreamCommand::Read { completion })) => self.read(completion),
+                Poll::Ready(Some(StreamCommand::Unread { chunk })) => self.unread(chunk),
                 Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
                     self.cancel(CancelRequest { reason, completion });
                 }
@@ -211,10 +213,15 @@ where
     }
 
     fn read(&mut self, completion: oneshot::Sender<StreamResult<Option<T>>>) {
+        // A read abandoned before it got here must neither take a chunk nor count as demand.
+        if completion.is_canceled() {
+            return;
+        }
         if self.state == StreamState::Errored {
             let _ = completion.send(Err(self.shared.stored_error()));
             return;
         }
+        // A closed stream can still hold a chunk that an abandoned read gave back.
         let Some(QueuedChunk { chunk, size }) = self.queue.pop_front() else {
             if self.state == StreamState::Closed {
                 let _ = completion.send(Ok(None));
@@ -224,7 +231,10 @@ where
             }
             return;
         };
-        let _ = completion.send(Ok(Some(chunk)));
+        if let Err(Ok(Some(chunk))) = completion.send(Ok(Some(chunk))) {
+            self.queue.push_front(QueuedChunk { chunk, size });
+            return;
+        }
         self.shared.uncount(size);
         self.queue_changed();
         // A read's pull steps re-arm the pull (spec: PullSteps calls CallPullIfNeeded), whether it
@@ -235,6 +245,30 @@ where
         if self.close_pending && self.queue.is_empty() {
             self.close();
         }
+    }
+
+    /// Takes back a chunk whose read was dropped after the chunk reached it.
+    fn unread(&mut self, chunk: T) {
+        // cancel() and error() discard the queue, and this chunk belongs to it.
+        if self.cancelled || self.state == StreamState::Errored {
+            return;
+        }
+        if let Some(chunk) = self.offer_to_waiting_read(chunk) {
+            let size = self.shared.count(&chunk);
+            self.queue.push_front(QueuedChunk { chunk, size });
+            self.queue_changed();
+        }
+    }
+
+    /// Hands the chunk to the oldest read still waiting. Returns it if there is none.
+    fn offer_to_waiting_read(&mut self, mut chunk: T) -> Option<T> {
+        while let Some(completion) = self.pending_reads.pop_front() {
+            match completion.send(Ok(Some(chunk))) {
+                Err(Ok(Some(returned))) => chunk = returned,
+                _ => return None,
+            }
+        }
+        Some(chunk)
     }
 
     fn cancel(&mut self, request: CancelRequest) {
@@ -249,6 +283,7 @@ where
                 let _ = request.completion.send(Err(self.shared.stored_error()));
             }
             StreamState::Readable => {
+                self.cancelled = true;
                 self.clear_queue();
                 self.close();
                 self.cancel_request = Some(request);
@@ -344,6 +379,7 @@ where
             return false;
         }
         self.needs_pull = false;
+        self.pending_reads.retain(|read| !read.is_canceled());
         if self.shared.desired_size().unwrap_or(0) <= 0 && self.pending_reads.is_empty() {
             return false;
         }

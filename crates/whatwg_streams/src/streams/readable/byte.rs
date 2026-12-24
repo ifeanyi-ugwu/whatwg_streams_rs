@@ -525,6 +525,21 @@ async fn readable_byte_stream_task<Source>(
                         }
                         let _ = completion.send(cancel_result);
                     }
+                    Some(StreamCommand::Unread { chunk }) => {
+                        // The queue only takes chunks at the back, so what is queued goes back in
+                        // behind this one.
+                        let mut queued = Vec::new();
+                        while !byte_state.is_buffer_empty() {
+                            match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
+                                Some(Ok(Some(next))) => queued.push(next),
+                                _ => break,
+                            }
+                        }
+                        byte_state.enqueue_bytes(chunk);
+                        for next in queued {
+                            byte_state.enqueue_bytes(next);
+                        }
+                    }
                     None => {
                         // Command channel closed - exit only if no pending reads
                         if pending_reads.is_empty() {

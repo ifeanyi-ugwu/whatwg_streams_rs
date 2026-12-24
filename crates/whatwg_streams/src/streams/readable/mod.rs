@@ -22,7 +22,7 @@ pub use super::{
     writable::{WritableSink, WritableStream},
 };
 
-use self::{controller::SharedState, task::ReadableStreamTask};
+use self::{controller::SharedState, reader::PendingRead, task::ReadableStreamTask};
 use super::shared::StreamResult;
 use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
@@ -34,14 +34,14 @@ use futures::{
     io::AsyncRead,
     stream::{Stream, StreamExt},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
     future::Future,
     io::Result as IoResult,
     marker::PhantomData,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +126,8 @@ enum StreamCommand<T> {
         reason: Option<String>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
+    /// A chunk whose read was dropped after the chunk had reached it.
+    Unread { chunk: T },
 }
 
 // ----------- Main ReadableStream with Typestate -----------
@@ -144,8 +146,8 @@ where
     desired_size: SharedPtr<AtomicIsize>,
     pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
     pub(crate) byte_state: Option<SharedPtr<dyn ByteStreamStateInterface>>,
-    /// Pending receiver for in-flight poll_next read (used by futures::Stream impl)
-    poll_read_rx: Option<oneshot::Receiver<StreamResult<Option<T>>>>,
+    /// The read `poll_next` has in flight. Behind a lock because `get_reader(&self)` abandons it.
+    poll_read_rx: Option<Mutex<Option<PendingRead<T>>>>,
     #[allow(clippy::type_complexity)]
     _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
 }
@@ -247,6 +249,10 @@ where
         {
             return Err("Stream already locked".into());
         }
+        // An abandoned `next()` would otherwise take the reader's first chunk.
+        if let Some(read) = &self.poll_read_rx {
+            read.lock().take();
+        }
 
         let locked_stream = ReadableStream {
             command_tx: self.command_tx.clone(),
@@ -294,60 +300,17 @@ where
         // Safe: ReadableStream is Unpin (all fields are Unpin), so we can get &mut Self
         let this = self.get_mut();
 
-        // If we have an in-flight read, poll it
-        if let Some(rx) = this.poll_read_rx.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(Ok(Some(chunk)))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Ok(chunk)));
-                }
-                Poll::Ready(Ok(Ok(None))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(None); // stream closed
-                }
-                Poll::Ready(Ok(Err(e))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Err(e)));
-                }
-                Poll::Ready(Err(_)) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Err(StreamError::TaskDropped)));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        // No in-flight read — send a Read command
-        let (tx, rx) = oneshot::channel();
-        if this
-            .command_tx
-            .unbounded_send(StreamCommand::Read { completion: tx })
-            .is_err()
-        {
-            return Poll::Ready(Some(Err(StreamError::TaskDropped)));
-        }
-
-        // Store the receiver and poll it immediately
-        this.poll_read_rx = Some(rx);
-        match Pin::new(this.poll_read_rx.as_mut().unwrap()).poll(cx) {
-            Poll::Ready(Ok(Ok(Some(chunk)))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(Ok(Ok(None))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(None)
-            }
-            Poll::Ready(Ok(Err(e))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Err(e)))
-            }
-            Poll::Ready(Err(_)) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Err(StreamError::TaskDropped)))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
+        let read = match in_flight {
+            Some(read) => read,
+            None => match PendingRead::begin(&this.command_tx) {
+                Ok(read) => in_flight.insert(read),
+                Err(err) => return Poll::Ready(Some(Err(err))),
+            },
+        };
+        let result = ready!(Pin::new(read).poll(cx));
+        *in_flight = None;
+        Poll::Ready(result.transpose())
     }
 }
 

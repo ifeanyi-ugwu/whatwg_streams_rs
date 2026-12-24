@@ -4,8 +4,60 @@ use super::{
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::shared::StreamResult;
-use futures::{channel::oneshot, future::poll_fn};
-use std::{future::Future, marker::PhantomData, sync::atomic::Ordering, task::Poll};
+use futures::{
+    channel::{mpsc::UnboundedSender, oneshot},
+    future::poll_fn,
+};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::atomic::Ordering,
+    task::{Context, Poll},
+};
+
+/// A read in flight. Dropping it does not lose a chunk: one that has already reached this read goes
+/// back to the front of the queue, and one that has not stays there.
+pub(super) struct PendingRead<T> {
+    rx: oneshot::Receiver<StreamResult<Option<T>>>,
+    command_tx: UnboundedSender<StreamCommand<T>>,
+}
+
+impl<T> PendingRead<T> {
+    pub(super) fn begin(command_tx: &UnboundedSender<StreamCommand<T>>) -> StreamResult<Self> {
+        let (completion, rx) = oneshot::channel();
+        command_tx
+            .unbounded_send(StreamCommand::Read { completion })
+            .map_err(|_| StreamError::TaskDropped)?;
+        Ok(Self {
+            rx,
+            command_tx: command_tx.clone(),
+        })
+    }
+}
+
+impl<T> Future for PendingRead<T> {
+    type Output = StreamResult<Option<T>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.rx)
+            .poll(cx)
+            .map(|result| result.unwrap_or(Err(StreamError::TaskDropped)))
+    }
+}
+
+impl<T> Drop for PendingRead<T> {
+    fn drop(&mut self) {
+        // Closing first settles the race with a delivery: from here on the sender gets its chunk
+        // back, unless the chunk is already in the channel.
+        self.rx.close();
+        if let Ok(Some(Ok(Some(chunk)))) = self.rx.try_recv() {
+            let _ = self
+                .command_tx
+                .unbounded_send(StreamCommand::Unread { chunk });
+        }
+    }
+}
 
 // ----------- Default Reader -----------
 pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, Source, StreamType, LockState>(
@@ -61,13 +113,13 @@ where
         })
     }
 
+    /// Takes the next chunk, or `None` once the stream has closed and its queue is empty.
+    ///
+    /// On a default stream, dropping the future before it resolves loses nothing, so it can be raced
+    /// in a `select!` or wrapped in a timeout: the next `read()` gets the chunk. With several reads
+    /// in flight, a chunk returned this way can arrive after a later one.
     pub async fn read(&self) -> StreamResult<Option<T>> {
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .command_tx
-            .unbounded_send(StreamCommand::Read { completion: tx })
-            .map_err(|_| StreamError::TaskDropped)?;
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        PendingRead::begin(&self.0.command_tx)?.await
     }
 
     pub fn release_lock(self) -> ReadableStream<T, Source, StreamType, Unlocked> {

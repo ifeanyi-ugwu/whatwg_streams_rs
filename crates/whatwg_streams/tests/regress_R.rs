@@ -3,7 +3,7 @@
 
 mod support;
 
-use futures::poll;
+use futures::{StreamExt, poll};
 use std::{
     future::pending,
     sync::{
@@ -14,9 +14,9 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult, TransformStream,
-    TransformStreamDefaultController, Transformer,
+    BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -630,5 +630,213 @@ mod dropped_handles {
             assert!(timeout(write).await.is_err());
             assert!(timeout(writer.closed()).await.is_err());
         });
+    }
+}
+
+mod cancelled_reads {
+    use super::*;
+
+    #[test]
+    fn cancelled_read_keeps_chunk() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            {
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+            }
+            source.controller().enqueue(1).unwrap();
+            source.controller().enqueue(2).unwrap();
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+        });
+    }
+
+    #[test]
+    fn read_dropped_after_delivery_keeps_chunk() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            {
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+            }
+            for expected in [Some(1), Some(2), Some(3), None] {
+                assert_eq!(timeout(reader.read()).await, Ok(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn an_unread_chunk_goes_to_a_read_already_waiting() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let mut first = Box::pin(reader.read());
+            let mut second = Box::pin(reader.read());
+            assert!(poll!(&mut first).is_pending());
+            assert!(poll!(&mut second).is_pending());
+            settle().await;
+            source.controller().enqueue(1).unwrap();
+            settle().await;
+            drop(first);
+            assert_eq!(timeout(second).await, Ok(Some(1)));
+        });
+    }
+
+    #[test]
+    fn an_unread_chunk_is_served_after_the_stream_closed() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let mut read = Box::pin(reader.read());
+            assert!(poll!(&mut read).is_pending());
+            assert_eq!(timeout(reader.closed()).await, Ok(()));
+            drop(read);
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn an_unread_chunk_is_discarded_by_cancel() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let mut read = Box::pin(reader.read());
+            assert!(poll!(&mut read).is_pending());
+            settle().await;
+            assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+            drop(read);
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn an_abandoned_read_is_not_demand() {
+        #[derive(Clone, Default)]
+        struct Slow {
+            pulls: Arc<AtomicUsize>,
+            finish: Arc<Notify>,
+        }
+        impl ReadableSource<u32> for Slow {
+            async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+                self.pulls.fetch_add(1, SeqCst);
+                self.finish.notified().await;
+                Ok(())
+            }
+        }
+
+        run(|| async {
+            let source = Slow::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            {
+                // The second read arrives during the pull, which arms the next one.
+                let mut first = Box::pin(reader.read());
+                assert!(poll!(&mut first).is_pending());
+                settle().await;
+                let mut second = Box::pin(reader.read());
+                assert!(poll!(&mut second).is_pending());
+                settle().await;
+            }
+            source.finish.notify_one();
+            settle().await;
+            assert_eq!(source.pulls.load(SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn abandoned_next_does_not_steal() {
+        run(|| async {
+            let mut stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
+            assert!(poll!(stream.next()).is_pending());
+            {
+                let (_locked, reader) = stream.get_reader().unwrap();
+                assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+                assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+            }
+            assert_eq!(timeout(stream.next()).await, Some(Ok(3)));
+            assert_eq!(timeout(stream.next()).await, None);
+        });
+    }
+
+    #[test]
+    fn byte_read_dropped_after_delivery_keeps_chunk() {
+        struct Chunks(std::vec::IntoIter<&'static [u8]>);
+        impl ReadableByteSource for Chunks {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                match self.0.next() {
+                    Some(chunk) => controller.enqueue(chunk),
+                    None => controller.close(),
+                }
+            }
+        }
+
+        run(|| async {
+            let chunks: Vec<&'static [u8]> = vec![b"ab", b"cd", b"ef"];
+            let stream = ReadableStream::builder_bytes(Chunks(chunks.into_iter()))
+                .strategy(CountQueuingStrategy::new(4))
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            {
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+            }
+            let mut received = Vec::new();
+            while let Some(chunk) = timeout(reader.read()).await.unwrap() {
+                received.extend_from_slice(&chunk);
+            }
+            assert_eq!(received, b"abcdef");
+        });
+    }
+
+    // Delivery and abandonment race here, so this needs tasks on separate threads.
+    #[cfg(feature = "send")]
+    #[test]
+    fn racing_abandoned_reads_lose_and_reorder_nothing() {
+        const CHUNKS: u32 = 20_000;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let received = runtime.block_on(async {
+            let stream = ReadableStream::from_iterator(0..CHUNKS).spawn(tokio::spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let consumer = tokio::spawn(async move {
+                let mut received = Vec::new();
+                for round in 0u32.. {
+                    {
+                        let mut read = Box::pin(reader.read());
+                        let _ = poll!(&mut read).map(|chunk| received.extend(chunk.unwrap()));
+                        for _ in 0..round % 64 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    match reader.read().await.unwrap() {
+                        Some(chunk) => received.push(chunk),
+                        None => return received,
+                    }
+                }
+                unreachable!()
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(20), consumer)
+                .await
+                .expect("the consumer finishes")
+                .unwrap()
+        });
+        assert_eq!(received, (0..CHUNKS).collect::<Vec<_>>());
     }
 }
