@@ -222,16 +222,19 @@ impl<T: MaybeSend + 'static> TeeSource<T> {
     /// to cancel resolves immediately; the second waits for the coordinator to run
     /// the source's cancel and propagates its result.
     async fn cancel_coordinated(&mut self) -> StreamResult<()> {
+        // first_cancel_done.swap(true) returns the OLD value.
+        // If false → we are the FIRST branch to cancel; return Ok(()) immediately.
+        // If true  → we are the SECOND branch; wait for the coordinator to call
+        //            source.cancel() and propagate its result.
+        // Set before branch_canceled, so a coordinator that finds both branches gone also sees
+        // that one of them was cancelled, not dropped.
+        let is_second = self.first_cancel_done.swap(true, Ordering::AcqRel);
+
         self.branch_canceled.store(true, Ordering::Release);
         // Wake the coordinator so it notices this branch is gone (and, if both are,
         // cancels the source).
         self.pull_signal.signal();
 
-        // first_cancel_done.swap(true) returns the OLD value.
-        // If false → we are the FIRST branch to cancel; return Ok(()) immediately.
-        // If true  → we are the SECOND branch; wait for the coordinator to call
-        //            source.cancel() and propagate its result.
-        let is_second = self.first_cancel_done.swap(true, Ordering::AcqRel);
         if !is_second {
             return Ok(());
         }
@@ -315,6 +318,8 @@ where
     branch1_canceled: SharedPtr<AtomicBool>,
     branch2_canceled: SharedPtr<AtomicBool>,
 
+    // Whether either branch was cancelled, where branchN_canceled also covers a dropped one.
+    any_cancel: SharedPtr<AtomicBool>,
     cancel_result: SharedPtr<TeeCancelResult>,
 
     backpressure_mode: BackpressureMode,
@@ -373,13 +378,13 @@ where
     }
 
     fn distribute_chunk(&self, chunk: T) {
-        // Enqueue fails only if a branch is already closed/errored (e.g. its stream was
-        // dropped); treat that as the branch being gone.
-        if self.branch1_active() && self.branch1.enqueue(chunk.clone()).is_err() {
-            self.branch1_canceled.store(true, Ordering::Release);
+        // Enqueue fails only if a branch is already closed/errored, by a cancel or by dropping its
+        // stream. Its TeeSource reports which of the two it was, so nothing is recorded here.
+        if self.branch1_active() {
+            let _ = self.branch1.enqueue(chunk.clone());
         }
-        if self.branch2_active() && self.branch2.enqueue(chunk).is_err() {
-            self.branch2_canceled.store(true, Ordering::Release);
+        if self.branch2_active() {
+            let _ = self.branch2.enqueue(chunk);
         }
     }
 
@@ -394,6 +399,11 @@ where
     }
 
     async fn finish_both_canceled(&self) {
+        // Dropping is not cancelling: if that is all that happened, the source is dropped with
+        // the reader.
+        if !self.any_cancel.load(Ordering::Acquire) {
+            return;
+        }
         // Both branches are gone: cancel the source and broadcast its result to any
         // branch cancel() still waiting.
         let result = self
@@ -509,6 +519,7 @@ impl TeeSetup {
             branch2,
             branch1_canceled: self.branch1_canceled,
             branch2_canceled: self.branch2_canceled,
+            any_cancel: self.first_cancel_done,
             cancel_result: self.cancel_result,
             backpressure_mode: mode,
             pull_signal: self.pull_signal,

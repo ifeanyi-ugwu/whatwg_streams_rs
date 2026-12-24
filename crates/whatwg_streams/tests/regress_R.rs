@@ -14,9 +14,10 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    BackpressureMode, ByteStream, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
-    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
-    StreamError, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+    BackpressureMode, ByteStream, CountQueuingStrategy, DefaultStream, QueuingStrategy,
+    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
+    ReadableStreamDefaultController, StreamError, StreamResult, TransformStream,
+    TransformStreamDefaultController, Transformer,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -494,6 +495,10 @@ mod dead_task {
 
 mod dropped_handles {
     use super::*;
+    use std::future::Future;
+    use whatwg_streams::streams::readable::TeeSource;
+
+    type TeeBranch = ReadableStream<u32, TeeSource<u32>, DefaultStream>;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Stage {
@@ -639,6 +644,59 @@ mod dropped_handles {
             for expected in [Some(1), Some(2), Some(3), None] {
                 assert_eq!(timeout(reader.read()).await, Ok(expected));
             }
+        });
+    }
+
+    /// Tees a watched source, ends both branches with `end`, and returns how many times the
+    /// source was cancelled by the time it was dropped.
+    async fn cancels_after_ending_branches<Fut: Future<Output = ()>>(
+        end: impl FnOnce(TeeBranch, TeeBranch) -> Fut,
+    ) -> usize {
+        let observed = Observed::default();
+        let (first, second) = ReadableStream::builder(Watched {
+            stuck_in: Stage::Idle,
+            observed: observed.clone(),
+        })
+        .spawn(spawn)
+        .tee()
+        .strategy(CountQueuingStrategy::new(0))
+        .spawn(spawn)
+        .unwrap();
+        settle().await;
+        end(first, second).await;
+        timeout(observed.dropped.notified()).await;
+        observed.cancels.load(SeqCst)
+    }
+
+    #[test]
+    fn dropping_both_tee_branches_does_not_cancel_the_source() {
+        run(|| async {
+            let cancels = cancels_after_ending_branches(|first, second| async {
+                drop(first);
+                drop(second);
+            })
+            .await;
+            assert_eq!(cancels, 0);
+        });
+    }
+
+    #[test]
+    fn cancelling_one_tee_branch_and_dropping_the_other_cancels_the_source() {
+        run(|| async {
+            let cancels = cancels_after_ending_branches(|first, second| async move {
+                timeout(first.cancel(None)).await.unwrap();
+                drop(second);
+            })
+            .await;
+            assert_eq!(cancels, 1, "cancelled, then dropped");
+
+            let cancels = cancels_after_ending_branches(|first, second| async move {
+                drop(first);
+                settle().await;
+                timeout(second.cancel(None)).await.unwrap();
+            })
+            .await;
+            assert_eq!(cancels, 1, "dropped, then cancelled");
         });
     }
 
