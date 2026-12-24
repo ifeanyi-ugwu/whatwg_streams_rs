@@ -226,6 +226,11 @@ where
             if self.state == StreamState::Closed {
                 let _ = completion.send(Ok(None));
             } else {
+                // Reads that time out during a long pull would otherwise pile up until it ends.
+                // Checked only when the queue is about to grow, which keeps the cost per read low.
+                if self.pending_reads.len() == self.pending_reads.capacity() {
+                    self.pending_reads.retain(|read| !read.is_canceled());
+                }
                 self.pending_reads.push_back(completion);
                 self.needs_pull = true;
             }
