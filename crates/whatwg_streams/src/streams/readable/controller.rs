@@ -1,6 +1,6 @@
 use super::StreamError;
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
-use crate::streams::shared::{StreamResult, WakerSet};
+use crate::streams::shared::{StreamResult, WakerSet, remaining_capacity};
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::{ReentrantMutex, RwLock};
 use std::{
@@ -167,7 +167,8 @@ impl<T> SharedState<T> {
         {
             return Some(0);
         }
-        Some(self.high_water_mark.load(Ordering::Acquire) as isize - queued as isize)
+        let high_water_mark = self.high_water_mark.load(Ordering::Acquire);
+        Some(remaining_capacity(high_water_mark, queued as u64))
     }
 }
 
