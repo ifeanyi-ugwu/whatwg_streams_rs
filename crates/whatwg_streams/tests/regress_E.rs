@@ -44,6 +44,17 @@ fn io_error_from_a_stream_state_has_kind_other() {
 }
 
 #[test]
+fn io_error_conversion_drops_retryable_kinds() {
+    for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
+        let original = io::Error::new(kind, "stream failed");
+
+        let converted = io::Error::from(StreamError::from(original));
+
+        assert_eq!(converted.kind(), io::ErrorKind::Other);
+    }
+}
+
+#[test]
 fn try_from_stream_errors_stream() {
     run(|| async {
         let items = stream::iter([

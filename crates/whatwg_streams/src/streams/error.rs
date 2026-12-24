@@ -65,6 +65,9 @@ impl From<std::io::Error> for StreamError {
 /// Keeps the [`ErrorKind`](std::io::ErrorKind) of a wrapped `io::Error`; every other
 /// `StreamError` becomes [`ErrorKind::Other`](std::io::ErrorKind::Other).
 ///
+/// `Interrupted` and `WouldBlock` become `Other`: a stream stays errored, so a caller
+/// that retries on either would never stop.
+///
 /// Under `send` the result holds the `StreamError`, and its `source()` is the wrapped
 /// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
 /// only the kind and the message are kept.
@@ -75,6 +78,12 @@ impl From<StreamError> for std::io::Error {
                 .downcast_ref::<std::io::Error>()
                 .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
             _ => std::io::ErrorKind::Other,
+        };
+        let kind = match kind {
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
+                std::io::ErrorKind::Other
+            }
+            kind => kind,
         };
         #[cfg(feature = "send")]
         let payload = e;
