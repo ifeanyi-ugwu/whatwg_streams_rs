@@ -91,7 +91,8 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
 
         let controller = TransformStreamDefaultController::new(readable.controller.clone(), shared);
 
-        let transform_fut = transform_task(transformer, transform_rx, cancel_rx, controller);
+        let end = TaskEnd(controller.clone());
+        let transform_fut = transform_task(transformer, transform_rx, cancel_rx, controller, end);
 
         (
             TransformStream { readable, writable },
@@ -538,7 +539,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
         // the task is already gone, error the writable with the reason directly.
         let (result_tx, result_rx) = oneshot::channel();
         match self.cancel_tx.unbounded_send((reason.clone(), result_tx)) {
-            Ok(()) => result_rx.await.unwrap_or(Ok(())),
+            Ok(()) => result_rx.await.unwrap_or(Err(StreamError::TaskDropped)),
             Err(_) => {
                 self.shared.error_writable(cancel_error(reason));
                 Ok(())
@@ -605,6 +606,28 @@ impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
     }
 }
 
+/// Errors both sides if the transform task ends with the stream still open.
+///
+/// It runs on every way out of the task: its normal end, a panic in the transformer, and a
+/// runtime that drops the task, even one that never polled it.
+struct TaskEnd<O: MaybeSend + 'static>(TransformStreamDefaultController<O>);
+
+impl<O: MaybeSend + 'static> Drop for TaskEnd<O> {
+    fn drop(&mut self) {
+        let TransformStreamDefaultController {
+            readable_controller,
+            shared,
+            ..
+        } = &self.0;
+        // An error would discard what a closing readable side, or one whose writable side was
+        // dropped, still has queued.
+        if !readable_controller.is_closed_or_errored() && !shared.unclosed.load(Ordering::Acquire) {
+            let _ = readable_controller.error(StreamError::TaskDropped);
+        }
+        shared.error_writable(StreamError::TaskDropped);
+    }
+}
+
 /// Transform task: drives the transformer, then answers what is still asked of it until the
 /// writable side lets go of its sink.
 async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
@@ -612,6 +635,9 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     mut transform_rx: UnboundedReceiver<TransformCommand<I>>,
     mut cancel_rx: CancelRx,
     mut controller: TransformStreamDefaultController<O>,
+    // Declared last, so it drops first and waiting calls hear of the task's end before the
+    // transformer's own `Drop` runs.
+    _end: TaskEnd<O>,
 ) where
     T: Transformer<I, O>,
 {
@@ -630,7 +656,12 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             Err(error)
         }
     };
-    drop(cancel_rx);
+    // A cancel() that came too late to matter succeeds. It has to be told so, because one left
+    // without an answer takes it that this task has died.
+    cancel_rx.close();
+    while let Some((_, completion)) = cancel_rx.next().await {
+        let _ = completion.send(Ok(()));
+    }
 
     // The writable side can start one more sink call before it takes in how the stream ended.
     while let Some(command) = transform_rx.next().await {

@@ -497,3 +497,114 @@ mod dropped_side {
         });
     }
 }
+
+mod task_end {
+    use super::*;
+
+    /// Awaits its gate, then panics.
+    struct Panics(Arc<Notify>);
+    impl Transformer<u32, u32> for Panics {
+        async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+            self.0.notified().await;
+            panic!("transformer panicked");
+        }
+    }
+
+    #[test]
+    fn waiters_get_task_dropped_when_the_transform_task_dies() {
+        run(|| async {
+            let gate = Arc::new(Notify::new());
+            let (readable, writable) = TransformStream::builder(Panics(gate.clone()))
+                .spawn_parts(spawn, spawn, spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (read, write, ()) = timeout(async {
+                futures::join!(reader.read(), writer.write(1), async {
+                    settle().await;
+                    gate.notify_one();
+                })
+            })
+            .await;
+            assert_eq!(read, Err(StreamError::TaskDropped));
+            assert_eq!(write, Err(StreamError::TaskDropped));
+        });
+    }
+
+    #[test]
+    fn cancel_gets_task_dropped_when_the_transformer_panics_in_it() {
+        struct PanicsInCancel;
+        impl Transformer<u32, u32> for PanicsInCancel {
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                Ok(())
+            }
+
+            async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+                panic!("transformer panicked in cancel()");
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(PanicsInCancel)
+                .spawn_parts(spawn, spawn, spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let dropped = Err(StreamError::TaskDropped);
+            assert_eq!(timeout(reader.cancel(None)).await, dropped);
+            assert_eq!(timeout(writer.closed()).await, dropped);
+        });
+    }
+
+    #[test]
+    fn waiters_get_task_dropped_when_the_transform_task_never_runs() {
+        run(|| async {
+            let (stream, readable_task, writable_task, transform_task) =
+                TransformStream::builder(Identity::default()).prepare();
+            spawn(readable_task);
+            spawn(writable_task);
+            drop(transform_task);
+            let (readable, writable) = stream.split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            assert_eq!(
+                timeout(writer.closed()).await,
+                Err(StreamError::TaskDropped)
+            );
+            assert_eq!(
+                timeout(reader.closed()).await,
+                Err(StreamError::TaskDropped)
+            );
+        });
+    }
+
+    #[test]
+    fn abort_after_a_failed_transform_reports_its_error() {
+        struct Fails(Arc<Notify>);
+        impl Transformer<u32, u32> for Fails {
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                self.0.notified().await;
+                Err("bad chunk".into())
+            }
+        }
+        run(|| async {
+            let gate = Arc::new(Notify::new());
+            let (_readable, writable) = TransformStream::builder(Fails(gate.clone()))
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let write = writer.write(1);
+            settle().await;
+            let (aborted, ()) = timeout(async {
+                futures::join!(writer.abort(None), async {
+                    settle().await;
+                    gate.notify_one();
+                })
+            })
+            .await;
+            let expected = "bad chunk";
+            assert_eq!(message(timeout(write).await), expected);
+            assert_eq!(message(aborted), expected);
+        });
+    }
+}
