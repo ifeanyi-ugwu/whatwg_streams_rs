@@ -195,6 +195,8 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
 
     /// Returns true when the stream is in any terminal or terminal-bound state.
     /// Useful for breaking out of waits (e.g. backpressure loops) early.
+    ///
+    /// This includes a stream whose reader and stream handles have all been dropped.
     pub fn is_closed_or_errored(&self) -> bool {
         self.is_stream_unusable()
     }
@@ -231,7 +233,9 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
 
     /// Adds a chunk to the stream, for a waiting read or for the queue.
     ///
-    /// Fails once the stream is closing, closed or errored.
+    /// Fails once the stream is closing, closed or errored. Dropping the reader and every stream
+    /// handle closes it too, which is how a source that pushes from outside `pull()` finds out
+    /// that nobody is left to read.
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         // Per spec §3.6.4: ReadableStreamDefaultControllerCanCloseOrEnqueue
         // returns false when closeRequested or state is not "readable".

@@ -74,6 +74,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     /// "readable" (closing) until the queue drains, so a controller.error() in that window still
     /// errors the stream. The Closed transition is deferred until the read that empties the queue.
     close_pending: bool,
+    handles_dropped: bool,
 }
 
 impl<T, Source> ReadableStreamTask<T, Source>
@@ -108,6 +109,7 @@ where
             cancel_call: None,
             needs_pull: true,
             close_pending: false,
+            handles_dropped: false,
         }
     }
 
@@ -118,8 +120,16 @@ where
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.apply_controller_msgs(cx);
         self.handle_commands(cx);
+        if self.is_abandoned() {
+            return self.finish();
+        }
+
         self.poll_source_call(cx);
         self.poll_cancel(cx);
+        if self.is_abandoned() {
+            return self.finish();
+        }
+
         if self.start_pull_if_needed() {
             self.poll_source_call(cx);
             if self.source_call.is_none() {
@@ -129,6 +139,19 @@ where
             }
         }
         Poll::Pending
+    }
+
+    /// Nobody can read any more. A cancel that was requested first still runs to its end.
+    fn is_abandoned(&self) -> bool {
+        self.handles_dropped && self.cancel_request.is_none() && self.cancel_call.is_none()
+    }
+
+    /// Ends the task, which drops the source. Closing tells a controller kept outside it.
+    fn finish(&mut self) -> Poll<()> {
+        if self.state == StreamState::Readable {
+            self.close();
+        }
+        Poll::Ready(())
     }
 
     fn apply_controller_msgs(&mut self, cx: &mut Context<'_>) {
@@ -175,12 +198,14 @@ where
     }
 
     fn handle_commands(&mut self, cx: &mut Context<'_>) {
-        while let Poll::Ready(Some(command)) = self.command_rx.poll_next_unpin(cx) {
-            match command {
-                StreamCommand::Read { completion } => self.read(completion),
-                StreamCommand::Cancel { reason, completion } => {
+        while !self.handles_dropped {
+            match self.command_rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(StreamCommand::Read { completion })) => self.read(completion),
+                Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
                     self.cancel(CancelRequest { reason, completion });
                 }
+                Poll::Ready(None) => self.handles_dropped = true,
+                Poll::Pending => break,
             }
         }
     }

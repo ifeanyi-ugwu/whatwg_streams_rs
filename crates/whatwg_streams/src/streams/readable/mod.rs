@@ -84,6 +84,11 @@ impl StreamTypeMarker for ByteStream {
 }
 
 // ----------- Source Traits -----------
+/// Where a default stream's chunks come from.
+///
+/// The source is dropped without a call to [`cancel`](Self::cancel) when the reader and every
+/// stream handle are gone, even if `start` or `pull` is still running. Put cleanup that must always
+/// happen in `Drop`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     fn start(
         &mut self,

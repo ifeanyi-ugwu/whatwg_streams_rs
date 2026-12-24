@@ -14,8 +14,9 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    CountQueuingStrategy, QueuingStrategy, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult,
+    BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableSource, ReadableStream,
+    ReadableStreamDefaultController, StreamError, StreamResult, TransformStream,
+    TransformStreamDefaultController, Transformer,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -450,6 +451,184 @@ mod dead_task {
             handle.abort();
             let _ = timeout(handle).await;
             assert_eq!(timeout(reader.closed()).await, Ok(()));
+        });
+    }
+}
+
+mod dropped_handles {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stage {
+        Start,
+        Pull,
+        Idle,
+    }
+
+    #[derive(Clone, Default)]
+    struct Observed {
+        controller: Captured,
+        dropped: Arc<Notify>,
+        cancels: Arc<AtomicUsize>,
+    }
+
+    struct Watched {
+        stuck_in: Stage,
+        observed: Observed,
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.observed.dropped.notify_one();
+        }
+    }
+
+    impl ReadableSource<u32> for Watched {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            *self.observed.controller.lock().unwrap() = Some(controller.clone());
+            if self.stuck_in == Stage::Start {
+                pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+            if self.stuck_in == Stage::Pull {
+                pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+            yield_now().await;
+            self.observed.cancels.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Drops every handle while the source is in `stage`, and waits for the task to end.
+    async fn drop_handles_in(stage: Stage) -> Observed {
+        let observed = Observed::default();
+        let mut task = None;
+        let stream = ReadableStream::builder(Watched {
+            stuck_in: stage,
+            observed: observed.clone(),
+        })
+        .spawn(|future| task = Some(spawn(future)));
+        let (locked, reader) = stream.get_reader().unwrap();
+        settle().await;
+
+        drop(stream);
+        drop(locked);
+        settle().await;
+        let controller = observed.controller.lock().unwrap().clone().unwrap();
+        assert!(!controller.is_closed_or_errored(), "a reader is a handle");
+
+        drop(reader);
+        timeout(observed.dropped.notified()).await;
+        timeout(task.unwrap()).await.unwrap();
+        assert_eq!(
+            observed.cancels.load(SeqCst),
+            0,
+            "dropping is not cancelling"
+        );
+        observed
+    }
+
+    #[test]
+    fn dropping_handles_drops_source() {
+        run(|| async {
+            drop_handles_in(Stage::Idle).await;
+        });
+    }
+
+    #[test]
+    fn dropping_handles_mid_pull_drops_source() {
+        run(|| async {
+            drop_handles_in(Stage::Pull).await;
+        });
+    }
+
+    #[test]
+    fn dropping_handles_mid_start_drops_source() {
+        run(|| async {
+            drop_handles_in(Stage::Start).await;
+        });
+    }
+
+    #[test]
+    fn captured_controller_errors_after_drop() {
+        run(|| async {
+            let observed = drop_handles_in(Stage::Idle).await;
+            let controller = observed.controller.lock().unwrap().clone().unwrap();
+            assert!(controller.enqueue(1).is_err());
+            assert!(controller.is_closed_or_errored());
+            assert_eq!(controller.desired_size(), Some(0));
+        });
+    }
+
+    #[test]
+    fn dropping_handles_finishes_a_requested_cancel() {
+        run(|| async {
+            let observed = Observed::default();
+            let stream = ReadableStream::builder(Watched {
+                stuck_in: Stage::Pull,
+                observed: observed.clone(),
+            })
+            .spawn(spawn);
+            settle().await;
+            {
+                let mut cancel = Box::pin(stream.cancel(None));
+                assert!(poll!(&mut cancel).is_pending());
+            }
+            drop(stream);
+            timeout(observed.dropped.notified()).await;
+            assert_eq!(observed.cancels.load(SeqCst), 1);
+        });
+    }
+
+    // The dropped branch never reads, so SlowestConsumer stalls on it until it detaches.
+    #[test]
+    fn a_dropped_tee_branch_detaches() {
+        run(|| async {
+            let (kept, dropped) = ReadableStream::from_vec(vec![1u32, 2, 3])
+                .spawn(spawn)
+                .tee()
+                .backpressure_mode(BackpressureMode::SlowestConsumer)
+                .spawn(spawn)
+                .unwrap();
+            drop(dropped);
+            let (_locked, reader) = kept.get_reader().unwrap();
+            for expected in [Some(1), Some(2), Some(3), None] {
+                assert_eq!(timeout(reader.read()).await, Ok(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn a_dropped_transform_readable_rejects_a_parked_write() {
+        struct Identity;
+        impl Transformer<u32, u32> for Identity {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut TransformStreamDefaultController<u32>,
+            ) -> StreamResult<()> {
+                controller.enqueue(chunk)
+            }
+        }
+
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Identity).spawn(spawn).split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let mut write = Box::pin(writer.write(1));
+            assert!(poll!(&mut write).is_pending());
+            settle().await;
+            assert!(poll!(&mut write).is_pending(), "nothing reads the output");
+
+            drop(readable);
+            assert!(timeout(write).await.is_err());
+            assert!(timeout(writer.closed()).await.is_err());
         });
     }
 }

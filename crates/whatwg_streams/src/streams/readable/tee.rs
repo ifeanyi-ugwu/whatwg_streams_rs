@@ -254,6 +254,14 @@ impl<T: MaybeSend + 'static> TeeSource<T> {
     }
 }
 
+impl<T: MaybeSend + 'static> Drop for TeeSource<T> {
+    fn drop(&mut self) {
+        // The branch can take no more chunks, and the coordinator may be waiting for it to ask.
+        self.branch_canceled.store(true, Ordering::Release);
+        self.pull_signal.signal();
+    }
+}
+
 impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
     async fn pull(
         &mut self,
