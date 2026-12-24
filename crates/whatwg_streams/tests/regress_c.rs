@@ -14,8 +14,8 @@ use tokio::{
 };
 use whatwg_streams::{
     AbortController, CountQueuingStrategy, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamPipeOptions, StreamResult, WritableSink, WritableStream,
-    WritableStreamDefaultController,
+    ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult, WritableSink,
+    WritableStream, WritableStreamDefaultController,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -453,6 +453,82 @@ mod pipe {
             };
             let (result, ()) = timeout(async { futures::join!(pipe, stop) }).await;
             assert_eq!(result, Ok(()));
+        });
+    }
+
+    /// Fires a signal at an idle pipe whose two shutdown actions each finish only once the other
+    /// has started, and fail with the errors given.
+    async fn signal_with_linked_actions(
+        cancel_error: Option<&'static str>,
+        abort_error: Option<&'static str>,
+    ) -> Outcome {
+        struct Linked {
+            both_running: Arc<tokio::sync::Barrier>,
+            error: Option<&'static str>,
+        }
+        impl Linked {
+            async fn meet(&self) -> StreamResult<()> {
+                self.both_running.wait().await;
+                self.error.map_or(Ok(()), |error| Err(error.into()))
+            }
+        }
+        impl ReadableSource<u32> for Linked {
+            async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+                self.meet().await
+            }
+        }
+        impl WritableSink<u32> for Linked {
+            async fn write(
+                &mut self,
+                _chunk: u32,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                Ok(())
+            }
+
+            async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+                self.meet().await
+            }
+        }
+
+        let both_running = Arc::new(tokio::sync::Barrier::new(2));
+        let source = ReadableStream::builder(Linked {
+            both_running: both_running.clone(),
+            error: cancel_error,
+        })
+        .spawn(spawn);
+        let dest = WritableStream::builder(Linked {
+            both_running,
+            error: abort_error,
+        })
+        .spawn(spawn);
+        let controller = AbortController::new();
+        let options = StreamPipeOptions {
+            signal: Some(controller.signal()),
+            ..Default::default()
+        };
+        let mut pipe = Box::pin(source.pipe_to(&dest, Some(options)));
+        assert!(poll!(&mut pipe).is_pending());
+        settle().await;
+        controller.abort(Some("stop".into()));
+        outcome(timeout(pipe).await)
+    }
+
+    #[test]
+    fn signal_runs_abort_and_cancel_together() {
+        run(|| async {
+            assert_eq!(
+                signal_with_linked_actions(None, None).await,
+                outcome(Err(StreamError::Aborted(Some("stop".into()))))
+            );
+            assert_eq!(
+                signal_with_linked_actions(Some("cancel failed"), None).await,
+                Err("cancel failed".into())
+            );
+            assert_eq!(
+                signal_with_linked_actions(Some("cancel failed"), Some("abort failed")).await,
+                Err("abort failed".into())
+            );
         });
     }
 }

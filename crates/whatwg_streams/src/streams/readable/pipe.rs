@@ -7,7 +7,7 @@ use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, join, poll_fn, select},
+    future::{Either, join, join3, poll_fn, select},
     stream::FuturesUnordered,
 };
 use std::{future::Future, pin::pin, task::Poll};
@@ -164,9 +164,9 @@ where
                 Err(err)
             }
             End::Signalled(reason) => {
-                let cancelled = cancel_source(reason.clone()).await;
-                let aborted = abort_destination(reason.clone()).await;
-                let _ = writes_settled.await;
+                let abort = abort_destination(reason.clone());
+                let cancel = cancel_source(reason.clone());
+                let (aborted, cancelled, _) = join3(abort, cancel, writes_settled).await;
                 aborted.and(cancelled)?;
                 Err(StreamError::Aborted(reason))
             }
