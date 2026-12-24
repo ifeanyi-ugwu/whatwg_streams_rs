@@ -1,7 +1,9 @@
 mod support;
 
-use std::{error::Error, io};
-use whatwg_streams::StreamError;
+use futures::stream;
+use std::io;
+use support::{run, spawn, timeout};
+use whatwg_streams::{ReadableStream, StreamError};
 
 #[test]
 fn io_error_conversion_keeps_kind_and_message() {
@@ -16,6 +18,8 @@ fn io_error_conversion_keeps_kind_and_message() {
 #[cfg(feature = "send")]
 #[test]
 fn io_error_conversion_keeps_the_source() {
+    use std::error::Error;
+
     let original = io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame");
 
     let converted = io::Error::from(StreamError::from(original));
@@ -37,4 +41,36 @@ fn io_error_from_a_stream_state_has_kind_other() {
 
     assert_eq!(converted.kind(), io::ErrorKind::Other);
     assert_eq!(converted.to_string(), StreamError::TaskDropped.to_string());
+}
+
+#[test]
+fn try_from_stream_errors_stream() {
+    run(|| async {
+        let items = stream::iter([
+            Ok(1),
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer reset")),
+            Ok(2),
+        ]);
+        let stream = ReadableStream::try_from_stream(items).spawn(spawn);
+        let (_lock, reader) = stream.get_reader().unwrap();
+
+        assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+        let error = timeout(reader.read()).await.unwrap_err();
+        assert_eq!(error.to_string(), "peer reset");
+        assert_eq!(timeout(reader.read()).await, Err(error.clone()));
+        assert_eq!(timeout(reader.closed()).await, Err(error));
+    });
+}
+
+#[test]
+fn try_from_stream_closes_when_the_stream_ends() {
+    run(|| async {
+        let items = stream::iter([Ok::<_, StreamError>(1), Ok(2)]);
+        let stream = ReadableStream::try_from_stream(items).spawn(spawn);
+        let (_lock, reader) = stream.get_reader().unwrap();
+
+        assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+        assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+        assert_eq!(timeout(reader.read()).await, Ok(None));
+    });
 }
