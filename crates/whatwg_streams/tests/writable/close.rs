@@ -1,6 +1,6 @@
 // WPT: streams/writable-streams/close.any.js
 
-use crate::helpers::{CollectSink, LifecycleSink, SlowSink};
+use crate::helpers::{CollectSink, LifecycleSink};
 use whatwg_streams::{
     CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
     WritableStreamDefaultController,

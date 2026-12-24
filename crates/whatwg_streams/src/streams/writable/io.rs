@@ -195,7 +195,7 @@ where
                 .as_ref()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::new(ErrorKind::Other, error_msg)));
+            return Poll::Ready(Err(IoError::other(error_msg)));
         }
 
         // Check closed state
@@ -265,9 +265,7 @@ where
                         StreamError::TaskDropped => {
                             IoError::new(ErrorKind::BrokenPipe, "Stream task dropped")
                         }
-                        StreamError::Other(_) => {
-                            IoError::new(ErrorKind::Other, stream_err.to_string())
-                        }
+                        StreamError::Other(_) => IoError::other(stream_err.to_string()),
                     };
                     Poll::Ready(Err(io_err))
                 }
@@ -282,10 +280,7 @@ where
                 Poll::Pending => Poll::Pending,
             }
         } else {
-            Poll::Ready(Err(IoError::new(
-                ErrorKind::Other,
-                "Write receiver missing",
-            )))
+            Poll::Ready(Err(IoError::other("Write receiver missing")))
         }
     }
 
@@ -299,7 +294,7 @@ where
                 .as_ref()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::new(ErrorKind::Other, error_msg)));
+            return Poll::Ready(Err(IoError::other(error_msg)));
         }
 
         // Create flush future if needed
@@ -325,25 +320,17 @@ where
                     this.flush_receiver.set(None); // clear the receiver
                     match result {
                         Ok(()) => Poll::Ready(Ok(())),
-                        Err(e) => {
-                            Poll::Ready(Err(IoError::new(ErrorKind::Other, format!("{}", e))))
-                        }
+                        Err(e) => Poll::Ready(Err(IoError::other(format!("{}", e)))),
                     }
                 }
                 Poll::Ready(Err(_)) => {
                     this.flush_receiver.set(None);
-                    Poll::Ready(Err(IoError::new(
-                        ErrorKind::Other,
-                        "Flush operation canceled",
-                    )))
+                    Poll::Ready(Err(IoError::other("Flush operation canceled")))
                 }
                 Poll::Pending => Poll::Pending,
             }
         } else {
-            Poll::Ready(Err(IoError::new(
-                ErrorKind::Other,
-                "Flush receiver missing",
-            )))
+            Poll::Ready(Err(IoError::other("Flush receiver missing")))
         }
     }
 
@@ -363,7 +350,7 @@ where
                 .as_ref()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::new(ErrorKind::Other, error_msg)));
+            return Poll::Ready(Err(IoError::other(error_msg)));
         }
 
         // Create the close receiver if not already created
@@ -389,26 +376,18 @@ where
                     this.close_receiver.set(None);
                     match result {
                         Ok(()) => Poll::Ready(Ok(())),
-                        Err(e) => {
-                            Poll::Ready(Err(IoError::new(ErrorKind::Other, format!("{}", e))))
-                        }
+                        Err(e) => Poll::Ready(Err(IoError::other(format!("{}", e)))),
                     }
                 }
                 Poll::Ready(Err(_)) => {
                     this.close_receiver.set(None);
-                    Poll::Ready(Err(IoError::new(
-                        ErrorKind::Other,
-                        "Close operation canceled",
-                    )))
+                    Poll::Ready(Err(IoError::other("Close operation canceled")))
                 }
                 Poll::Pending => Poll::Pending,
             }
         } else {
             // Should never happen
-            Poll::Ready(Err(IoError::new(
-                ErrorKind::Other,
-                "Close receiver missing",
-            )))
+            Poll::Ready(Err(IoError::other("Close receiver missing")))
         }
     }
 }

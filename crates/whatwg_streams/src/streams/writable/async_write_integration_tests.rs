@@ -81,13 +81,12 @@ impl WritableSink<Vec<u8>> for BytesSink {
             .filter(|entry| entry.contains("write called"))
             .count();
 
-        if let Some(fail_on) = self.fail_on_write {
-            if current_writes > fail_on {
-                self.log_operation("write failed");
-                return Err(
-                    format!("Intentional write failure on write {}", current_writes).into(),
-                );
-            }
+        if self
+            .fail_on_write
+            .is_some_and(|fail_on| current_writes > fail_on)
+        {
+            self.log_operation("write failed");
+            return Err(format!("Intentional write failure on write {}", current_writes).into());
         }
 
         self.received_data.lock().unwrap().extend_from_slice(&chunk);

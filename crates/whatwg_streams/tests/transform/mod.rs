@@ -486,14 +486,7 @@ async fn cancel_readable_errors_writable() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn cancel_readable_reason_propagates_to_writable() {
-    use std::sync::{Arc, Mutex};
-
-    let error_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let error_reason2 = error_reason.clone();
-
-    struct TrackingT {
-        error_reason: Arc<Mutex<Option<String>>>,
-    }
+    struct TrackingT;
 
     impl Transformer<u32, u32> for TrackingT {
         async fn transform(
@@ -505,10 +498,7 @@ async fn cancel_readable_reason_propagates_to_writable() {
         }
     }
 
-    let ts = TransformStream::builder(TrackingT {
-        error_reason: error_reason2,
-    })
-    .spawn(tokio::spawn);
+    let ts = TransformStream::builder(TrackingT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, reader) = readable.get_reader().unwrap();
@@ -522,7 +512,6 @@ async fn cancel_readable_reason_propagates_to_writable() {
         write_err.to_string().contains("the reason"),
         "writable error should contain the cancel reason, got: {write_err}"
     );
-    drop(error_reason);
 }
 
 // "TransformStream: read() after readable.cancel() returns None"

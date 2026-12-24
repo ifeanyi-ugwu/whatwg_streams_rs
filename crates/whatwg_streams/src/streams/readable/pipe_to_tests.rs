@@ -161,7 +161,6 @@ async fn handles_destination_write_errors() {
     ];
 
     let source = TrackingSource::new(data.clone());
-    let cancelled_flag = SharedPtr::clone(&source.cancelled);
     let readable = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
@@ -325,8 +324,6 @@ async fn respects_prevent_options() {
         data: Vec<Vec<u8>>,
         index: SharedPtr<Mutex<usize>>,
         cancelled: SharedPtr<Mutex<bool>>,
-        should_error: bool,
-        error_after: usize,
     }
 
     impl TestSource {
@@ -335,15 +332,7 @@ async fn respects_prevent_options() {
                 data,
                 index: SharedPtr::new(Mutex::new(0)),
                 cancelled: SharedPtr::new(Mutex::new(false)),
-                should_error: false,
-                error_after: 0,
             }
-        }
-
-        fn with_error_after(mut self, count: usize) -> Self {
-            self.should_error = true;
-            self.error_after = count;
-            self
         }
 
         fn was_cancelled(&self) -> bool {
@@ -357,10 +346,6 @@ async fn respects_prevent_options() {
             controller: &mut ReadableStreamDefaultController<Vec<u8>>,
         ) -> StreamResult<()> {
             let mut idx = self.index.lock();
-
-            if self.should_error && *idx >= self.error_after {
-                return Err("Source error".into());
-            }
 
             if *idx >= self.data.len() {
                 controller.close()?;
@@ -383,7 +368,6 @@ async fn respects_prevent_options() {
         written: SharedPtr<Mutex<Vec<Vec<u8>>>>,
         aborted: SharedPtr<Mutex<bool>>,
         closed: SharedPtr<Mutex<bool>>,
-        should_error: bool,
     }
 
     impl TestSink {
@@ -392,13 +376,7 @@ async fn respects_prevent_options() {
                 written: SharedPtr::new(Mutex::new(Vec::new())),
                 aborted: SharedPtr::new(Mutex::new(false)),
                 closed: SharedPtr::new(Mutex::new(false)),
-                should_error: false,
             }
-        }
-
-        fn with_error(mut self) -> Self {
-            self.should_error = true;
-            self
         }
 
         fn was_aborted(&self) -> bool {
@@ -421,12 +399,8 @@ async fn respects_prevent_options() {
             _controller: &mut WritableStreamDefaultController,
         ) -> impl std::future::Future<Output = StreamResult<()>> {
             let written = self.written.clone();
-            let should_error = self.should_error;
 
             async move {
-                if should_error {
-                    return Err("Sink error".into());
-                }
                 written.lock().push(chunk);
                 Ok(())
             }

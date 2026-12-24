@@ -125,12 +125,12 @@ async fn handles_close_and_abort_operations() {
     }
 
     impl WritableSink<Vec<u8>> for TestSink {
-        fn write(
+        async fn write(
             &mut self,
             _chunk: Vec<u8>,
             _controller: &mut WritableStreamDefaultController,
-        ) -> impl std::future::Future<Output = StreamResult<()>> {
-            async { Ok(()) }
+        ) -> StreamResult<()> {
+            Ok(())
         }
 
         fn close(self) -> impl std::future::Future<Output = StreamResult<()>> {
@@ -329,7 +329,7 @@ impl WritableSink<Vec<u8>> for DummySink {
 async fn desired_size_returns_none_when_closed_or_errored() {
     // closed → Some(0)
     {
-        let stream = WritableStream::builder(DummySink::default()).spawn(tokio::task::spawn_local);
+        let stream = WritableStream::builder(DummySink).spawn(tokio::task::spawn_local);
         let (_locked, writer) = stream.get_writer().expect("get writer");
         writer.close().await.expect("close");
         assert_eq!(
@@ -344,16 +344,15 @@ async fn desired_size_returns_none_when_closed_or_errored() {
         #[derive(Clone, Default)]
         struct AlwaysFailSink;
         impl WritableSink<u32> for AlwaysFailSink {
-            fn write(
+            async fn write(
                 &mut self,
                 _chunk: u32,
                 _controller: &mut WritableStreamDefaultController,
-            ) -> impl std::future::Future<Output = StreamResult<()>> {
-                async { Err(StreamError::from("write failed")) }
+            ) -> StreamResult<()> {
+                Err(StreamError::from("write failed"))
             }
         }
-        let stream =
-            WritableStream::builder(AlwaysFailSink::default()).spawn(tokio::task::spawn_local);
+        let stream = WritableStream::builder(AlwaysFailSink).spawn(tokio::task::spawn_local);
         let (_locked, writer) = stream.get_writer().expect("get writer");
         let _ = writer.write(1u32).await; // force errored state
         assert_eq!(

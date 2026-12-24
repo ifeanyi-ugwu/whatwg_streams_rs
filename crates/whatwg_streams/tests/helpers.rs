@@ -36,20 +36,11 @@ impl<T: Send + 'static> WritableSink<T> for CollectSink<T> {
 // ── LifecycleSink ─────────────────────────────────────────────────────────────
 
 /// Sink that tracks the full write/close/abort lifecycle.
+#[derive(Default)]
 pub struct LifecycleSink {
     pub writes: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     pub closed: std::sync::Arc<std::sync::Mutex<bool>>,
     pub aborted: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-}
-
-impl Default for LifecycleSink {
-    fn default() -> Self {
-        Self {
-            writes: Default::default(),
-            closed: Default::default(),
-            aborted: Default::default(),
-        }
-    }
 }
 
 impl WritableSink<u32> for LifecycleSink {

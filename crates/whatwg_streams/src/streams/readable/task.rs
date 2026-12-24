@@ -68,7 +68,12 @@ where
 }
 
 // ----------- Stream Task Implementation -----------
-pub(super) async fn readable_stream_task<T: 'static, Source>(
+#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::collapsible_if,
+    reason = "let chains would raise the minimum Rust version to 1.88"
+)]
+pub(super) async fn readable_stream_task<T, Source>(
     mut command_rx: UnboundedReceiver<StreamCommand<T>>,
     mut ctrl_rx: UnboundedReceiver<ControllerMsg<T>>,
     mut inner: ReadableStreamInner<T, Source>,
@@ -81,7 +86,7 @@ pub(super) async fn readable_stream_task<T: 'static, Source>(
     _ctrl_tx: UnboundedSender<ControllerMsg<T>>,
     mut controller: ReadableStreamDefaultController<T>,
 ) where
-    T: MaybeSend,
+    T: MaybeSend + 'static,
     Source: ReadableSource<T>,
 {
     // Call start() first before processing any commands

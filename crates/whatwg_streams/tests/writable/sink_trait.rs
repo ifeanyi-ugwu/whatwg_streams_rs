@@ -36,7 +36,7 @@ async fn sink_send_delivers_chunk() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_send_all_delivers_all_chunks() {
-    use futures::{SinkExt, StreamExt, stream};
+    use futures::{SinkExt, stream};
 
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
     let sink = CollectSink {
@@ -48,7 +48,7 @@ async fn sink_send_all_delivers_all_chunks() {
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
 
-    let items = vec![10u32, 20, 30];
+    let items = [10u32, 20, 30];
     let mut src = stream::iter(
         items
             .iter()
@@ -93,14 +93,12 @@ async fn sink_flush_waits_for_writes() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_close_calls_sink_close() {
-    use futures::SinkExt;
-
     let closed = std::sync::Arc::new(std::sync::Mutex::new(false));
     let sink = LifecycleSink {
         closed: closed.clone(),
         ..Default::default()
     };
-    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
     stream.close().await.unwrap();
     assert!(
@@ -113,9 +111,7 @@ async fn sink_close_calls_sink_close() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_close_on_already_closed_is_ok() {
-    use futures::SinkExt;
-
-    let mut stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
+    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
     stream.close().await.unwrap();
     // Per spec (WPT close.any.js test 24): second close rejects — does not panic or hang
     assert!(

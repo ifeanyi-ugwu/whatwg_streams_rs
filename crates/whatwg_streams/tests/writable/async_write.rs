@@ -151,15 +151,13 @@ async fn async_write_flush_waits_for_writes() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn async_write_close_closes_stream() {
-    use futures::AsyncWriteExt;
-
     let closed = std::sync::Arc::new(std::sync::Mutex::new(false));
     let sink = CollectSink::<Vec<u8>> {
         collected: Default::default(),
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
     stream.close().await.unwrap();
     assert!(
@@ -192,7 +190,7 @@ async fn async_write_after_close_errors() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn async_write_copy_buf_works() {
-    use futures::{AsyncWriteExt, io::Cursor};
+    use futures::io::Cursor;
 
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let sink = CollectSink {

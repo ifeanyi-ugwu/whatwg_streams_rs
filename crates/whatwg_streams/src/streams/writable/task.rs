@@ -48,7 +48,7 @@ fn process_command<T, Sink>(
             inner.queue_total_size += chunk_size;
             inner.update_backpressure();
             update_atomic_counters(inner, queue_total_size);
-            update_flags(&inner, backpressure, closed, errored);
+            update_flags(inner, backpressure, closed, errored);
         }
         StreamCommand::WriteFireAndForget { chunk } => {
             if inner.state == StreamState::Errored
@@ -65,7 +65,7 @@ fn process_command<T, Sink>(
             inner.queue_total_size += chunk_size;
             inner.update_backpressure();
             update_atomic_counters(inner, queue_total_size);
-            update_flags(&inner, backpressure, closed, errored);
+            update_flags(inner, backpressure, closed, errored);
         }
         StreamCommand::Close { completion } => {
             if inner.state == StreamState::Errored {
@@ -81,8 +81,8 @@ fn process_command<T, Sink>(
             }
             inner.close_requested = true;
             inner.close_completions.push(completion);
-            update_atomic_counters(&inner, &queue_total_size);
-            update_flags(&inner, backpressure, closed, errored);
+            update_atomic_counters(inner, queue_total_size);
+            update_flags(inner, backpressure, closed, errored);
         }
         StreamCommand::Abort { reason, completion } => {
             if inner.state == StreamState::Closed || inner.state == StreamState::Errored {
@@ -113,8 +113,8 @@ fn process_command<T, Sink>(
                     }
                 }
             }
-            update_atomic_counters(&inner, &queue_total_size);
-            update_flags(&inner, backpressure, closed, errored);
+            update_atomic_counters(inner, queue_total_size);
+            update_flags(inner, backpressure, closed, errored);
         }
         StreamCommand::Flush { completion } => {
             if inner.state == StreamState::Errored {
@@ -162,6 +162,11 @@ enum InFlight<Sink> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::collapsible_if,
+    reason = "let chains would raise the minimum Rust version to 1.88"
+)]
 pub(super) async fn stream_task<T, Sink>(
     mut command_rx: UnboundedReceiver<StreamCommand<T>>,
     mut inner: WritableStreamInner<T, Sink>,

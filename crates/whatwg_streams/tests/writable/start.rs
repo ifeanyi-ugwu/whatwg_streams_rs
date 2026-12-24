@@ -1,7 +1,6 @@
 // WPT: streams/writable-streams/start.any.js
 // https://github.com/web-platform-tests/wpt/blob/master/streams/writable-streams/start.any.js
 
-use crate::helpers::LifecycleSink;
 use whatwg_streams::{
     CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
     WritableStreamDefaultController,
@@ -209,14 +208,7 @@ async fn start_called_exactly_once() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn start_can_read_desired_size() {
-    use std::sync::{Arc, Mutex};
-
-    let captured = Arc::new(Mutex::new(None::<usize>));
-    let captured2 = captured.clone();
-
-    struct CapturingSink {
-        captured: Arc<Mutex<Option<usize>>>,
-    }
+    struct CapturingSink;
 
     impl WritableSink<u32> for CapturingSink {
         async fn start(
@@ -237,11 +229,9 @@ async fn start_can_read_desired_size() {
         }
     }
 
-    let stream = WritableStream::builder(CapturingSink {
-        captured: captured2,
-    })
-    .strategy(CountQueuingStrategy::new(4))
-    .spawn(tokio::spawn);
+    let stream = WritableStream::builder(CapturingSink)
+        .strategy(CountQueuingStrategy::new(4))
+        .spawn(tokio::spawn);
     let (_locked, writer) = stream.get_writer().unwrap();
 
     // After start() has run, desired_size should equal the HWM
@@ -250,6 +240,4 @@ async fn start_can_read_desired_size() {
         Some(4),
         "desired_size should equal HWM after start() completes"
     );
-
-    drop(captured); // suppress unused warning
 }

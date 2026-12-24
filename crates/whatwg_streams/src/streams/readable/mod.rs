@@ -173,6 +173,7 @@ where
     pub(crate) byte_state: Option<SharedPtr<dyn ByteStreamStateInterface>>,
     /// Pending receiver for in-flight poll_next read (used by futures::Stream impl)
     poll_read_rx: Option<oneshot::Receiver<StreamResult<Option<T>>>>,
+    #[allow(clippy::type_complexity)]
     _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
 }
 
@@ -275,6 +276,7 @@ impl<T: MaybeSend + 'static, Source, StreamType> ReadableStream<T, Source, Strea
 where
     StreamType: StreamTypeMarker,
 {
+    #[allow(clippy::type_complexity)]
     pub fn get_reader(
         &self,
     ) -> Result<
@@ -409,10 +411,9 @@ where
     ) -> Poll<IoResult<usize>> {
         match self.byte_state.as_ref().unwrap().poll_read_into(cx, buf) {
             Poll::Ready(Ok(bytes)) => Poll::Ready(Ok(bytes)),
-            Poll::Ready(Err(stream_err)) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                stream_err.to_string(),
-            ))),
+            Poll::Ready(Err(stream_err)) => {
+                Poll::Ready(Err(std::io::Error::other(stream_err.to_string())))
+            }
             Poll::Pending => Poll::Pending,
         }
     }

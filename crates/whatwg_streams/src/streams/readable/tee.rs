@@ -570,6 +570,7 @@ where
 }
 
 // Terminal methods for a default-stream tee: the branches are default streams.
+#[allow(clippy::type_complexity)]
 impl<T: MaybeSend + 'static, Source> TeeBuilder<T, Source, DefaultStream>
 where
     T: Clone,
@@ -690,6 +691,7 @@ where
 // Terminal methods for a byte-stream tee: the branches are byte streams, so a consumer
 // can `get_byob_reader()` on either branch. Config (backpressure_mode/strategies) is
 // shared with the default tee via the universal TeeBuilder impl above.
+#[allow(clippy::type_complexity)]
 impl<Source> TeeBuilder<Bytes, Source, ByteStream>
 where
     Source: ReadableByteSource,
@@ -806,6 +808,7 @@ where
     }
 }
 
+#[allow(clippy::type_complexity)]
 impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
 where
     T: Clone,
@@ -857,6 +860,7 @@ where
 // Byte tee path: the coordinator reads Bytes chunks from the source and enqueues them
 // into both branches by refcount, identical to the default tee. The branches are built
 // as byte streams (BYOB-capable), so a consumer can `get_byob_reader()` on a branch.
+#[allow(clippy::type_complexity)]
 impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
 where
     Source: ReadableByteSource,

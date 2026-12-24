@@ -4,12 +4,14 @@
 /// Run with:
 ///   cargo test --features send  (default)
 ///   cargo test --no-default-features --features local
-use whatwg_streams::{ReadableStream, TransformStream, WritableStream};
+use whatwg_streams::ReadableStream;
 
 // Helper trait to check if a type implements Send
+#[cfg(feature = "send")]
 fn assert_send<T: Send>() {}
 
 // Helper trait to check if a type implements Sync
+#[cfg(feature = "send")]
 fn assert_sync<T: Sync>() {}
 
 #[cfg(feature = "send")]
@@ -20,7 +22,7 @@ fn test_send_feature_streams_are_send_sync() {
     assert_sync::<ReadableStream<i32, Vec<i32>, whatwg_streams::DefaultStream>>();
 
     // WritableStream should also be Send + Sync
-    use whatwg_streams::WritableSink;
+    use whatwg_streams::{WritableSink, WritableStream};
 
     #[derive(Clone)]
     struct DummySink;
@@ -58,7 +60,7 @@ fn test_local_feature_streams_not_required_to_be_send() {
 #[test]
 fn test_basic_stream_compilation() {
     // This test should compile under both features
-    let _data = vec![1, 2, 3];
+    let _data = [1, 2, 3];
     // Just verify the types are available
     let _: Option<ReadableStream<i32, Vec<i32>, whatwg_streams::DefaultStream>> = None;
 }

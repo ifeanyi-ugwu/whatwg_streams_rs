@@ -486,11 +486,11 @@ async fn supports_push_based_sources() {
             }
         }
 
-        fn pull(
+        async fn pull(
             &mut self,
             _controller: &mut ReadableStreamDefaultController<i32>,
-        ) -> impl std::future::Future<Output = StreamResult<()>> {
-            async { Ok(()) }
+        ) -> StreamResult<()> {
+            Ok(())
         }
     }
 
@@ -517,18 +517,18 @@ async fn errors_when_start_method_fails() {
     struct FailingStartSource;
 
     impl ReadableSource<i32> for FailingStartSource {
-        fn start(
+        async fn start(
             &mut self,
             _controller: &mut ReadableStreamDefaultController<i32>,
-        ) -> impl std::future::Future<Output = StreamResult<()>> {
-            async { Err("Start initialization failed".into()) }
+        ) -> StreamResult<()> {
+            Err("Start initialization failed".into())
         }
 
-        fn pull(
+        async fn pull(
             &mut self,
             _controller: &mut ReadableStreamDefaultController<i32>,
-        ) -> impl std::future::Future<Output = StreamResult<()>> {
-            async { Ok(()) }
+        ) -> StreamResult<()> {
+            Ok(())
         }
     }
 

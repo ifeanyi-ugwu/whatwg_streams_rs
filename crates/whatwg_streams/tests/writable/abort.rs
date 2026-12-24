@@ -757,7 +757,6 @@ async fn abort_before_start_rejects_pending_ready_and_write() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn abort_error_not_overwritten_by_later_write_rejection() {
-    use futures::FutureExt;
     use std::sync::Arc;
 
     struct BlockThenRejectSink {

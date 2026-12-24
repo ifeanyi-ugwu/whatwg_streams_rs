@@ -9,7 +9,7 @@ async fn test_send_feature_with_tokio_spawn() {
     // tokio::spawn requires Send, so if LocalBoxFuture breaks Send, this won't compile
     let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(tokio::spawn); // This requires Send!
 
-    let (_, mut reader) = stream.get_reader().unwrap();
+    let (_, reader) = stream.get_reader().unwrap();
 
     let mut result = Vec::new();
     while let Some(val) = reader.read().await.unwrap() {
@@ -32,7 +32,7 @@ async fn test_local_feature_with_spawn_local() {
             // spawn_local does NOT require Send
             let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(tokio::task::spawn_local);
 
-            let (_, mut reader) = stream.get_reader().unwrap();
+            let (_, reader) = stream.get_reader().unwrap();
 
             let mut result = Vec::new();
             while let Some(val) = reader.read().await.unwrap() {

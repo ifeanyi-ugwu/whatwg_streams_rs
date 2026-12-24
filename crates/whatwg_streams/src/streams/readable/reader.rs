@@ -67,7 +67,7 @@ where
         rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
-    /// Resolves when the next [`read()`] would return immediately — i.e. the queue
+    /// Resolves when the next [`read()`](Self::read) would return immediately — i.e. the queue
     /// is non-empty, the stream is closed, or the stream is errored.
     ///
     /// Useful for back-pressure-aware producers that want to avoid building up an

@@ -12,6 +12,10 @@ impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
 where
     S: StreamTypeMarker,
 {
+    #[allow(
+        clippy::collapsible_if,
+        reason = "let chains would raise the minimum Rust version to 1.88"
+    )]
     async fn pipe_to_inner<Sink>(
         self,
         destination: &WritableStream<T, Sink>,
@@ -35,9 +39,7 @@ where
                     // takes precedence over the write error as the pipe's rejection
                     // (finalize(r)), otherwise reject with the original write error.
                     if !options.prevent_cancel {
-                        if let Err(cancel_err) = reader.cancel(Some(write_err.to_string())).await {
-                            return Err(cancel_err);
-                        }
+                        reader.cancel(Some(write_err.to_string())).await?;
                     }
                     return Err(write_err);
                 }
@@ -64,11 +66,7 @@ where
                                     // Shutdown-with-action: a rejected source.cancel() takes
                                     // precedence over the write error (spec finalize(r)).
                                     if !options.prevent_cancel {
-                                        if let Err(cancel_err) =
-                                            reader.cancel(Some(write_err.to_string())).await
-                                        {
-                                            return Err(cancel_err);
-                                        }
+                                        reader.cancel(Some(write_err.to_string())).await?;
                                     }
                                     return Err(write_err);
                                 }
@@ -100,7 +98,7 @@ where
                 match read_result {
                     Ok(Some(chunk)) => {
                         // Fire-and-forget: spec-faithful pipelined write.
-                        let _ = writer.write(chunk);
+                        drop(writer.write(chunk));
                     }
                     Ok(None) => {
                         if !options.prevent_close {
@@ -110,9 +108,7 @@ where
                     }
                     Err(read_err) => {
                         if !options.prevent_abort {
-                            if let Err(abort_err) = writer.abort(Some(read_err.to_string())).await {
-                                return Err(abort_err);
-                            }
+                            writer.abort(Some(read_err.to_string())).await?;
                         }
                         return Err(read_err);
                     }

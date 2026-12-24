@@ -103,6 +103,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     }
 
     /// Split into both sides
+    #[allow(clippy::type_complexity)]
     pub fn split(
         self,
     ) -> (
@@ -670,6 +671,7 @@ pub struct IdentityTransformer<T> {
 }
 
 impl<T> IdentityTransformer<T> {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             _phantom: std::marker::PhantomData,

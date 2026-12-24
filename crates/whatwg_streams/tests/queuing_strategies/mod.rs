@@ -154,7 +154,7 @@ async fn byte_length_strategy_on_writable() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn byte_length_strategy_desired_size_tracks_bytes() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use whatwg_streams::{StreamResult, WritableSink, WritableStreamDefaultController};
 
     // A sink that blocks after the first write so we can inspect desired_size mid-flight

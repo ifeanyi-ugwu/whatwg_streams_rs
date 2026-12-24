@@ -194,6 +194,7 @@ impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
 where
     Source: ReadableByteSource,
 {
+    #[allow(clippy::type_complexity)]
     pub fn get_byob_reader(
         &self,
     ) -> Result<

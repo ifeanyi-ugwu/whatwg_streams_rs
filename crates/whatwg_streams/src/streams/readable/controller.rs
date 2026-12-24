@@ -43,6 +43,7 @@ impl<T: MaybeSend + 'static> Clone for ReadableStreamDefaultController<T> {
 }
 
 impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         tx: UnboundedSender<ControllerMsg<T>>,
         queue_total_size: SharedPtr<AtomicUsize>,

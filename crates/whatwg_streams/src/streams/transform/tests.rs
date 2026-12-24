@@ -248,7 +248,7 @@ async fn test_identity_transform_default() {
     let (_stream, writer) = writable.get_writer().unwrap();
     let (_, reader) = readable.get_reader().unwrap();
 
-    let numbers = vec![1, 2, 3, 4, 5];
+    let numbers = [1, 2, 3, 4, 5];
 
     for &num in numbers.iter() {
         writer.write(num).await.unwrap();

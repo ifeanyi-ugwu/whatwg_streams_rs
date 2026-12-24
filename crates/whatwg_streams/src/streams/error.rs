@@ -142,7 +142,7 @@ mod tests {
         let _: StreamError = "error message".into();
         let _: StreamError = String::from("error").into();
 
-        let io_err = std::io::Error::new(std::io::ErrorKind::Other, "io error");
+        let io_err = std::io::Error::other("io error");
         let _: StreamError = io_err.into();
 
         #[derive(Debug)]

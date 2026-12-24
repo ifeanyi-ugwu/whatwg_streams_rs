@@ -78,13 +78,12 @@ impl WritableSink<String> for TestSink {
         }
 
         let current_count = self.received_items.lock().unwrap().len();
-        if let Some(fail_on) = self.fail_on_write {
-            if current_count >= fail_on {
-                self.log_operation(&format!("write failed on item {}", current_count + 1));
-                return Err(
-                    format!("Intentional write failure on item {}", current_count + 1).into(),
-                );
-            }
+        if self
+            .fail_on_write
+            .is_some_and(|fail_on| current_count >= fail_on)
+        {
+            self.log_operation(&format!("write failed on item {}", current_count + 1));
+            return Err(format!("Intentional write failure on item {}", current_count + 1).into());
         }
 
         self.received_items.lock().unwrap().push(chunk.clone());

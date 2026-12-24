@@ -143,6 +143,7 @@ where
     T: MaybeSend + 'static,
     Sink: WritableSink<T> + 'static,
 {
+    #[allow(clippy::type_complexity)]
     pub fn get_writer(
         &self,
     ) -> Result<
