@@ -1,5 +1,7 @@
+use super::Completion;
 use crate::platform::SharedPtr;
 use crate::streams::error::StreamError;
+use crate::streams::shared::StreamResult;
 use futures::FutureExt;
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::poll_fn;
@@ -10,8 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 pub(super) enum ControllerMsg {
-    /// Trigger a stream error (controller.error(...))
     Error(StreamError),
+    Abort {
+        reason: Option<String>,
+        completion: Completion,
+    },
 }
 
 #[derive(Clone)]
@@ -38,6 +43,16 @@ impl WritableStreamDefaultController {
         let _ = self.tx.unbounded_send(ControllerMsg::Error(error));
     }
 
+    pub(super) fn send_abort(
+        &self,
+        reason: Option<String>,
+        completion: Completion,
+    ) -> StreamResult<()> {
+        self.tx
+            .unbounded_send(ControllerMsg::Abort { reason, completion })
+            .map_err(|_| StreamError::TaskDropped)
+    }
+
     /// Returns `true` if the stream has been aborted.
     ///
     /// This is a synchronous check of the abort flag.
@@ -57,12 +72,15 @@ impl WritableStreamDefaultController {
         self.abort_reason.read().clone()
     }
 
-    /// Internal: request that the stream be aborted with an optional reason.
+    /// Fires the abort signal that the sink's running call can watch. Later calls do
+    /// nothing, so the reason a sink has read stays the reason.
     ///
-    /// Records the reason, sets the abort flag, and wakes any futures created
-    /// by [`abort_future()`]. The reason is stored before the flag so a waiter
-    /// that observes the flag also sees the reason.
+    /// The reason is stored before the flag so a waiter that observes the flag also sees
+    /// the reason.
     pub(super) fn request_abort(&self, reason: Option<String>) {
+        if self.is_aborted() {
+            return;
+        }
         *self.abort_reason.write() = reason;
         self.abort_requested.store(true, Ordering::Release);
         self.abort_waker.wake();

@@ -10,52 +10,163 @@ pub use self::{
 };
 
 use self::controller::ControllerMsg;
-use self::task::stream_task;
+use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::shared::{StreamResult, WakerSet};
 use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
-use futures::{SinkExt, future};
-use parking_lot::RwLock;
+use futures::future;
+use parking_lot::Mutex;
 use pin_project::pin_project;
-use std::collections::VecDeque;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::Waker;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Waker};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+type Completion = oneshot::Sender<StreamResult<()>>;
+
+#[derive(Debug, Clone)]
 enum StreamState {
     Writable,
     Closed,
-    Errored,
+    Errored(StreamError),
+}
+
+/// The part of the stream that its handles read directly.
+struct Shared {
+    status: Mutex<Status>,
+    high_water_mark: usize,
+    ready_wakers: WakerSet,
+    closed_wakers: WakerSet,
+}
+
+struct Status {
+    state: StreamState,
+    /// `close()` has been accepted, so no more writes are.
+    closing: bool,
+    /// Total size of the chunks accepted and not yet written, the one in the sink included.
+    queued_size: usize,
+}
+
+impl Shared {
+    fn new(high_water_mark: usize) -> Self {
+        Self {
+            status: Mutex::new(Status {
+                state: StreamState::Writable,
+                closing: false,
+                queued_size: 0,
+            }),
+            high_water_mark,
+            ready_wakers: WakerSet::new(),
+            closed_wakers: WakerSet::new(),
+        }
+    }
+
+    fn state(&self) -> StreamState {
+        self.status.lock().state.clone()
+    }
+
+    /// Whether the queue is full. A high-water mark of 0 is always full.
+    fn backpressure(&self) -> bool {
+        self.status.lock().queued_size >= self.high_water_mark
+    }
+
+    /// What `writer.ready()` reports: a stream that is closing has nothing left to wait for.
+    fn poll_ready(&self) -> Poll<StreamResult<()>> {
+        let status = self.status.lock();
+        match &status.state {
+            StreamState::Errored(error) => Poll::Ready(Err(error.clone())),
+            StreamState::Writable
+                if !status.closing && status.queued_size >= self.high_water_mark =>
+            {
+                Poll::Pending
+            }
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn desired_size(&self) -> Option<usize> {
+        let status = self.status.lock();
+        match status.state {
+            StreamState::Errored(_) => None,
+            StreamState::Closed => Some(0),
+            StreamState::Writable => Some(self.high_water_mark.saturating_sub(status.queued_size)),
+        }
+    }
+
+    /// Why a new write would be refused, if it would be.
+    fn write_rejection(&self) -> Option<StreamError> {
+        let status = self.status.lock();
+        match &status.state {
+            StreamState::Errored(error) => Some(error.clone()),
+            StreamState::Closed => Some(StreamError::Closed),
+            StreamState::Writable if status.closing => Some(StreamError::Closing),
+            StreamState::Writable => None,
+        }
+    }
+
+    fn start_closing(&self) -> StreamResult<()> {
+        let mut status = self.status.lock();
+        match &status.state {
+            StreamState::Errored(error) => Err(error.clone()),
+            StreamState::Writable if !status.closing => {
+                status.closing = true;
+                drop(status);
+                self.ready_wakers.wake_all();
+                Ok(())
+            }
+            _ => Err("stream is already closing or closed".into()),
+        }
+    }
+
+    /// Counts an accepted chunk against the high-water mark.
+    fn reserve(&self, size: usize) {
+        let mut status = self.status.lock();
+        status.queued_size = status.queued_size.saturating_add(size);
+    }
+
+    /// Gives back the size of a written chunk.
+    fn release(&self, size: usize) {
+        let mut status = self.status.lock();
+        status.queued_size = status.queued_size.saturating_sub(size);
+        let full = status.queued_size >= self.high_water_mark;
+        drop(status);
+        if !full {
+            self.ready_wakers.wake_all();
+        }
+    }
+
+    /// Moves to a final state and wakes everyone waiting on the stream.
+    fn finish(&self, state: StreamState) {
+        let mut status = self.status.lock();
+        status.state = state;
+        status.queued_size = 0;
+        drop(status);
+        self.ready_wakers.wake_all();
+        self.closed_wakers.wake_all();
+    }
 }
 
 struct PendingWrite<T> {
     chunk: T,
-    completion_tx: Option<oneshot::Sender<StreamResult<()>>>,
+    size: usize,
+    completion: Option<Completion>,
 }
 
-/// Commands sent to stream task for state mutation
+/// What the handles ask of the stream task. An abort travels with the controller's errors, as
+/// a [`ControllerMsg`], so that whichever came first wins.
 enum StreamCommand<T> {
     Write {
         chunk: T,
-        completion: oneshot::Sender<StreamResult<()>>,
-    },
-    WriteFireAndForget {
-        chunk: T,
+        completion: Option<Completion>,
     },
     Flush {
-        completion: oneshot::Sender<StreamResult<()>>,
+        completion: Completion,
     },
     Close {
-        completion: oneshot::Sender<StreamResult<()>>,
-    },
-    Abort {
-        reason: Option<String>,
-        completion: oneshot::Sender<StreamResult<()>>,
+        completion: Completion,
     },
     RegisterReadyWaker {
         waker: Waker,
@@ -68,13 +179,8 @@ enum StreamCommand<T> {
 #[pin_project]
 pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
     command_tx: UnboundedSender<StreamCommand<T>>,
-    backpressure: SharedPtr<AtomicBool>,
-    closed: SharedPtr<AtomicBool>,
-    errored: SharedPtr<AtomicBool>,
+    shared: SharedPtr<Shared>,
     locked: SharedPtr<AtomicBool>,
-    queue_total_size: SharedPtr<AtomicUsize>,
-    high_water_mark: SharedPtr<AtomicUsize>,
-    stored_error: SharedPtr<RwLock<Option<StreamError>>>,
     _sink: PhantomData<Sink>,
     _state: PhantomData<S>,
     #[pin]
@@ -92,11 +198,22 @@ impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
         self.locked.load(Ordering::Acquire)
     }
 
-    fn get_stored_error(&self) -> StreamError {
-        self.stored_error
-            .read()
-            .clone()
-            .unwrap_or_else(|| "Stream is errored".into())
+    async fn request_abort(&self, reason: Option<String>) -> StreamResult<()> {
+        let (completion, result) = oneshot::channel();
+        self.controller.send_abort(reason, completion)?;
+        result.await.unwrap_or(Err(StreamError::TaskDropped))
+    }
+
+    async fn request_close(&self) -> StreamResult<()> {
+        let (completion, result) = oneshot::channel();
+        self.send_command(StreamCommand::Close { completion })?;
+        result.await.unwrap_or(Err(StreamError::TaskDropped))
+    }
+
+    fn send_command(&self, command: StreamCommand<T>) -> StreamResult<()> {
+        self.command_tx
+            .unbounded_send(command)
+            .map_err(|_| StreamError::TaskDropped)
     }
 }
 
@@ -105,36 +222,19 @@ where
     T: MaybeSend + 'static,
     Sink: WritableSink<T> + 'static,
 {
-    /// Abort the stream, signaling that no more data will be written.
-    /// This rejects all pending writes and errors the stream.
-    /// Matches WritableStream.abort() in WHATWG spec.
+    /// Abort the stream: queued writes and a queued close reject with
+    /// [`StreamError::Aborted`], and the sink's [`abort`](WritableSink::abort) runs once the
+    /// write in progress, if any, has finished.
+    ///
+    /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
+    /// `WritableSink::abort` is not called. A sink call that may take long can watch
+    /// [`WritableStreamDefaultController::abort_future`] to give up early, `close` included.
     pub async fn abort(&self, reason: Option<String>) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        // Send the Abort command to the stream task
-        self.command_tx
-            .clone()
-            .send(StreamCommand::Abort {
-                reason,
-                completion: tx,
-            })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        // Await the completion of the abort operation
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.request_abort(reason).await
     }
 
     pub async fn close(&self) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.command_tx
-            .clone()
-            .send(StreamCommand::Close { completion: tx })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.request_close().await
     }
 }
 
@@ -164,13 +264,8 @@ where
 
         let locked = WritableStream {
             command_tx: self.command_tx.clone(),
-            backpressure: SharedPtr::clone(&self.backpressure),
-            closed: SharedPtr::clone(&self.closed),
-            errored: SharedPtr::clone(&self.errored),
+            shared: SharedPtr::clone(&self.shared),
             locked: SharedPtr::clone(&self.locked),
-            queue_total_size: SharedPtr::clone(&self.queue_total_size),
-            high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            stored_error: SharedPtr::clone(&self.stored_error),
             _sink: PhantomData,
             _state: PhantomData::<Locked>,
             flush_receiver: None,
@@ -193,66 +288,27 @@ where
         sink: Sink,
         strategy: crate::platform::BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
-        let (command_tx, command_rx) = futures::channel::mpsc::unbounded();
-        let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
-        let stored_error = SharedPtr::new(RwLock::new(None));
-
-        // Spec: backpressure is set at construction from the initial desiredSize
-        // (HWM − 0). A HWM of 0 means desiredSize 0, so the stream applies
-        // backpressure immediately and ready() is pending until a write drains.
-        let initial_backpressure = strategy.high_water_mark() == 0;
-
-        let inner = WritableStreamInner {
-            state: StreamState::Writable,
-            queue: VecDeque::new(),
-            queue_total_size: 0,
-            strategy,
-            sink: Some(sink),
-            backpressure: initial_backpressure,
-            close_requested: false,
-            close_completions: Vec::new(),
-            abort_reason: None,
-            abort_requested: false,
-            abort_completions: Vec::new(),
-            stored_error: SharedPtr::clone(&stored_error),
-            ready_wakers: WakerSet::new(),
-            closed_wakers: WakerSet::new(),
-            flush_completions: Vec::new(),
-            pending_flush_commands: Vec::new(),
-        };
-
-        let backpressure = SharedPtr::new(AtomicBool::new(initial_backpressure));
-        let closed = SharedPtr::new(AtomicBool::new(false));
-        let errored = SharedPtr::new(AtomicBool::new(false));
-        let locked = SharedPtr::new(AtomicBool::new(false));
-        let queue_total_size = SharedPtr::new(AtomicUsize::new(0));
-
+        let (command_tx, command_rx) = unbounded();
         let (ctrl_tx, ctrl_rx): (
             UnboundedSender<ControllerMsg>,
             UnboundedReceiver<ControllerMsg>,
         ) = unbounded();
-        let controller = WritableStreamDefaultController::new(ctrl_tx.clone());
+        let controller = WritableStreamDefaultController::new(ctrl_tx);
+        let shared = SharedPtr::new(Shared::new(strategy.high_water_mark()));
 
-        let fut = stream_task(
-            command_rx,
-            inner,
-            SharedPtr::clone(&backpressure),
-            SharedPtr::clone(&closed),
-            SharedPtr::clone(&errored),
-            SharedPtr::clone(&queue_total_size),
+        let fut = stream_task(StreamTask::new(
+            sink,
+            strategy,
+            SharedPtr::clone(&shared),
             controller.clone(),
+            command_rx,
             ctrl_rx,
-        );
+        ));
 
         let stream = Self {
             command_tx,
-            backpressure,
-            closed,
-            errored,
-            locked,
-            queue_total_size,
-            high_water_mark,
-            stored_error,
+            shared,
+            locked: SharedPtr::new(AtomicBool::new(false)),
             _sink: PhantomData,
             _state: PhantomData,
             flush_receiver: None,
@@ -266,43 +322,12 @@ where
     }
 }
 
-impl<T, Sink, S> WritableStream<T, Sink, S>
-where
-    T: MaybeSend + 'static,
-    Sink: WritableSink<T> + 'static,
-{
-    // private helper
-    fn desired_size(&self) -> Option<usize> {
-        // Spec: errored → null (None); closed → 0 (Some(0)); otherwise HWM − queued
-        if self.errored.load(Ordering::Acquire) {
-            return None;
-        }
-        if self.closed.load(Ordering::Acquire) {
-            return Some(0);
-        }
-
-        let queue_size = self.queue_total_size.load(Ordering::Acquire);
-        let hwm = self.high_water_mark.load(Ordering::Acquire);
-
-        if queue_size >= hwm {
-            Some(0)
-        } else {
-            Some(hwm - queue_size)
-        }
-    }
-}
-
 impl<T: MaybeSend + 'static, Sink> Clone for WritableStream<T, Sink, Locked> {
     fn clone(&self) -> Self {
         Self {
             command_tx: self.command_tx.clone(),
-            backpressure: SharedPtr::clone(&self.backpressure),
-            closed: SharedPtr::clone(&self.closed),
-            errored: SharedPtr::clone(&self.errored),
+            shared: SharedPtr::clone(&self.shared),
             locked: SharedPtr::clone(&self.locked),
-            queue_total_size: SharedPtr::clone(&self.queue_total_size),
-            high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            stored_error: SharedPtr::clone(&self.stored_error),
             _sink: PhantomData,
             _state: PhantomData,
             flush_receiver: None,
@@ -320,12 +345,12 @@ impl<T: MaybeSend + 'static, Sink> Clone for WritableStream<T, Sink, Locked> {
 /// # Teardown and the close/abort relationship
 ///
 /// `close` takes `self` by value — closing consumes the sink, which is convenient
-/// when finishing means turning accumulated state into a final result. A consequence
-/// of owned-close is that **`abort` is not called once `close` is in flight**: by the
-/// time an abort arrives during a pending close, the sink has already been moved into
-/// the close operation. (The stream's promises still behave per spec — the close
-/// rejects with the abort reason and the abort resolves — only the sink-side `abort`
-/// callback is skipped in that interleaving.)
+/// when finishing means turning accumulated state into a final result. **`abort` is not
+/// called once `close` has started**: the outcome of `close` decides how the stream ends,
+/// and an `abort()` that arrives in the meantime waits for that outcome and returns it. A
+/// `close` that may take long can still react to such an abort by watching
+/// [`abort_future`](WritableStreamDefaultController::abort_future) on a controller cloned
+/// in `start`.
 ///
 /// For cleanup that must run no matter how the stream ends — normal close, abort, or
 /// an interrupted close — implement [`Drop`] on the sink rather than relying on
@@ -359,94 +384,13 @@ pub trait WritableSink<T: MaybeSend + 'static>: MaybeSend + Sized + 'static {
     }
 
     /// Called when the stream is aborted with the abort reason, for reason-carrying
-    /// cleanup. Not called once `close` is already in flight — see the trait docs.
+    /// cleanup. Not called once `close` has started — see the trait docs.
     fn abort(
         &mut self,
         reason: Option<String>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend {
         let _ = reason;
         future::ready(Ok(())) // default no-op
-    }
-}
-
-struct WritableStreamInner<T, Sink> {
-    state: StreamState,
-    queue: VecDeque<PendingWrite<T>>,
-    queue_total_size: usize,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
-    sink: Option<Sink>,
-
-    backpressure: bool,
-    /// `close()` in progress flag and completions waiting for close
-    close_requested: bool,
-    close_completions: Vec<oneshot::Sender<StreamResult<()>>>,
-
-    abort_reason: Option<String>,
-    /// `abort()` in progress flag and completions waiting for abort
-    abort_requested: bool,
-    abort_completions: Vec<oneshot::Sender<StreamResult<()>>>,
-
-    stored_error: SharedPtr<RwLock<Option<StreamError>>>,
-
-    ready_wakers: WakerSet,
-    closed_wakers: WakerSet,
-
-    /// Track flush operations waiting for specific write counts
-    flush_completions: Vec<(oneshot::Sender<StreamResult<()>>, usize)>,
-    pending_flush_commands: Vec<oneshot::Sender<StreamResult<()>>>,
-}
-
-impl<T: MaybeSend + 'static, Sink> WritableStreamInner<T, Sink> {
-    /// Update the stream's backpressure flag to reflect the current load.
-    fn update_backpressure(&mut self) {
-        let prev = self.backpressure;
-        self.backpressure = self.queue_total_size >= self.strategy.high_water_mark();
-        if prev && !self.backpressure {
-            self.ready_wakers.wake_all();
-        }
-    }
-
-    fn get_stored_error(&self) -> StreamError {
-        self.stored_error
-            .read()
-            .clone()
-            .unwrap_or_else(|| "Stream is errored".into())
-    }
-
-    /// Record the stream's stored error, first-wins. The spec fixes `[[storedError]]` when the
-    /// stream first leaves the "writable" state (`WritableStreamStartErroring`); every later error
-    /// source is a no-op for it. Each write/close/abort *promise* still carries its own error
-    /// through its own completion channel — only this shared stored error is pinned to the first.
-    fn set_stored_error(&self, err: StreamError) {
-        let mut guard = self.stored_error.write();
-        if guard.is_none() {
-            *guard = Some(err);
-        }
-    }
-
-    /// Reject every request still waiting on the stream with the stored error.
-    ///
-    /// When a `sink.write()` failure transitions the stream to Errored, the spec's
-    /// erroring procedure clears *all* pending write requests plus the close
-    /// request — not only the write whose sink call failed. Without this, a write
-    /// queued behind the failing one (and a close queued behind that) would wait on
-    /// a completion that is never sent. `close_requested` is cleared too, so the
-    /// post-error poll does not mistake the drained close queue for a clean close.
-    fn reject_pending_after_error(&mut self) {
-        let error = self.get_stored_error();
-        while let Some(pw) = self.queue.pop_front() {
-            if let Some(tx) = pw.completion_tx {
-                let _ = tx.send(Err(error.clone()));
-            }
-        }
-        self.queue_total_size = 0;
-        self.close_requested = false;
-        for c in self.close_completions.drain(..) {
-            let _ = c.send(Err(error.clone()));
-        }
-        for (c, _) in self.flush_completions.drain(..) {
-            let _ = c.send(Err(error.clone()));
-        }
     }
 }
 

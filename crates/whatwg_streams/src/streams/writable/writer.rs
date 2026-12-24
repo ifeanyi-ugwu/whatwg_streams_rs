@@ -1,9 +1,8 @@
-use super::{StreamCommand, WritableSink, WritableStream};
+use super::{StreamCommand, StreamState, WritableSink, WritableStream};
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::Locked;
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
-use futures::SinkExt;
 use futures::channel::oneshot;
 use futures::future::poll_fn;
 use std::future::Future;
@@ -80,15 +79,10 @@ where
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn write(&self, chunk: T) -> impl std::future::Future<Output = StreamResult<()>> {
         let (tx, rx) = oneshot::channel();
-
-        let enqueue_result = self
-            .stream
-            .command_tx
-            .unbounded_send(StreamCommand::Write {
-                chunk,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped);
+        let enqueue_result = self.stream.send_command(StreamCommand::Write {
+            chunk,
+            completion: Some(tx),
+        });
 
         // Return a future that handles the completion waiting
         async move {
@@ -182,31 +176,18 @@ where
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
-        if self.stream.errored.load(Ordering::Acquire) {
-            return Err(self.stream.get_stored_error());
+        if let Some(rejection) = self.stream.shared.write_rejection() {
+            return Err(rejection);
         }
-        if self.stream.closed.load(Ordering::Acquire) {
-            return Err(StreamError::Closed);
-        }
-
-        self.stream
-            .command_tx
-            .unbounded_send(StreamCommand::WriteFireAndForget { chunk })
-            .map_err(|_| StreamError::TaskDropped)
+        self.stream.send_command(StreamCommand::Write {
+            chunk,
+            completion: None,
+        })
     }
 
     /// Close the stream asynchronously
     pub async fn close(&self) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.stream
-            .command_tx
-            .clone()
-            .send(StreamCommand::Close { completion: tx })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.stream.request_close().await
     }
 
     /// Wait until every chunk currently enqueued (and any chunk in-flight) has been
@@ -230,81 +211,49 @@ where
     pub async fn flush(&self) -> StreamResult<()> {
         let (tx, rx) = oneshot::channel();
         self.stream
-            .command_tx
-            .unbounded_send(StreamCommand::Flush { completion: tx })
-            .map_err(|_| StreamError::TaskDropped)?;
+            .send_command(StreamCommand::Flush { completion: tx })?;
         rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
-    /// Abort the stream asynchronously with an optional reason
+    /// Abort the stream asynchronously with an optional reason.
+    ///
+    /// See [`WritableStream::abort`] for what this does to work in progress.
     pub async fn abort(&self, reason: Option<String>) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.stream
-            .command_tx
-            .clone()
-            .send(StreamCommand::Abort {
-                reason,
-                completion: tx,
-            })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.stream.request_abort(reason).await
     }
 
     /// Get the desired size synchronously (how much data the stream can accept)
     /// Returns None if the stream is closed or errored
     pub fn desired_size(&self) -> Option<usize> {
-        self.stream.desired_size()
+        self.stream.shared.desired_size()
     }
 
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> {
         let writer = self.clone();
         poll_fn(move |cx| {
-            if writer.stream.errored.load(Ordering::Acquire) {
-                return Poll::Ready(Err(writer.stream.get_stored_error()));
+            if let Poll::Ready(result) = writer.stream.shared.poll_ready() {
+                return Poll::Ready(result);
             }
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            if !writer.stream.backpressure.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            // Not ready, register waker:
             let waker = cx.waker().clone();
             let _ = writer
                 .stream
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
-            // If the channel is full or busy, that's okay—the next poll will try again.
-            // Re-check backpressure after registration
-            if !writer.stream.backpressure.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
+                .send_command(StreamCommand::RegisterReadyWaker { waker });
             Poll::Pending
         })
     }
 
     pub fn closed(&self) -> impl Future<Output = StreamResult<()>> {
         let writer = self.clone();
-        poll_fn(move |cx| {
-            if writer.stream.errored.load(Ordering::Acquire) {
-                return Poll::Ready(Err(writer.stream.get_stored_error()));
+        poll_fn(move |cx| match writer.stream.shared.state() {
+            StreamState::Errored(error) => Poll::Ready(Err(error)),
+            StreamState::Closed => Poll::Ready(Ok(())),
+            StreamState::Writable => {
+                let waker = cx.waker().clone();
+                let _ = writer
+                    .stream
+                    .send_command(StreamCommand::RegisterClosedWaker { waker });
+                Poll::Pending
             }
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            let waker = cx.waker().clone();
-            let _ = writer
-                .stream
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterClosedWaker { waker });
-            // Re-check closed after registration
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
         })
     }
 }

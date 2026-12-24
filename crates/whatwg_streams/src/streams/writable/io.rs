@@ -1,4 +1,4 @@
-use super::{StreamCommand, WritableSink, WritableStream};
+use super::{StreamCommand, StreamState, WritableSink, WritableStream};
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::error::StreamError;
@@ -7,7 +7,6 @@ use futures::channel::oneshot;
 use std::future::Future;
 use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
 impl<T, SinkType> futures::Sink<T> for WritableStream<T, SinkType, Unlocked>
@@ -17,60 +16,30 @@ where
 {
     type Error = StreamError;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // Check if stream is in an error state
-        if self.errored.load(Ordering::Acquire) {
-            return Poll::Ready(Err(self.get_stored_error()));
+        if let Some(rejection) = self.shared.write_rejection() {
+            return Poll::Ready(Err(rejection));
         }
-
-        // Check if stream is closed
-        if self.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Err(StreamError::Closed));
+        if !self.shared.backpressure() {
+            return Poll::Ready(Ok(()));
         }
-
-        // Check if there's backpressure
-        if !self.backpressure.load(Ordering::Acquire) {
-            Poll::Ready(Ok(()))
-        } else {
-            // Register waker to get notified when backpressure clears:
-            let waker = cx.waker().clone();
-            let _ = self
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
-
-            // Double-check backpressure after registering waker to avoid race conditions
-            if !self.backpressure.load(Ordering::Acquire) {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        }
+        let waker = cx.waker().clone();
+        let _ = self.send_command(StreamCommand::RegisterReadyWaker { waker });
+        Poll::Pending
     }
 
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
-        // Pre-flight checks before sending
-        if self.errored.load(Ordering::Acquire) {
-            return Err(self.get_stored_error());
+        if let Some(rejection) = self.shared.write_rejection() {
+            return Err(rejection);
         }
-
-        if self.closed.load(Ordering::Acquire) {
-            return Err(StreamError::Closed);
-        }
-
-        // Check if backpressure is active - Sink contract says start_send should only
-        // be called after poll_ready returns Ready(Ok(()))
-        if self.backpressure.load(Ordering::Acquire) {
+        if self.shared.backpressure() {
             return Err(
                 "start_send called while backpressure is active - call poll_ready first".into(),
             );
         }
-
-        self.command_tx
-            .unbounded_send(StreamCommand::WriteFireAndForget { chunk: item })
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        // For the Sink trait, we return immediately after enqueueing.
-        // The actual write completion is handled asynchronously by the stream task.
-        Ok(())
+        self.send_command(StreamCommand::Write {
+            chunk: item,
+            completion: None,
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -78,12 +47,7 @@ where
         let mut this = self.project();
 
         // Check for errors
-        if this.errored.load(Ordering::Acquire) {
-            let error = this
-                .stored_error
-                .read()
-                .clone()
-                .unwrap_or_else(|| "Stream is errored".into());
+        if let StreamState::Errored(error) = this.shared.state() {
             return Poll::Ready(Err(error));
         }
 
@@ -124,17 +88,12 @@ where
         let mut this = self.project();
 
         // Already closed?
-        if this.closed.load(Ordering::Acquire) {
+        if matches!(this.shared.state(), StreamState::Closed) {
             return Poll::Ready(Ok(()));
         }
 
         // If errored, return error
-        if this.errored.load(Ordering::Acquire) {
-            let error = this
-                .stored_error
-                .read()
-                .clone()
-                .unwrap_or_else(|| "Stream is errored".into());
+        if let StreamState::Errored(error) = this.shared.state() {
             return Poll::Ready(Err(error));
         }
 
@@ -188,29 +147,23 @@ where
         }
 
         // Check error state
-        if this.errored.load(Ordering::Acquire) {
-            let error_msg = this
-                .stored_error
-                .read()
-                .as_ref()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::other(error_msg)));
+        if let StreamState::Errored(error) = this.shared.state() {
+            return Poll::Ready(Err(IoError::other(error.to_string())));
         }
 
         // Check closed state
-        if this.closed.load(Ordering::Acquire) {
+        if matches!(this.shared.state(), StreamState::Closed) {
             return Poll::Ready(Err(IoError::new(ErrorKind::BrokenPipe, "Stream is closed")));
         }
 
         // Backpressure check
-        if this.backpressure.load(Ordering::Acquire) {
+        if this.shared.backpressure() {
             let waker = cx.waker().clone();
             let _ = this
                 .command_tx
                 .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
 
-            if this.backpressure.load(Ordering::Acquire) {
+            if this.shared.backpressure() {
                 return Poll::Pending;
             }
         }
@@ -224,7 +177,7 @@ where
                 .command_tx
                 .unbounded_send(StreamCommand::Write {
                     chunk,
-                    completion: tx,
+                    completion: Some(tx),
                 })
                 .is_err()
             {
@@ -287,14 +240,8 @@ where
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
         let mut this = self.project();
 
-        if this.errored.load(Ordering::Acquire) {
-            let error_msg = this
-                .stored_error
-                .read()
-                .as_ref()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::other(error_msg)));
+        if let StreamState::Errored(error) = this.shared.state() {
+            return Poll::Ready(Err(IoError::other(error.to_string())));
         }
 
         // Create flush future if needed
@@ -338,19 +285,13 @@ where
         let mut this = self.project();
 
         // If already closed, return success
-        if this.closed.load(Ordering::Acquire) {
+        if matches!(this.shared.state(), StreamState::Closed) {
             return Poll::Ready(Ok(()));
         }
 
         // If errored, return the error
-        if this.errored.load(Ordering::Acquire) {
-            let error_msg = this
-                .stored_error
-                .read()
-                .as_ref()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "Stream is errored".into());
-            return Poll::Ready(Err(IoError::other(error_msg)));
+        if let StreamState::Errored(error) = this.shared.state() {
+            return Poll::Ready(Err(IoError::other(error.to_string())));
         }
 
         // Create the close receiver if not already created
