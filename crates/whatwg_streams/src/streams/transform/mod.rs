@@ -44,6 +44,10 @@ enum TransformCommand<I> {
 /// [`flush`](Transformer::flush) nor [`cancel`](Transformer::cancel) runs. Reads return what is
 /// left on the readable side and then an error. This is also how a `pipe_through` with
 /// `prevent_close` ends, because the pipe owns the writable side.
+///
+/// Dropping every handle to the readable side errors the writable side with
+/// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
+/// [`cancel`](Transformer::cancel) does not run.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
     writable: WritableStream<I, TransformWritableSink<I>, Unlocked>,
@@ -653,12 +657,12 @@ where
     loop {
         // A cancel comes first, because the spec forbids calling flush() while the cancel
         // algorithm is in flight (cancel.any.js test 5).
+        //
+        // `select_next_some` passes over the end of the channel. That is the readable side being
+        // dropped, which errors the writable side by itself, and an abort() may still be coming.
         let command = futures::select_biased! {
-            request = cancel_rx.next() => {
-                return match request {
-                    Some(request) => cancel(transformer, controller, request).await,
-                    None => Ok(()),
-                };
+            request = cancel_rx.select_next_some() => {
+                return cancel(transformer, controller, request).await;
             }
             command = transform_rx.next() => command,
         };

@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use support::{run, spawn, timeout};
-use tokio::task::yield_now;
+use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
     CountQueuingStrategy, QueuingStrategy, ReadableStream, StreamError, StreamPipeOptions,
     StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
@@ -428,6 +428,72 @@ mod dropped_side {
                 assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
                 assert_dropped_writable(timeout(reader.read()).await);
             }
+        });
+    }
+
+    #[test]
+    fn dropped_readable_errors_writable() {
+        run(|| async {
+            let transformer = Identity::default();
+            let (readable, writable) = TransformStream::builder(transformer.clone())
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let parked = writer.write(1);
+            settle().await;
+            drop(readable);
+            assert_eq!(timeout(writer.closed()).await, Err(StreamError::Canceled));
+            assert_eq!(timeout(parked).await, Err(StreamError::Canceled));
+            assert_eq!(timeout(writer.write(2)).await, Err(StreamError::Canceled));
+            assert_eq!(transformer.transformed(), 0, "nobody is left to read");
+        });
+    }
+
+    /// Dropping the readable must not end the transform task while the writable side still has
+    /// something to ask of it.
+    #[test]
+    fn dropped_readable_lets_an_abort_reach_the_transformer() {
+        struct Gated {
+            inner: Identity,
+            gate: Arc<Notify>,
+        }
+        impl Transformer<u32, u32> for Gated {
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                self.gate.notified().await;
+                Ok(())
+            }
+
+            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+                self.inner.cancel(reason).await
+            }
+        }
+        run(|| async {
+            let inner = Identity::default();
+            let gate = Arc::new(Notify::new());
+            let (readable, writable) = TransformStream::builder(Gated {
+                inner: inner.clone(),
+                gate: gate.clone(),
+            })
+            .readable_strategy(CountQueuingStrategy::new(1))
+            .spawn(spawn)
+            .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let write = writer.write(1);
+            settle().await;
+
+            let reason = Some("stop".to_string());
+            let (aborted, ()) = timeout(async {
+                futures::join!(writer.abort(reason.clone()), async {
+                    settle().await;
+                    drop(readable);
+                    settle().await;
+                    gate.notify_one();
+                })
+            })
+            .await;
+            assert_eq!(aborted, Ok(()));
+            assert_eq!(timeout(write).await, Ok(()));
+            assert_eq!(inner.cancelled_with(), [reason]);
         });
     }
 }
