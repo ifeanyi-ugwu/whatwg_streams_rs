@@ -215,10 +215,10 @@ async fn write_while_closing_returns_error() {
     close_task.await.unwrap().unwrap();
 }
 
-// "WritableStream: enqueue() (fire-and-forget) on a closing stream is silently dropped"
+// "WritableStream: enqueue() (fire-and-forget) on a closing stream is rejected"
 #[cfg(feature = "send")]
 #[tokio::test]
-async fn enqueue_while_closing_is_dropped() {
+async fn enqueue_while_closing_is_rejected() {
     use std::sync::Arc;
 
     let unblock = Arc::new(tokio::sync::Notify::new());
@@ -261,8 +261,10 @@ async fn enqueue_while_closing_is_dropped() {
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
 
-    // enqueue() on a closing stream — the implementation drops it silently
-    let _ = writer.enqueue(99u32);
+    assert!(
+        writer.enqueue(99u32).is_err(),
+        "enqueue() must not accept a chunk that will never be written"
+    );
 
     unblock.notify_one();
     close_task.await.unwrap().unwrap();
@@ -271,7 +273,7 @@ async fn enqueue_while_closing_is_dropped() {
     assert_eq!(
         *write_count.lock().unwrap(),
         0,
-        "enqueue() on a closing stream should be silently dropped"
+        "a rejected chunk must not reach the sink"
     );
 }
 

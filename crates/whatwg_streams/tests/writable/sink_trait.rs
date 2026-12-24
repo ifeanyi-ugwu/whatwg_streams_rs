@@ -98,9 +98,9 @@ async fn sink_close_calls_sink_close() {
         closed: closed.clone(),
         ..Default::default()
     };
-    let stream = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut stream = WritableStream::builder(sink).spawn(tokio::spawn);
 
-    stream.close().await.unwrap();
+    futures::SinkExt::<u32>::close(&mut stream).await.unwrap();
     assert!(
         *closed.lock().unwrap(),
         "sink.close() should have been called"
@@ -111,13 +111,11 @@ async fn sink_close_calls_sink_close() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn sink_close_on_already_closed_is_ok() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    stream.close().await.unwrap();
-    // Per spec (WPT close.any.js test 24): second close rejects — does not panic or hang
-    assert!(
-        stream.close().await.is_err(),
-        "second close() must reject per spec"
-    );
+    let mut stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
+    futures::SinkExt::<u32>::close(&mut stream).await.unwrap();
+    futures::SinkExt::<u32>::close(&mut stream)
+        .await
+        .expect("poll_close() after a close must resolve, unlike the stream's own close()");
 }
 
 // ── poll_ready ────────────────────────────────────────────────────────────────

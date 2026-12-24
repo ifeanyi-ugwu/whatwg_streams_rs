@@ -221,8 +221,12 @@ async fn propagates_write_errors_correctly() {
     stream.write_all(b"write1").await.unwrap();
     stream.write_all(b"write2").await.unwrap();
 
-    let result = stream.write_all(b"write3").await;
-    assert!(result.is_err(), "third write should fail");
+    stream.write_all(b"write3").await.unwrap();
+    let result = AsyncWriteExt::flush(&mut stream).await;
+    assert!(
+        result.is_err(),
+        "flush should report the failed third write"
+    );
 
     let result = stream.write_all(b"write4").await;
     assert!(result.is_err(), "subsequent writes should also fail");
@@ -335,6 +339,7 @@ async fn produces_appropriate_io_error_kinds() {
             .spawn(tokio::task::spawn_local);
 
         let _ = stream.write_all(b"data").await;
+        let _ = AsyncWriteExt::flush(&mut stream).await;
 
         let result = stream.write_all(b"more_data").await;
         assert!(result.is_err());

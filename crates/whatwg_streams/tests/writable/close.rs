@@ -177,8 +177,8 @@ async fn ready_is_fulfilled_when_close_is_called() {
 
 // "the abort() promise during a pending close() should resolve"
 // WPT close.any.js test 14
-// abort() during in-flight close resolves immediately — stream is errored with the abort
-// reason, close completions are rejected, and sink.abort() is NOT called per spec.
+// The close has started, so its outcome decides: abort() waits for it, both resolve, and the
+// stream ends up closed.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn abort_during_pending_close_resolves() {
@@ -213,13 +213,15 @@ async fn abort_during_pending_close_resolves() {
     tokio::task::yield_now().await;
 
     // Abort while close is pending
-    let abort_result = w.abort(Some("abort during close".into())).await;
-    // abort() should resolve (Ok or Err — just not hang)
-    let _ = abort_result;
+    let wa = w.clone();
+    let abort_fut = tokio::spawn(async move { wa.abort(Some("abort during close".into())).await });
+    tokio::task::yield_now().await;
+    assert!(!abort_fut.is_finished(), "abort() must wait for the close");
 
-    // Unblock close so test terminates
     unblock.notify_one();
-    let _ = close_fut.await;
+    close_fut.await.unwrap().expect("close() must resolve");
+    abort_fut.await.unwrap().expect("abort() must resolve");
+    w.closed().await.expect("the stream must end up closed");
 }
 
 // "ready promise should be initialized as fulfilled for a writer on a closed stream"

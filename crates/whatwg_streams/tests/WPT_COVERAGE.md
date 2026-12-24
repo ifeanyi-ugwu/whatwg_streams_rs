@@ -138,8 +138,12 @@ skipped under categories above: ready-promise state/identity (§1), the `release
 family (§2), the `AbortSignal` DOM API in tests 56–65 (§3), thenable returns from
 `abort()` (§4), and `this`-binding checks (§5).
 
-The "abort() rejects with the rejection returned from close()" test is behaviour (abort
-adopting a queued close's rejection), not a §1 promise-identity idiom; it is not yet ported.
+An `abort()` during an in-flight `close()` takes the close's outcome: both resolve and the stream
+is closed (`inflight_close_wins_over_abort`), or both reject with the close's error while
+`closed()` rejects with the abort reason (`inflight_close_failure_rejects_abort`). An `abort()`
+while a write is still running on a stream that has already errored waits for that write and
+rejects with the first error (`abort_of_errored_stream_releases_running_write`). These are in
+`regress_W.rs`, which runs under both features.
 
 Abort/write error precedence is covered. A write already dispatched to the sink finishes with its
 own result even while an abort is pending — its promise carries the write's outcome, not the abort
@@ -153,16 +157,16 @@ Writes still queued behind the in-flight one reject with the abort reason
 
 Covered in `writable/close.rs`: close drains queued writes first, close on an
 already-closed/errored stream rejects, a second in-flight close rejects, `sink.close()`
-rejection errors the stream, and `abort()` during an in-flight close resolves while the
-stream errors (`abort_during_pending_close_resolves`).
+rejection errors the stream, and `abort()` during an in-flight close resolves once that close
+succeeds, leaving the stream closed (`abort_during_pending_close_resolves`).
 
 The two "sink calls `controller.error()` while close is in-flight" tests (sync and async) are
 now covered: `WritableStreamDefaultController` is `Clone`, so a sink captures it in `start()` and
 calls `error()` from inside `close(self)` even though `close` receives no controller
 (`controller_error_during_close_is_discarded`, `controller_error_during_inflight_close_is_discarded`).
-Both surfaced a divergence, now fixed: the error errored the stream instead of being discarded. The
-`ControllerMsg::Error` handler now no-ops unless the stream is still `Writable` with no close in
-flight, so a successful close wins and clears the error (spec `WritableStreamFinishInFlightClose`).
+A successful close discards the error (spec `WritableStreamFinishInFlightClose`). An error raised
+before `sink.close()` starts, while the close is only queued, errors the stream and rejects the
+close (`controller_error_beats_queued_close`).
 
 ### `writable-streams/{count,byte-length,floating-point}-queuing-strategy.any.js`, `reentrant-strategy.any.js`
 
@@ -514,12 +518,6 @@ close whose queue is still draining now stays `readable` (closing) — the `Clos
 deferred until a read empties the queue, and the controller's `error()` no longer gates on
 `close_requested` — so the later `error()` applies. Pinned by
 `transform_throw_after_terminate_errors_readable`.
-
-Related accepted decision: writable `abort()` during an in-flight *rejecting* `close()`
-(WPT "abort() should be rejected with the rejection returned from close()") falls under the
-already-accepted abort-during-close divergence (see
-`abort() during close skips sink.abort()` — abort resolves and `sink.abort()` is not
-called). Not re-litigated here.
 
 ### Writable files
 

@@ -3,20 +3,15 @@ use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::Locked;
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
-use futures::SinkExt;
 use futures::channel::oneshot;
 use futures::future::poll_fn;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 
 pub struct WritableStreamDefaultWriter<T: MaybeSend + 'static, Sink> {
     stream: WritableStream<T, Sink, Locked>,
-    // Refcounted lock guard. The writer is Clone — ready()/closed()/write() clone
-    // it internally to build 'static futures — so releasing on the first clone's
-    // Drop would free the stream's writer lock while the original handle is still
-    // live, letting a second get_writer() wrongly succeed mid-use. The lock clears
-    // only when the last handle (this guard's final refcount) drops.
+    // Refcounted because the writer is Clone: releasing the lock when the first clone
+    // drops would let a second get_writer() succeed while another clone is in use.
     lock: SharedPtr<WriterLockGuard>,
 }
 
@@ -69,7 +64,7 @@ where
     ///
     /// ```ignore
     /// // Await ready before writing to avoid queue buildup:
-    /// writer.stream.ready().await?;
+    /// writer.ready().await?;
     /// writer.write(chunk).await?;
     /// ```
     ///
@@ -78,22 +73,13 @@ where
     /// unbounded queue growth.
     ///
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
-    pub fn write(&self, chunk: T) -> impl std::future::Future<Output = StreamResult<()>> {
+    pub fn write(&self, chunk: T) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let (tx, rx) = oneshot::channel();
-
-        let enqueue_result = self
-            .stream
-            .command_tx
-            .unbounded_send(StreamCommand::Write {
-                chunk,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped);
+        let accepted = self.stream.submit_write(chunk, Some(tx));
 
         // Return a future that handles the completion waiting
         async move {
-            // First check if enqueueing failed
-            enqueue_result?;
+            accepted?;
 
             // Then wait for the write to complete
             rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
@@ -135,10 +121,7 @@ where
     pub async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
         self.ready().await?;
 
-        // Enqueue the write but don't await completion
-        let _write_future = self.write(chunk);
-
-        Ok(())
+        self.enqueue(chunk)
     }
 
     /// Immediately enqueue a chunk for writing without waiting for completion.
@@ -149,9 +132,9 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` if the chunk was successfully enqueued, or `Err` if
-    /// enqueueing fails due to the stream being closed, errored, or the
-    /// stream task being dropped.
+    /// Returns `Ok(())` if the stream accepted the chunk, or `Err` if it is closing, closed or
+    /// errored, or its task was dropped. An accepted chunk is written even if every handle is
+    /// dropped afterwards, unless the stream fails or is aborted first.
     ///
     /// # Behavior
     ///
@@ -182,31 +165,12 @@ where
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
-        if self.stream.errored.load(Ordering::Acquire) {
-            return Err(self.stream.get_stored_error());
-        }
-        if self.stream.closed.load(Ordering::Acquire) {
-            return Err(StreamError::Closed);
-        }
-
-        self.stream
-            .command_tx
-            .unbounded_send(StreamCommand::WriteFireAndForget { chunk })
-            .map_err(|_| StreamError::TaskDropped)
+        self.stream.submit_write(chunk, None)
     }
 
     /// Close the stream asynchronously
     pub async fn close(&self) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.stream
-            .command_tx
-            .clone()
-            .send(StreamCommand::Close { completion: tx })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.stream.request_close().await
     }
 
     /// Wait until every chunk currently enqueued (and any chunk in-flight) has been
@@ -215,6 +179,9 @@ where
     /// Unlike [`close()`], this does not tear the stream down — the writer remains
     /// usable after `flush` returns. Use this when a long-lived producer needs a
     /// mid-life barrier: "everything I've handed off so far is now in the sink."
+    ///
+    /// Returns an error if any of those writes fails, or if the stream errors or is aborted
+    /// before they are all written.
     ///
     /// [`ready()`] does not answer the same question: it signals that the stream can
     /// accept more data, not that prior writes have landed.
@@ -230,82 +197,42 @@ where
     pub async fn flush(&self) -> StreamResult<()> {
         let (tx, rx) = oneshot::channel();
         self.stream
-            .command_tx
-            .unbounded_send(StreamCommand::Flush { completion: tx })
-            .map_err(|_| StreamError::TaskDropped)?;
+            .send_command(StreamCommand::Flush { completion: tx })?;
         rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
-    /// Abort the stream asynchronously with an optional reason
+    /// Abort the stream asynchronously with an optional reason.
+    ///
+    /// See [`WritableStream::abort`] for what this does to work in progress.
     pub async fn abort(&self, reason: Option<String>) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.stream
-            .command_tx
-            .clone()
-            .send(StreamCommand::Abort {
-                reason,
-                completion: tx,
-            })
-            .await
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.stream.request_abort(reason).await
     }
 
-    /// Get the desired size synchronously (how much data the stream can accept)
-    /// Returns None if the stream is closed or errored
+    /// How much more the stream can take before its queue is full. A chunk counts from the
+    /// moment `write()` or `enqueue()` is called until the sink has written it.
+    ///
+    /// Returns `None` if the stream has errored, and `Some(0)` once it is closed.
     pub fn desired_size(&self) -> Option<usize> {
-        self.stream.desired_size()
+        self.stream.shared.desired_size()
     }
 
-    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> {
-        let writer = self.clone();
-        poll_fn(move |cx| {
-            if writer.stream.errored.load(Ordering::Acquire) {
-                return Poll::Ready(Err(writer.stream.get_stored_error()));
-            }
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            if !writer.stream.backpressure.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            // Not ready, register waker:
-            let waker = cx.waker().clone();
-            let _ = writer
-                .stream
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterReadyWaker { waker });
-            // If the channel is full or busy, that's okay—the next poll will try again.
-            // Re-check backpressure after registration
-            if !writer.stream.backpressure.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
-        })
+    /// Waits until the queue has room, or reports why it never will.
+    ///
+    /// The future does not keep the stream or the writer lock: if every handle is dropped
+    /// first, it resolves with [`StreamError::TaskDropped`] once the stream's task ends.
+    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
+        let shared = SharedPtr::clone(&self.stream.shared);
+        let waiter = shared.ready_wakers.slot();
+        poll_fn(move |cx| shared.poll_ready(&waiter, cx))
     }
 
-    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> {
-        let writer = self.clone();
-        poll_fn(move |cx| {
-            if writer.stream.errored.load(Ordering::Acquire) {
-                return Poll::Ready(Err(writer.stream.get_stored_error()));
-            }
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            let waker = cx.waker().clone();
-            let _ = writer
-                .stream
-                .command_tx
-                .unbounded_send(StreamCommand::RegisterClosedWaker { waker });
-            // Re-check closed after registration
-            if writer.stream.closed.load(Ordering::Acquire) {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Pending
-        })
+    /// Waits until the stream has closed, or reports the error that ended it.
+    ///
+    /// The future does not keep the stream or the writer lock, as with [`ready()`](Self::ready).
+    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
+        let shared = SharedPtr::clone(&self.stream.shared);
+        let waiter = shared.closed_wakers.slot();
+        poll_fn(move |cx| shared.poll_closed(&waiter, cx))
     }
 }
 
@@ -315,8 +242,7 @@ where
 {
     pub fn release_lock(self) -> StreamResult<()> {
         // Dropping self releases this handle's share of the lock guard. The lock
-        // clears once the last writer handle — including any held by in-flight
-        // ready()/closed() futures — is gone.
+        // clears once the last clone of the writer is gone.
         drop(self);
         Ok(())
     }
