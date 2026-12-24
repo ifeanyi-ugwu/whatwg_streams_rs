@@ -76,13 +76,35 @@ impl From<Box<dyn Error>> for StreamError {
     }
 }
 
+/// Implements `From<E> for StreamError` for each listed error type, so `?` converts
+/// it inside a source, sink or transformer.
+///
+/// ```
+/// use whatwg_streams::{StreamError, impl_stream_error_from};
+///
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(ParseFailed);
+///
+/// let error = StreamError::from(ParseFailed);
+/// assert_eq!(error.to_string(), "parse failed");
+/// ```
 #[macro_export]
 macro_rules! impl_stream_error_from {
     ($($error_type:ty),* $(,)?) => {
         $(
-            impl From<$error_type> for $crate::streams::error::StreamError {
+            impl From<$error_type> for $crate::StreamError {
                 fn from(e: $error_type) -> Self {
-                    $crate::streams::error::StreamError::Other($crate::platform::SharedPtr::new(e))
+                    $crate::StreamError::other(e)
                 }
             }
         )*
