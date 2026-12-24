@@ -1034,8 +1034,8 @@ async fn transform_desired_size_reflects_readable_hwm() {
 
     let recorded = sizes.lock().unwrap().clone();
     // HWM=2, two transforms each recording [before_enqueue, after_enqueue].
-    // desired_size is computed synchronously from the SpaceSignal pending counter,
-    // so values are exact regardless of async readable-task scheduling.
+    // enqueue() counts a chunk before it returns, so values are exact regardless of async
+    // readable-task scheduling.
     assert_eq!(
         recorded,
         vec![Some(2), Some(1), Some(1), Some(0)],
@@ -1064,8 +1064,7 @@ async fn transform_desired_size_goes_negative_when_over_hwm() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             // Enqueue 3 items on a HWM=1 readable — desired_size goes negative.
-            // desired_size() is computed synchronously from the SpaceSignal pending
-            // counter, so no yield is needed.
+            // enqueue() counts a chunk before it returns, so no yield is needed.
             controller.enqueue(1u32)?;
             controller.enqueue(2u32)?;
             controller.enqueue(3u32)?;
@@ -1205,8 +1204,8 @@ async fn transform_no_backpressure_when_reader_keeps_up() {
 }
 
 // "transform() should keep being called as long as there is no backpressure"
-// A transformer that discards all chunks never enqueues, so pending stays 0,
-// has_space stays true, and all writes complete immediately.
+// A transformer that discards all chunks never enqueues, so backpressure is never applied
+// and all writes complete immediately.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn transform_discard_keeps_all_writes_completing() {
@@ -1264,7 +1263,7 @@ async fn writer_closed_rejects_after_readable_cancel() {
 // "cancelling the readable should cause a pending write to resolve"
 // WPT: backpressure.any.js test 11
 // A write blocked by backpressure (HWM=1 queue full) must complete (not hang) after
-// readable.cancel() fires pull_fired().  The write may succeed or error depending on
+// readable.cancel().  The write may succeed or error depending on
 // whether the transform task picks it before the cancel message, but it must not hang.
 //
 // We use a no-enqueue transformer so the transform itself never blocks; the test
@@ -1305,7 +1304,7 @@ async fn readable_cancel_clears_backpressure_and_closes_writer() {
     let (_locked, writer) = writable.get_writer().unwrap();
     let (_locked, reader) = readable.get_reader().unwrap();
 
-    // First write fills the readable queue (HWM=1) → has_space becomes false
+    // First write fills the readable queue (HWM=1) → backpressure
     writer.write(1u32).await.unwrap();
 
     // Second write is now blocked by backpressure; spawn it concurrently
@@ -1316,8 +1315,7 @@ async fn readable_cancel_clears_backpressure_and_closes_writer() {
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
 
-    // Cancel the readable — pull_fired() clears the backpressure gate,
-    // unblocking write2 (which will not hang).
+    // Cancel the readable — this lifts backpressure, unblocking write2 (which will not hang).
     reader.cancel(None).await.unwrap();
 
     // write2 must complete (resolve or error) — it must not hang
@@ -1397,8 +1395,8 @@ async fn abort_rejects_queued_write_through_transform() {
 
 // "backpressure allows no transforms with a default identity transform and no reader"
 // WPT: transform-streams/backpressure.any.js test 1
-// With HWM=0 (readable strategy), the SpaceSignal starts closed and pull() only fires
-// when a pending read exists.  Writes block indefinitely without a reader.
+// With HWM=0 (readable strategy), pull() only fires when a pending read exists, and
+// backpressure holds until then.  Writes block indefinitely without a reader.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn no_transforms_without_reader_at_hwm0() {
@@ -1431,7 +1429,7 @@ async fn no_transforms_without_reader_at_hwm0() {
     let (_readable, writable) = ts.split();
     let (_locked, writer) = writable.get_writer().unwrap();
 
-    // Spawn a write — it must stay pending because has_space=false (HWM=0, no reader)
+    // Spawn a write — it must stay pending because of backpressure (HWM=0, no reader)
     let w = Arc::new(writer);
     let wc = w.clone();
     let write_fut = tokio::spawn(async move { wc.write(1u32).await });

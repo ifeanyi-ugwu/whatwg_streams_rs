@@ -14,7 +14,8 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use super::shared::StreamResult;
 
@@ -57,8 +58,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     {
         let (transform_tx, transform_rx) = unbounded::<TransformCommand<I>>();
         let (cancel_tx, cancel_rx): (CancelTx, CancelRx) = unbounded();
-        let hwm = readable_strategy.high_water_mark();
-        let space_signal = SharedPtr::new(SpaceSignal::new(hwm));
+        let backpressure = SharedPtr::new(Backpressure::new(readable_strategy.high_water_mark()));
 
         // Writable is created first so its controller can be handed to the readable
         // source — the readable source's cancel() needs it to error the writable side
@@ -69,7 +69,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         let readable_source = TransformReadableSource::new(
             writable.controller.clone(),
             cancel_tx,
-            space_signal.clone(),
+            backpressure.clone(),
         );
         let (readable, readable_fut) =
             ReadableStream::new_inner(readable_source, readable_strategy);
@@ -77,7 +77,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         let controller = TransformStreamDefaultController::new(
             readable.controller.clone(),
             writable.controller.clone(),
-            space_signal,
+            backpressure,
         );
 
         let transform_fut = transform_task(transformer, transform_rx, cancel_rx, controller);
@@ -118,7 +118,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
 pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
     writable_controller: SharedPtr<WritableStreamDefaultController>,
-    space_signal: SharedPtr<SpaceSignal>,
+    backpressure: SharedPtr<Backpressure>,
     // The first error passed to `error()`, captured synchronously. A transformer's `cancel()` may
     // signal failure by calling `error()` rather than returning `Err`; the cancel routing reads
     // this back to reject the cancel with the same error (the readable/writable stored errors are
@@ -134,7 +134,7 @@ impl<O: MaybeSend + 'static> Clone for TransformStreamDefaultController<O> {
         Self {
             readable_controller: self.readable_controller.clone(),
             writable_controller: self.writable_controller.clone(),
-            space_signal: self.space_signal.clone(),
+            backpressure: self.backpressure.clone(),
             errored_with: self.errored_with.clone(),
         }
     }
@@ -144,21 +144,24 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     fn new(
         readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
         writable_controller: SharedPtr<WritableStreamDefaultController>,
-        space_signal: SharedPtr<SpaceSignal>,
+        backpressure: SharedPtr<Backpressure>,
     ) -> Self {
         Self {
             readable_controller,
             writable_controller,
-            space_signal,
+            backpressure,
             errored_with: SharedPtr::new(std::sync::Mutex::new(None)),
         }
     }
 
     /// Enqueue to readable side
     pub fn enqueue(&self, chunk: O) -> StreamResult<()> {
-        let result = self.readable_controller.enqueue(chunk);
-        self.space_signal.record_enqueue();
-        result
+        let round = self.backpressure.round();
+        self.readable_controller.enqueue(chunk)?;
+        if self.desired_size().is_none_or(|size| size <= 0) {
+            self.backpressure.apply(round);
+        }
+        Ok(())
     }
 
     /// Errors both the readable and writable side of the transform stream
@@ -166,7 +169,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         self.record_error(&error);
         self.readable_controller.error(error.clone())?;
         self.writable_controller.error(error);
-        self.space_signal.wake_pull();
+        self.backpressure.wake_all();
         Ok(())
     }
 
@@ -193,34 +196,25 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     pub fn terminate(&self) -> StreamResult<()> {
         self.readable_controller.close()?;
         self.writable_controller.error("Terminated".into());
-        self.space_signal.wake_pull();
+        self.backpressure.wake_all();
         Ok(())
     }
 
-    /// Get desired size to fill the readable side of the stream's internal queue.
+    /// How much more the readable side can take before it reaches its high-water mark, by the
+    /// readable strategy's sizes. Negative when it is over, `Some(0)` once closed, and `None`
+    /// once errored.
     ///
-    /// Computed from the SpaceSignal's `pending` counter rather than the readable
-    /// controller's async-updated atomic, so the value is accurate immediately
-    /// after `enqueue()` within the same `transform()` call.
+    /// A chunk counts from the moment [`enqueue`](Self::enqueue) returns. A chunk meant for a
+    /// `read()` that is already waiting counts too, until the readable side delivers it.
     pub fn desired_size(&self) -> Option<isize> {
-        if self.readable_controller.is_closed_or_errored() {
-            return None;
-        }
-        let pending = self
-            .space_signal
-            .pending
-            .load(std::sync::atomic::Ordering::Acquire);
-        Some(self.space_signal.hwm as isize - pending as isize)
+        self.readable_controller.desired_size()
     }
 
     pub(super) async fn wait_for_readable_space(&self) {
-        if self.readable_controller.is_closed_or_errored() {
-            return;
-        }
         // Race both exit conditions so a cancel or abort unblocks the transform
         // task even when the readable queue is still full.
         futures::select! {
-            _ = poll_fn(|cx| self.space_signal.poll_space(cx)).fuse() => {}
+            _ = poll_fn(|cx| self.backpressure.poll_released(cx, &self.readable_controller)).fuse() => {}
             _ = self.writable_controller.abort_future().fuse() => {}
         }
     }
@@ -274,122 +268,150 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
 type CancelTx = UnboundedSender<(Option<String>, oneshot::Sender<StreamResult<()>>)>;
 type CancelRx = UnboundedReceiver<(Option<String>, oneshot::Sender<StreamResult<()>>)>;
 
-/// Backpressure signal between the transform task and the readable side.
+/// The spec's `[[backpressure]]` flag and `[[backpressureChangePromise]]`.
 ///
-/// `pending` counts chunks sent via `enqueue()` but not yet drained from the
-/// readable queue.  `pull()` now fires whenever `desired_size > 0` (not only
-/// on empty queue), so `sync_from_desired_size()` recomputes `pending` from
-/// the actual readable desired_size rather than resetting to zero.
-/// For HWM=0 the signal starts closed; `has_space` only opens when `pull()`
-/// fires due to a pending read request.
-struct SpaceSignal {
-    has_space: AtomicBool,
-    waker: futures::task::AtomicWaker,
-    // Separate waker for a pull parked in `wait_for_backpressure`. The transform
-    // task and a parked pull wait on opposite edges of `has_space`, so they need
-    // distinct wakers — a single AtomicWaker holds only one at a time.
+/// It starts applied. The readable side's `pull()` releases it and stays pending until a chunk
+/// applies it again, so one release is one `pull()`. Rounds are numbered because the transform
+/// and the readable side can run on different threads: an `enqueue()` that measured the queue
+/// before the latest `pull()` must not undo that `pull()`, or nobody would release it again.
+struct Backpressure {
+    /// Odd while released.
+    round: AtomicUsize,
+    high_water_mark: isize,
+    /// The transform task and a `pull()` wait for opposite changes, and an `AtomicWaker` holds
+    /// one waker.
+    task_waker: futures::task::AtomicWaker,
     pull_waker: futures::task::AtomicWaker,
-    pending: std::sync::atomic::AtomicUsize,
-    hwm: usize,
 }
 
-impl SpaceSignal {
-    fn new(hwm: usize) -> Self {
+impl Backpressure {
+    fn new(high_water_mark: usize) -> Self {
         Self {
-            // HWM=0 → no space until a reader's read() creates a pending_read;
-            // HWM>0 → initially open (empty queue, full headroom).
-            has_space: AtomicBool::new(hwm > 0),
-            waker: futures::task::AtomicWaker::new(),
+            round: AtomicUsize::new(0),
+            // Wraps as `desired_size()` does, which `has_room` compares it with.
+            high_water_mark: high_water_mark as isize,
+            task_waker: futures::task::AtomicWaker::new(),
             pull_waker: futures::task::AtomicWaker::new(),
-            pending: std::sync::atomic::AtomicUsize::new(0),
-            hwm,
         }
     }
 
-    /// Called by `enqueue()` — increments pending and closes the gate at HWM.
-    fn record_enqueue(&self) {
-        let prev = self.pending.fetch_add(1, AtomicOrdering::AcqRel);
-        if self.hwm == 0 || prev + 1 >= self.hwm {
-            self.has_space.store(false, AtomicOrdering::Release);
-            // Backpressure re-applied: resolve a pull parked on `wait_for_backpressure`.
+    fn round(&self) -> usize {
+        self.round.load(Ordering::Acquire)
+    }
+
+    fn is_released(round: usize) -> bool {
+        round % 2 == 1
+    }
+
+    /// Applies backpressure, unless `round` is over or was not a released one.
+    fn apply(&self, round: usize) {
+        if Self::is_released(round) && self.advance(round) {
             self.pull_waker.wake();
         }
     }
 
-    /// Resolve a parked pull when the readable side terminates (close/error),
-    /// so the source task can settle instead of leaving pull pending forever.
-    fn wake_pull(&self) {
+    fn advance(&self, round: usize) -> bool {
+        self.round
+            .compare_exchange(
+                round,
+                round.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Whether a queue this far from its mark can take a chunk, given that the readable side
+    /// asked for one. An empty queue can even at a mark of 0, where only a waiting read asks.
+    fn has_room(&self, desired_size: Option<isize>) -> bool {
+        desired_size.is_some_and(|size| size > 0 || size == self.high_water_mark)
+    }
+
+    /// Releases backpressure for a `pull()`. Returns `None` if a chunk that fills the queue is
+    /// already on its way there. Its arrival makes the readable side pull again.
+    fn release(&self, desired_size: Option<isize>) -> Option<usize> {
+        if !self.has_room(desired_size) {
+            return None;
+        }
+        let round = self.round();
+        if !Self::is_released(round) {
+            self.advance(round);
+        }
+        self.task_waker.wake();
+        Some(round | 1)
+    }
+
+    /// Resolves once the `round` that a `pull()` released is over.
+    fn poll_applied<O: MaybeSend + 'static>(
+        &self,
+        cx: &mut Context<'_>,
+        round: usize,
+        readable: &ReadableStreamDefaultController<O>,
+    ) -> Poll<()> {
+        poll_registered(&self.pull_waker, cx, || {
+            self.round() != round || readable.is_closed_or_errored()
+        })
+    }
+
+    /// Resolves once the transformer may be given a chunk, or once the readable side has ended.
+    fn poll_released<O: MaybeSend + 'static>(
+        &self,
+        cx: &mut Context<'_>,
+        readable: &ReadableStreamDefaultController<O>,
+    ) -> Poll<()> {
+        poll_registered(&self.task_waker, cx, || {
+            if readable.is_closed_or_errored() {
+                return true;
+            }
+            let round = self.round();
+            if !Self::is_released(round) {
+                return false;
+            }
+            // A chunk enqueued while a `pull()` was releasing can have filled the queue since.
+            let has_room = self.has_room(readable.desired_size());
+            if !has_room {
+                self.apply(round);
+            }
+            has_room
+        })
+    }
+
+    /// Makes both waiters look again at how the stream stands.
+    fn wake_all(&self) {
+        self.task_waker.wake();
         self.pull_waker.wake();
     }
+}
 
-    /// Park a pull until backpressure is re-applied (the transform enqueued
-    /// enough to close the gate) or the readable side terminates. Mirrors the
-    /// spec's `[[backpressureChangePromise]]`: pull stays pending rather than
-    /// resolving immediately, which is what keeps the readable drive loop from
-    /// re-firing pull in a tight synchronous loop while the async upstream is
-    /// still delivering.
-    fn poll_backpressure(
-        &self,
-        cx: &mut std::task::Context<'_>,
-        closed: bool,
-    ) -> std::task::Poll<()> {
-        if closed || !self.has_space.load(AtomicOrdering::Acquire) {
-            return std::task::Poll::Ready(());
-        }
-        self.pull_waker.register(cx.waker());
-        if closed || !self.has_space.load(AtomicOrdering::Acquire) {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
+/// Checks again after registering, because the change may come between the first check and the
+/// registration.
+fn poll_registered(
+    waker: &futures::task::AtomicWaker,
+    cx: &mut Context<'_>,
+    check: impl Fn() -> bool,
+) -> Poll<()> {
+    if check() {
+        return Poll::Ready(());
     }
-
-    /// Called by `pull()` — syncs `pending` from the actual readable desired_size
-    /// so that the SpaceSignal stays accurate when pull fires mid-queue (HWM > 1).
-    /// For HWM=0, pull fires only when pending_reads exist; treat as 1 free slot.
-    fn sync_from_desired_size(&self, ds: isize) {
-        let actual_pending = (self.hwm as isize - ds).max(0) as usize;
-        self.pending.store(actual_pending, AtomicOrdering::Release);
-        // has_space = room for ≥1 more enqueue, or HWM=0 with a pending read
-        let open = actual_pending < self.hwm || self.hwm == 0;
-        self.has_space.store(open, AtomicOrdering::Release);
-        if open {
-            self.waker.wake();
-        }
-    }
-
-    /// Called by `cancel()` — unconditionally unblocks the transform task.
-    /// After cancel the task will break anyway, so exact pending count is irrelevant.
-    fn cancel_fired(&self) {
-        self.pending.store(0, AtomicOrdering::Release);
-        self.has_space.store(true, AtomicOrdering::Release);
-        self.waker.wake();
-    }
-
-    fn poll_space(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.has_space.load(AtomicOrdering::Acquire) {
-            return std::task::Poll::Ready(());
-        }
-        self.waker.register(cx.waker());
-        if self.has_space.load(AtomicOrdering::Acquire) {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
+    waker.register(cx.waker());
+    if check() {
+        Poll::Ready(())
+    } else {
+        Poll::Pending
     }
 }
 
 /// Readable source for the transform stream.
 ///
 /// Holds references to the writable controller, the cancel channel, and the
-/// shared `SpaceSignal` so that:
-/// - `pull()` fires the space signal (readable has room → transform can proceed)
-/// - `cancel()` errors the writable side, fires the signal (unblocks transform),
-///   and invokes `Transformer::cancel()` via the cancel channel
+/// backpressure state so that:
+/// - `pull()` releases backpressure (readable has room → transform can proceed)
+/// - `cancel()` unblocks the transform and invokes `Transformer::cancel()` via the cancel
+///   channel, after which the transform task errors the writable side
 pub struct TransformReadableSource<O: MaybeSend + 'static> {
     writable_controller: crate::platform::SharedPtr<WritableStreamDefaultController>,
     cancel_tx: CancelTx,
-    space_signal: SharedPtr<SpaceSignal>,
+    backpressure: SharedPtr<Backpressure>,
     cancelled: bool,
     _phantom: std::marker::PhantomData<O>,
 }
@@ -398,12 +420,12 @@ impl<O: MaybeSend + 'static> TransformReadableSource<O> {
     fn new(
         writable_controller: crate::platform::SharedPtr<WritableStreamDefaultController>,
         cancel_tx: CancelTx,
-        space_signal: SharedPtr<SpaceSignal>,
+        backpressure: SharedPtr<Backpressure>,
     ) -> Self {
         Self {
             writable_controller,
             cancel_tx,
-            space_signal,
+            backpressure,
             cancelled: false,
             _phantom: std::marker::PhantomData,
         }
@@ -415,7 +437,7 @@ impl<O: MaybeSend + 'static> Drop for TransformReadableSource<O> {
         // cancel() leaves the writable's error to the transform task, which knows the reason.
         if !self.cancelled {
             self.writable_controller.error(StreamError::Canceled);
-            self.space_signal.cancel_fired();
+            self.backpressure.wake_all();
         }
     }
 }
@@ -425,30 +447,18 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
         &mut self,
         controller: &mut ReadableStreamDefaultController<O>,
     ) -> StreamResult<()> {
-        // pull() fires whenever desired_size > 0 (spec-correct, not just on empty queue).
-        // Sync pending from the actual desired_size so the SpaceSignal stays accurate
-        // when pull fires mid-queue (HWM > 1) or when a pending read creates a free slot.
-        // This opens the gate (backpressure → false) so the transform may produce.
-        if let Some(ds) = controller.desired_size() {
-            self.space_signal.sync_from_desired_size(ds);
+        if let Some(round) = self.backpressure.release(controller.desired_size()) {
+            // The readable side pulls again as soon as this returns and there is room, so
+            // returning before a chunk came would spin while the upstream is still working.
+            poll_fn(|cx| self.backpressure.poll_applied(cx, round, controller)).await;
         }
-
-        // Then stay pending until the transform re-applies backpressure by
-        // enqueueing, or the readable side terminates. Returning Ok immediately
-        // here would let the readable drive loop re-fire pull in a tight loop
-        // while the async upstream is still delivering — busy-spinning the
-        // executor (and freezing the browser main thread on wasm).
-        let space_signal = self.space_signal.clone();
-        poll_fn(move |cx| space_signal.poll_backpressure(cx, controller.is_closed_or_errored()))
-            .await;
-
         Ok(())
     }
 
     async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
         self.cancelled = true;
         // Unblock a transform parked on backpressure so the task can run the cancel algorithm.
-        self.space_signal.cancel_fired();
+        self.backpressure.wake_all();
 
         // The writable is errored by the task *after* Transformer::cancel() runs, not
         // pre-emptively: the spec errors it with the cancel reason only when the algorithm

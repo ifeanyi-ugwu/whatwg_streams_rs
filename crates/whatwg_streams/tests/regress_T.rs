@@ -1,0 +1,200 @@
+//! Transform streams: backpressure, and what each side learns when the other one ends.
+
+mod support;
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+use support::{run, spawn, timeout};
+use tokio::task::yield_now;
+use whatwg_streams::{
+    QueuingStrategy, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
+};
+
+type Controller = TransformStreamDefaultController<u32>;
+
+/// Lets every task that can make progress do so, on the single thread `run` provides.
+async fn settle() {
+    for _ in 0..32 {
+        yield_now().await;
+    }
+}
+
+/// Passes chunks through and records what the stream asked of it.
+#[derive(Clone, Default)]
+struct Identity {
+    transformed: Arc<AtomicUsize>,
+}
+
+impl Identity {
+    fn transformed(&self) -> usize {
+        self.transformed.load(SeqCst)
+    }
+}
+
+impl Transformer<u32, u32> for Identity {
+    async fn transform(&mut self, chunk: u32, controller: &mut Controller) -> StreamResult<()> {
+        self.transformed.fetch_add(1, SeqCst);
+        controller.enqueue(chunk)
+    }
+}
+
+mod backpressure {
+    use super::*;
+
+    /// Each chunk is as large as its value.
+    struct ByValue {
+        high_water_mark: usize,
+    }
+
+    impl QueuingStrategy<u32> for ByValue {
+        fn size(&self, chunk: &u32) -> usize {
+            *chunk as usize
+        }
+
+        fn high_water_mark(&self) -> usize {
+            self.high_water_mark
+        }
+    }
+
+    /// Writes `chunk` five times and returns how many of them were transformed with nobody
+    /// reading.
+    async fn transformed_without_a_read(chunk: u32) -> usize {
+        let transformer = Identity::default();
+        let (_readable, writable) = TransformStream::builder(transformer.clone())
+            .readable_strategy(ByValue {
+                high_water_mark: 10,
+            })
+            .spawn(spawn)
+            .split();
+        let (_locked, writer) = writable.get_writer().unwrap();
+        for _ in 0..5 {
+            writer.enqueue(chunk).unwrap();
+        }
+        settle().await;
+        transformer.transformed()
+    }
+
+    #[test]
+    fn transform_backpressure_uses_strategy_size() {
+        run(|| async {
+            assert_eq!(
+                transformed_without_a_read(10).await,
+                1,
+                "one chunk of size 10 fills a high-water mark of 10"
+            );
+            assert_eq!(
+                transformed_without_a_read(4).await,
+                3,
+                "the third chunk of size 4 is the one that reaches 10"
+            );
+        });
+    }
+
+    #[test]
+    fn a_read_releases_a_transform_stopped_by_size() {
+        run(|| async {
+            let transformer = Identity::default();
+            let (readable, writable) = TransformStream::builder(transformer.clone())
+                .readable_strategy(ByValue {
+                    high_water_mark: 10,
+                })
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            writer.enqueue(25).unwrap();
+            writer.enqueue(11).unwrap();
+            settle().await;
+            assert_eq!(transformer.transformed(), 1);
+
+            assert_eq!(timeout(reader.read()).await, Ok(Some(25)));
+            settle().await;
+            assert_eq!(transformer.transformed(), 2);
+            assert_eq!(timeout(reader.read()).await, Ok(Some(11)));
+        });
+    }
+
+    #[test]
+    fn controller_desired_size_uses_strategy_size() {
+        struct Sizes(Arc<Mutex<Vec<Option<isize>>>>);
+        impl Transformer<u32, u32> for Sizes {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut Controller,
+            ) -> StreamResult<()> {
+                let mut sizes = self.0.lock().unwrap();
+                sizes.push(controller.desired_size());
+                controller.enqueue(chunk)?;
+                sizes.push(controller.desired_size());
+                controller.terminate()?;
+                Ok(())
+            }
+        }
+        run(|| async {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let (_readable, writable) = TransformStream::builder(Sizes(sizes.clone()))
+                .readable_strategy(ByValue {
+                    high_water_mark: 10,
+                })
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            timeout(writer.write(25)).await.unwrap();
+            assert_eq!(*sizes.lock().unwrap(), [Some(10), Some(-15)]);
+        });
+    }
+
+    /// The transformer's `enqueue` and the readable side's `pull` race. A missed wake-up between
+    /// them stops the stream. Each part gets a thread, because a tokio worker keeps the task it
+    /// wakes for itself, and the two would then take turns.
+    #[cfg(feature = "send")]
+    #[test]
+    fn no_chunk_is_stuck_when_both_sides_run_in_parallel() {
+        use futures::executor::block_on;
+
+        struct Thrice;
+        impl Transformer<u32, u32> for Thrice {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut Controller,
+            ) -> StreamResult<()> {
+                for _ in 0..3 {
+                    controller.enqueue(chunk)?;
+                }
+                Ok(())
+            }
+        }
+        const CHUNKS: u32 = 200;
+
+        fn on_its_own_thread(task: impl Future<Output = ()> + Send + 'static) {
+            std::thread::spawn(|| block_on(task));
+        }
+
+        run(|| async {
+            for round in 0..100 {
+                let (readable, writable) = TransformStream::builder(Thrice)
+                    .readable_strategy(whatwg_streams::CountQueuingStrategy::new(round % 5))
+                    .spawn_parts(on_its_own_thread, on_its_own_thread, on_its_own_thread)
+                    .split();
+                on_its_own_thread(async move {
+                    let (_locked, writer) = writable.get_writer().unwrap();
+                    for chunk in 0..CHUNKS {
+                        writer.write(chunk).await.unwrap();
+                    }
+                    writer.close().await.unwrap();
+                });
+                let (_locked, reader) = readable.get_reader().unwrap();
+                for chunk in 0..CHUNKS {
+                    for _ in 0..3 {
+                        assert_eq!(timeout(reader.read()).await, Ok(Some(chunk)));
+                    }
+                }
+                assert_eq!(timeout(reader.read()).await, Ok(None));
+            }
+        });
+    }
+}
