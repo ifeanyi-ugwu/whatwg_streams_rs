@@ -257,7 +257,7 @@ async fn applies_backpressure_correctly() {
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     assert!(
-        stream.shared.backpressure(),
+        stream.shared.readiness().is_pending(),
         "backpressure must be active while a write is in-flight (HWM=1)"
     );
 
@@ -266,7 +266,7 @@ async fn applies_backpressure_correctly() {
     let write2 = tokio::task::spawn_local(async move { writer_clone_2.write(vec![2]).await });
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    assert!(stream.shared.backpressure());
+    assert!(stream.shared.readiness().is_pending());
 
     // Ready should be pending during backpressure
     let ready_fut = writer.ready();
@@ -293,7 +293,7 @@ async fn applies_backpressure_correctly() {
         .expect("write2 failed");
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    assert!(!stream.shared.backpressure());
+    assert!(!stream.shared.readiness().is_pending());
 
     let ready_result = ready_fut.await;
     assert!(
@@ -399,7 +399,7 @@ async fn propagates_sink_errors_to_stream() {
     assert!(sink.did_error(), "sink error flag should be set");
 
     assert!(matches!(stream.shared.state(), StreamState::Errored(_)));
-    assert!(!stream.shared.backpressure());
+    assert!(!stream.shared.readiness().is_pending());
 
     let close_result = writer.close().await;
     assert!(

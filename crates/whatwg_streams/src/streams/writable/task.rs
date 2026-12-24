@@ -3,7 +3,7 @@ use super::{
     Completion, PendingWrite, Shared, StreamCommand, StreamState, WritableSink,
     WritableStreamDefaultController,
 };
-use crate::platform::{BoxedStrategyStatic, MaybeSend, PlatformBoxFutureStatic, SharedPtr};
+use crate::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
 use futures::StreamExt;
@@ -47,9 +47,9 @@ struct AbortRequest {
 ///
 /// It runs on every way out of the task: its normal end, a panic in the sink, and a runtime that
 /// drops the task, even one that never polled it.
-struct TaskEnd(SharedPtr<Shared>);
+struct TaskEnd<T>(SharedPtr<Shared<T>>);
 
-impl Drop for TaskEnd {
+impl<T> Drop for TaskEnd<T> {
     fn drop(&mut self) {
         if matches!(self.0.state(), StreamState::Writable) {
             self.0
@@ -61,9 +61,8 @@ impl Drop for TaskEnd {
 pub(super) struct StreamTask<T, Sink> {
     /// Fields drop in order, so waiting calls hear of the task's end before the sink's own
     /// `Drop` runs.
-    _end: TaskEnd,
-    shared: SharedPtr<Shared>,
-    strategy: BoxedStrategyStatic<T>,
+    _end: TaskEnd<T>,
+    shared: SharedPtr<Shared<T>>,
     controller: WritableStreamDefaultController,
     command_rx: UnboundedReceiver<StreamCommand<T>>,
     ctrl_rx: UnboundedReceiver<ControllerMsg>,
@@ -98,8 +97,7 @@ where
 {
     pub(super) fn new(
         mut sink: Sink,
-        strategy: BoxedStrategyStatic<T>,
-        shared: SharedPtr<Shared>,
+        shared: SharedPtr<Shared<T>>,
         controller: WritableStreamDefaultController,
         command_rx: UnboundedReceiver<StreamCommand<T>>,
         ctrl_rx: UnboundedReceiver<ControllerMsg>,
@@ -115,7 +113,6 @@ where
         Self {
             _end: TaskEnd(SharedPtr::clone(&shared)),
             shared,
-            strategy,
             controller,
             command_rx,
             ctrl_rx,
@@ -205,6 +202,10 @@ where
                         },
                     });
                 }
+                // A write accepted before the close may still be on its way here.
+                if !self.shared.all_written() {
+                    return None;
+                }
                 let completion = self.queued_close.take()?;
                 let sink = self.sink.take()?;
                 Some(InFlight {
@@ -225,7 +226,7 @@ where
             Operation::Write { size, completion } => {
                 match &result {
                     Ok(()) => {
-                        self.shared.release(size);
+                        self.shared.written(size);
                         self.count_write_for_flushes();
                     }
                     Err(error) => self.start_erroring(error.clone()),
@@ -293,21 +294,10 @@ where
 
     fn handle_command(&mut self, command: StreamCommand<T>) {
         match command {
-            StreamCommand::Write { chunk, completion } => {
-                if let Some(rejection) = self.shared.write_rejection() {
-                    if let Some(completion) = completion {
-                        let _ = completion.send(Err(rejection));
-                    }
-                    return;
-                }
-                let size = self.strategy.size(&chunk);
-                self.shared.reserve(size);
-                self.queue.push_back(PendingWrite {
-                    chunk,
-                    size,
-                    completion,
-                });
-            }
+            StreamCommand::Write(write) => match self.shared.state() {
+                StreamState::Errored(error) => settle(write.completion, Err(error)),
+                _ => self.queue.push_back(write),
+            },
             StreamCommand::Flush { completion } => {
                 if let StreamState::Errored(error) = self.shared.state() {
                     let _ = completion.send(Err(error));
@@ -327,11 +317,9 @@ where
                     writes => self.flushes.push((completion, writes)),
                 }
             }
-            StreamCommand::Close { completion } => match self.shared.start_closing() {
-                Ok(()) => self.queued_close = Some(completion),
-                Err(rejection) => {
-                    let _ = completion.send(Err(rejection));
-                }
+            StreamCommand::Close { completion } => match self.shared.state() {
+                StreamState::Errored(error) => settle([completion], Err(error)),
+                _ => self.queued_close = Some(completion),
             },
         }
     }

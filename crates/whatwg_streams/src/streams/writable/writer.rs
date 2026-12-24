@@ -75,15 +75,11 @@ where
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn write(&self, chunk: T) -> impl std::future::Future<Output = StreamResult<()>> {
         let (tx, rx) = oneshot::channel();
-        let enqueue_result = self.stream.send_command(StreamCommand::Write {
-            chunk,
-            completion: Some(tx),
-        });
+        let accepted = self.stream.submit_write(chunk, Some(tx));
 
         // Return a future that handles the completion waiting
         async move {
-            // First check if enqueueing failed
-            enqueue_result?;
+            accepted?;
 
             // Then wait for the write to complete
             rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
@@ -125,10 +121,7 @@ where
     pub async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
         self.ready().await?;
 
-        // Enqueue the write but don't await completion
-        let _write_future = self.write(chunk);
-
-        Ok(())
+        self.enqueue(chunk)
     }
 
     /// Immediately enqueue a chunk for writing without waiting for completion.
@@ -139,9 +132,9 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` if the chunk was successfully enqueued, or `Err` if
-    /// enqueueing fails due to the stream being closed, errored, or the
-    /// stream task being dropped.
+    /// Returns `Ok(())` if the stream accepted the chunk, or `Err` if it is closing, closed or
+    /// errored, or its task was dropped. An accepted chunk is written even if every handle is
+    /// dropped afterwards, unless the stream fails or is aborted first.
     ///
     /// # Behavior
     ///
@@ -172,13 +165,7 @@ where
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
-        if let Some(rejection) = self.stream.shared.write_rejection() {
-            return Err(rejection);
-        }
-        self.stream.send_command(StreamCommand::Write {
-            chunk,
-            completion: None,
-        })
+        self.stream.submit_write(chunk, None)
     }
 
     /// Close the stream asynchronously
@@ -192,6 +179,9 @@ where
     /// Unlike [`close()`], this does not tear the stream down — the writer remains
     /// usable after `flush` returns. Use this when a long-lived producer needs a
     /// mid-life barrier: "everything I've handed off so far is now in the sink."
+    ///
+    /// Returns an error if any of those writes fails, or if the stream errors or is aborted
+    /// before they are all written.
     ///
     /// [`ready()`] does not answer the same question: it signals that the stream can
     /// accept more data, not that prior writes have landed.
@@ -218,8 +208,10 @@ where
         self.stream.request_abort(reason).await
     }
 
-    /// Get the desired size synchronously (how much data the stream can accept)
-    /// Returns None if the stream is closed or errored
+    /// How much more the stream can take before its queue is full. A chunk counts from the
+    /// moment `write()` or `enqueue()` is called until the sink has written it.
+    ///
+    /// Returns `None` if the stream has errored, and `Some(0)` once it is closed.
     pub fn desired_size(&self) -> Option<usize> {
         self.stream.shared.desired_size()
     }

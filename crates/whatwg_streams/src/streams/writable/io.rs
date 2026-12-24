@@ -2,9 +2,9 @@ use super::{StreamCommand, StreamState, WritableSink, WritableStream};
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::error::StreamError;
-use futures::AsyncWrite;
+use crate::streams::shared::StreamResult;
 use futures::channel::oneshot;
-use std::future::Future;
+use futures::{AsyncWrite, FutureExt};
 use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -20,105 +20,60 @@ where
     }
 
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
-        if let Some(rejection) = self.shared.write_rejection() {
-            return Err(rejection);
-        }
-        if self.shared.backpressure() {
-            return Err(
-                "start_send called while backpressure is active - call poll_ready first".into(),
-            );
-        }
-        self.send_command(StreamCommand::Write {
-            chunk: item,
-            completion: None,
-        })
+        // `poll_ready` answered for a moment that has passed, and another handle may have filled
+        // the queue since. Its promise still holds: a full queue does not reject the item.
+        self.submit_write(item, None)?;
+        // A flush left unfinished does not cover this item, so the next one starts over.
+        *self.project().flush_receiver = None;
+        Ok(())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // Project the pinned fields
-        let mut this = self.project();
-
-        // Check for errors
-        if let StreamState::Errored(error) = this.shared.state() {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if let StreamState::Errored(error) = self.shared.state() {
             return Poll::Ready(Err(error));
         }
-
-        // If there's no flush_receiver yet, initiate a flush and store the receiver
-        if this.flush_receiver.is_none() {
-            let (tx, rx) = oneshot::channel();
-            if this
-                .command_tx
-                .unbounded_send(StreamCommand::Flush { completion: tx })
-                .is_err()
-            {
-                return Poll::Ready(Err("Stream task dropped".into()));
+        let mut result = match self.as_mut().project().flush_receiver.take() {
+            Some(result) => result,
+            None => {
+                let (completion, result) = oneshot::channel();
+                self.send_command(StreamCommand::Flush { completion })?;
+                result
             }
-
-            *this.flush_receiver = Some(rx);
+        };
+        let flushed = poll_completion(&mut result, cx);
+        if flushed.is_pending() {
+            *self.project().flush_receiver = Some(result);
         }
-
-        // Poll the flush_receiver
-        if let Some(rx) = this.flush_receiver.as_mut().as_pin_mut() {
-            match rx.poll(cx) {
-                Poll::Ready(Ok(result)) => {
-                    *this.flush_receiver = None;
-                    Poll::Ready(result)
-                }
-                Poll::Ready(Err(_)) => {
-                    *this.flush_receiver = None;
-                    Poll::Ready(Err("Flush operation canceled".into()))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            Poll::Ready(Err("Flush receiver missing".into()))
-        }
+        flushed
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // Project the pinned fields
-        let mut this = self.project();
-
-        // Already closed?
-        if matches!(this.shared.state(), StreamState::Closed) {
-            return Poll::Ready(Ok(()));
+    /// Resolves at once if the stream is already closed. Fails if it is closing because of an
+    /// earlier call to its own `close()`.
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.shared.state() {
+            StreamState::Closed => return Poll::Ready(Ok(())),
+            StreamState::Errored(error) => return Poll::Ready(Err(error)),
+            StreamState::Writable => {}
         }
-
-        // If errored, return error
-        if let StreamState::Errored(error) = this.shared.state() {
-            return Poll::Ready(Err(error));
+        let mut result = match self.as_mut().project().close_receiver.take() {
+            Some(result) => result,
+            None => self.start_close()?,
+        };
+        let closed = poll_completion(&mut result, cx);
+        if closed.is_pending() {
+            *self.project().close_receiver = Some(result);
         }
-
-        // Initiate close if not already started
-        if this.close_receiver.is_none() {
-            let (tx, rx) = oneshot::channel();
-            if this
-                .command_tx
-                .unbounded_send(StreamCommand::Close { completion: tx })
-                .is_err()
-            {
-                return Poll::Ready(Err("Stream task dropped".into()));
-            }
-            *this.close_receiver = Some(rx);
-        }
-
-        // Poll the close_receiver future
-        if let Some(rx) = this.close_receiver.as_mut().as_pin_mut() {
-            match rx.poll(cx) {
-                Poll::Ready(Ok(result)) => {
-                    *this.close_receiver = None;
-                    Poll::Ready(result)
-                }
-                Poll::Ready(Err(_)) => {
-                    *this.close_receiver = None;
-                    Poll::Ready(Err("Close operation canceled".into()))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            Poll::Ready(Err("Close receiver missing".into()))
-        }
+        closed
     }
+}
+
+fn poll_completion(
+    completion: &mut oneshot::Receiver<StreamResult<()>>,
+    cx: &mut Context<'_>,
+) -> Poll<StreamResult<()>> {
+    completion
+        .poll_unpin(cx)
+        .map(|result| result.unwrap_or(Err(StreamError::TaskDropped)))
 }
 
 fn io_error(error: StreamError) -> IoError {
@@ -136,183 +91,28 @@ where
     T: for<'a> From<&'a [u8]> + MaybeSend + 'static,
     Sink: WritableSink<T> + 'static,
 {
+    /// Takes the bytes as one chunk as soon as the queue has room, without waiting for the
+    /// sink. If the sink then fails to write them, the next write, flush or close says so.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, IoError>> {
-        let mut this = self.project();
-
-        // Early return for empty writes
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
-        if let Err(error) = ready!(this.shared.poll_accepting(cx)) {
-            return Poll::Ready(Err(io_error(error)));
-        }
-
-        // If no write in progress, start one
-        if this.write_receiver.is_none() {
-            let chunk: T = T::from(buf);
-            let (tx, rx) = oneshot::channel();
-
-            if this
-                .command_tx
-                .unbounded_send(StreamCommand::Write {
-                    chunk,
-                    completion: Some(tx),
-                })
-                .is_err()
-            {
-                return Poll::Ready(Err(IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "Stream task dropped",
-                )));
-            }
-
-            this.write_receiver.set(Some(rx));
-            *this.pending_write_len = Some(buf.len());
-        }
-
-        // Poll the stored write receiver
-        if let Some(rx) = this.write_receiver.as_mut().as_pin_mut() {
-            match rx.poll(cx) {
-                Poll::Ready(Ok(Ok(()))) => {
-                    let written = this.pending_write_len.take().unwrap_or(0);
-                    this.write_receiver.set(None);
-                    Poll::Ready(Ok(written))
-                }
-                Poll::Ready(Ok(Err(stream_err))) => {
-                    this.write_receiver.set(None);
-                    this.pending_write_len.take();
-                    let io_err = match stream_err {
-                        StreamError::Canceled => {
-                            IoError::new(ErrorKind::Interrupted, "Write canceled")
-                        }
-                        StreamError::Aborted(_) => {
-                            IoError::new(ErrorKind::Interrupted, stream_err.to_string())
-                        }
-                        StreamError::Closing => {
-                            IoError::new(ErrorKind::BrokenPipe, "Stream is closing")
-                        }
-                        StreamError::Closed => {
-                            IoError::new(ErrorKind::BrokenPipe, "Stream is closed")
-                        }
-                        StreamError::TaskDropped => {
-                            IoError::new(ErrorKind::BrokenPipe, "Stream task dropped")
-                        }
-                        StreamError::Other(_) => IoError::other(stream_err.to_string()),
-                    };
-                    Poll::Ready(Err(io_err))
-                }
-                Poll::Ready(Err(_)) => {
-                    this.write_receiver.set(None);
-                    this.pending_write_len.take();
-                    Poll::Ready(Err(IoError::new(
-                        ErrorKind::Interrupted,
-                        "Write completion channel canceled",
-                    )))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            Poll::Ready(Err(IoError::other("Write receiver missing")))
-        }
+        ready!(self.shared.poll_accepting(cx)).map_err(io_error)?;
+        self.submit_write(T::from(buf), None).map_err(io_error)?;
+        // A flush left unfinished does not cover these bytes, so the next one starts over.
+        *self.project().flush_receiver = None;
+        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
-        let mut this = self.project();
-
-        if let StreamState::Errored(error) = this.shared.state() {
-            return Poll::Ready(Err(IoError::other(error.to_string())));
-        }
-
-        // Create flush future if needed
-        if this.flush_receiver.is_none() {
-            let (tx, rx) = oneshot::channel();
-            if this
-                .command_tx
-                .unbounded_send(StreamCommand::Flush { completion: tx })
-                .is_err()
-            {
-                return Poll::Ready(Err(IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "Stream task dropped",
-                )));
-            }
-            *this.flush_receiver = Some(rx);
-        }
-
-        // Poll the stored flush receiver
-        if let Some(rx) = this.flush_receiver.as_mut().as_pin_mut() {
-            match rx.poll(cx) {
-                Poll::Ready(Ok(result)) => {
-                    this.flush_receiver.set(None); // clear the receiver
-                    match result {
-                        Ok(()) => Poll::Ready(Ok(())),
-                        Err(e) => Poll::Ready(Err(IoError::other(format!("{}", e)))),
-                    }
-                }
-                Poll::Ready(Err(_)) => {
-                    this.flush_receiver.set(None);
-                    Poll::Ready(Err(IoError::other("Flush operation canceled")))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            Poll::Ready(Err(IoError::other("Flush receiver missing")))
-        }
+        futures::Sink::poll_flush(self, cx).map_err(io_error)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
-        let mut this = self.project();
-
-        // If already closed, return success
-        if matches!(this.shared.state(), StreamState::Closed) {
-            return Poll::Ready(Ok(()));
-        }
-
-        // If errored, return the error
-        if let StreamState::Errored(error) = this.shared.state() {
-            return Poll::Ready(Err(IoError::other(error.to_string())));
-        }
-
-        // Create the close receiver if not already created
-        if this.close_receiver.is_none() {
-            let (tx, rx) = oneshot::channel();
-            if this
-                .command_tx
-                .unbounded_send(StreamCommand::Close { completion: tx })
-                .is_err()
-            {
-                return Poll::Ready(Err(IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "Stream task dropped",
-                )));
-            }
-            this.close_receiver.set(Some(rx));
-        }
-
-        // Poll the stored close receiver
-        if let Some(rx) = this.close_receiver.as_mut().as_pin_mut() {
-            match rx.poll(cx) {
-                Poll::Ready(Ok(result)) => {
-                    this.close_receiver.set(None);
-                    match result {
-                        Ok(()) => Poll::Ready(Ok(())),
-                        Err(e) => Poll::Ready(Err(IoError::other(format!("{}", e)))),
-                    }
-                }
-                Poll::Ready(Err(_)) => {
-                    this.close_receiver.set(None);
-                    Poll::Ready(Err(IoError::other("Close operation canceled")))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            // Should never happen
-            Poll::Ready(Err(IoError::other("Close receiver missing")))
-        }
+        futures::Sink::poll_close(self, cx).map_err(io_error)
     }
 }

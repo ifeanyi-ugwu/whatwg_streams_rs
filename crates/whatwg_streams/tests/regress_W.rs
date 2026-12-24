@@ -586,3 +586,259 @@ mod abandoned {
         });
     }
 }
+
+mod accepting {
+    use super::*;
+    use futures::{AsyncWriteExt, SinkExt, StreamExt};
+    use std::{
+        cell::RefCell,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use whatwg_streams::{QueuingStrategy, WritableStreamDefaultWriter};
+
+    #[test]
+    fn send_all_respects_hwm() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let mut stream = probe.stream(1);
+            let taken = Arc::new(AtomicUsize::new(0));
+            let counter = taken.clone();
+            let mut items = futures::stream::iter(0..50).map(move |item| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, StreamError>(item)
+            });
+
+            assert!(stream.send_all(&mut items).now_or_never().is_none());
+
+            // One item is accepted and one more is held by `send_all` itself.
+            assert_eq!(taken.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn start_send_never_rejects_after_poll_ready() {
+        run(|| async {
+            let probe = Probe::default();
+            let mut stream = probe.stream(1);
+            for item in 0..500 {
+                timeout(futures::future::poll_fn(|cx| stream.poll_ready_unpin(cx)))
+                    .await
+                    .unwrap();
+                // Fills the queue between the two halves of a send, as a second handle can.
+                tokio::task::yield_now().await;
+                stream.start_send_unpin(item).unwrap();
+            }
+            timeout(SinkExt::flush(&mut stream)).await.unwrap();
+            assert_eq!(probe.calls().len(), 500);
+
+            let probe = Probe::holding_writes();
+            let mut stream = probe.stream(1);
+            assert!(
+                futures::future::poll_fn(|cx| stream.poll_ready_unpin(cx))
+                    .now_or_never()
+                    .is_some()
+            );
+            let (_locked, writer) = stream.get_writer().unwrap();
+            writer.enqueue(1).unwrap();
+            timeout(probe.started.notified()).await;
+            stream.start_send_unpin(2).unwrap();
+        });
+    }
+
+    #[test]
+    fn desired_size_drops_synchronously() {
+        run(|| async {
+            let probe = Probe::default();
+            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+
+            let write = writer.write(1);
+            assert_eq!(writer.desired_size(), Some(0));
+            assert!(writer.ready().now_or_never().is_none());
+
+            timeout(write).await.unwrap();
+            assert_eq!(writer.desired_size(), Some(1));
+        });
+    }
+
+    #[test]
+    fn enqueue_while_closing_is_rejected() {
+        run(|| async {
+            let probe = Probe::holding_close();
+            let mut stream = probe.stream(4);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let mut close = Box::pin(writer.close());
+            assert!(close.as_mut().now_or_never().is_none());
+
+            assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
+            assert_eq!(stream.start_send_unpin(2), Err(StreamError::Closing));
+
+            probe.release_close();
+            assert_eq!(timeout(close).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn poll_close_stops_accepting_writes() {
+        run(|| async {
+            let probe = Probe::holding_close();
+            let mut stream = probe.stream(4);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            assert!(SinkExt::close(&mut stream).now_or_never().is_none());
+
+            assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
+            assert!(timeout(writer.close()).await.is_err());
+
+            probe.release_close();
+            assert_eq!(timeout(SinkExt::close(&mut stream)).await, Ok(()));
+            assert_eq!(probe.calls(), ["close", "dropped"]);
+        });
+    }
+
+    #[derive(Clone, Default)]
+    struct SlowBytes {
+        received: Arc<Mutex<Vec<u8>>>,
+        fails: bool,
+    }
+
+    impl WritableSink<Vec<u8>> for SlowBytes {
+        async fn write(
+            &mut self,
+            chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if self.fails {
+                return Err("disk full".into());
+            }
+            self.received.lock().unwrap().extend(chunk);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn timed_out_write_all_then_write_all_writes_both() {
+        run(|| async {
+            let sink = SlowBytes::default();
+            let mut stream = WritableStream::builder(sink.clone()).spawn(spawn);
+
+            let limit = Duration::from_millis(5);
+            let _ = tokio::time::timeout(limit, stream.write_all(&[1; 100])).await;
+            timeout(stream.write_all(&[2; 100])).await.unwrap();
+            timeout(AsyncWriteExt::flush(&mut stream)).await.unwrap();
+
+            let expected = [[1; 100], [2; 100]].concat();
+            assert_eq!(*sink.received.lock().unwrap(), expected);
+        });
+    }
+
+    #[test]
+    fn failed_async_write_surfaces_on_flush() {
+        run(|| async {
+            let mut stream = WritableStream::builder(SlowBytes {
+                fails: true,
+                ..Default::default()
+            })
+            .spawn(spawn);
+
+            assert_eq!(timeout(stream.write(&[1; 10])).await.unwrap(), 10);
+            let error = timeout(AsyncWriteExt::flush(&mut stream))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "disk full");
+            assert!(timeout(stream.write(&[2; 10])).await.is_err());
+        });
+    }
+
+    #[test]
+    fn flush_after_cancelled_flush_covers_new_writes() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let mut stream = probe.stream(4);
+            timeout(stream.feed(1)).await.unwrap();
+            assert!(SinkExt::flush(&mut stream).now_or_never().is_none());
+            timeout(stream.feed(2)).await.unwrap();
+            timeout(probe.started.notified()).await;
+            probe.release_write();
+            timeout(probe.started.notified()).await;
+
+            let mut flush = SinkExt::flush(&mut stream);
+            assert!((&mut flush).now_or_never().is_none());
+            probe.release_write();
+            timeout(flush).await.unwrap();
+            assert_eq!(probe.calls(), ["write 1", "write 2"]);
+        });
+    }
+
+    /// Reports a larger size on every call, so a size taken twice for one chunk differs.
+    struct Growing(AtomicUsize);
+
+    impl QueuingStrategy<u32> for Growing {
+        fn size(&self, _chunk: &u32) -> usize {
+            self.0.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            10
+        }
+    }
+
+    #[test]
+    fn growing_size_does_not_underflow() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let stream = WritableStream::builder(ProbeSink(probe.clone()))
+                .strategy(Growing(AtomicUsize::new(0)))
+                .spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let (first, second, third) = (writer.write(1), writer.write(2), writer.write(3));
+            tokio::task::yield_now().await;
+            assert_eq!(writer.desired_size(), Some(10 - (1 + 2 + 3)));
+
+            probe.release_write();
+            timeout(first).await.unwrap();
+            assert_eq!(writer.desired_size(), Some(10 - (2 + 3)));
+            probe.release_write();
+            timeout(second).await.unwrap();
+            probe.release_write();
+            timeout(third).await.unwrap();
+            assert_eq!(writer.desired_size(), Some(10));
+        });
+    }
+
+    thread_local! {
+        static REENTRANT_WRITER: RefCell<Option<WritableStreamDefaultWriter<u32, ProbeSink>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Enqueues a chunk of its own the first time it is asked for a size.
+    struct Reentrant;
+
+    impl QueuingStrategy<u32> for Reentrant {
+        fn size(&self, _chunk: &u32) -> usize {
+            if let Some(writer) = REENTRANT_WRITER.take() {
+                writer.enqueue(1).unwrap();
+            }
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            4
+        }
+    }
+
+    #[test]
+    fn size_can_write_to_its_own_stream() {
+        run(|| async {
+            let probe = Probe::default();
+            let stream = WritableStream::builder(ProbeSink(probe.clone()))
+                .strategy(Reentrant)
+                .spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            REENTRANT_WRITER.set(Some(writer.clone()));
+
+            timeout(writer.write(2)).await.unwrap();
+            assert_eq!(probe.calls(), ["write 1", "write 2"]);
+        });
+    }
+}
