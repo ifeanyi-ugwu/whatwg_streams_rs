@@ -229,8 +229,11 @@ reported `ready`. The remaining tests overlap the covered backpressure behaviour
 Forward close/error propagation, the prevent-option variants, and rejected
 close/abort propagation are covered by the existing piping suite. The added tests
 cover the one behaviour those did not: shutdown must wait for an in-flight write to
-drain before closing (close-forward) or aborting (error-forward) the destination —
-the pipe's `ready()` gate enforces this.
+drain before closing (close-forward) or aborting (error-forward) the destination. The pipe
+keeps every write it starts and waits for them all before it acts, and also when
+`prevent_close` or `prevent_abort` leaves it nothing to do (`prevent_close_waits_for_writes`,
+`prevent_abort_waits_for_writes` and `source_error_aborts_only_after_queued_writes` in
+`regress_c.rs`).
 
 The close-forward tail case is also pinned: when the source has already closed and the pipe is
 flushing pending writes before closing the destination, an in-flight write that *rejects* mid-
@@ -450,7 +453,7 @@ listed here with their disposition so nothing is silently missing.
 
 ### Known behavioural divergences
 
-No `#[ignore]`d tests remain. Four accepted divergences stand (below, "Accepted divergences"); the
+No `#[ignore]`d tests remain. The accepted divergences are listed below ("Accepted divergences"); the
 rest of this section lists items that were divergent and are now fixed.
 
 #### Accepted divergences (deliberate, documented)
@@ -475,6 +478,8 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **`respond()` succeeds after an `enqueue()` on the same request** (the spec invalidates the
   `byobRequest`, and `respond()` throws). The source keeps the buffer, and the enqueued bytes follow
   the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
+- **`piping` with `preventClose` rejects when a write fails after the source has closed.** The spec
+  fulfils. Pinned by `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came

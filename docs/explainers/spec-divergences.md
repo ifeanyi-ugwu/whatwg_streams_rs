@@ -2,7 +2,7 @@
 
 This library reproduces the spec's **behaviour**, not JavaScript's **idioms** — that
 distinction, and the long list of idiom-only WPT tests skipped because of it, lives in
-[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In four places it goes
+[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In the places below it goes
 further and *deliberately* differs from a literal reading of the spec, because there the spec's own
 behaviour is either **worse for users** or **unreachable** through a Rust API. Each is a considered
 choice, pinned by a test. The ledger carries a one-line conformance entry for each; the reasoning
@@ -150,3 +150,20 @@ that read up, and every read behind it, until it responds or drops the request.
 
 **Verdict:** no byte is lost or reordered, and the call that throws in the spec succeeds here. Pinned
 by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
+
+## 5. Piping: `prevent_close` does not hide a write that failed
+
+With `prevent_close`, a pipe whose source has closed waits for the writes still in progress and then
+returns. **What if one of those writes fails?**
+
+| | pipe result |
+| --- | --- |
+| Spec | fulfils. The shutdown began without an error when the source closed, and later errors do not change it |
+| This impl | rejects with the write's error |
+
+The spec's result depends on timing. If the write fails a moment before the source closes, the pipe
+rejects. If it fails a moment after, the pipe fulfils although the chunk was lost. Without
+`prevent_close` both cases reject, because closing the failed destination rejects.
+
+**Verdict:** `Ok` from `pipe_to` means that the destination took every chunk. Pinned by
+`prevent_close_reports_a_write_that_fails_after_the_source_closed`.

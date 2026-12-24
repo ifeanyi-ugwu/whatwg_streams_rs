@@ -5,7 +5,11 @@ use super::{
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
-use futures::future::{Either, select};
+use futures::{
+    FutureExt, StreamExt,
+    future::{Either, join, select},
+    stream::FuturesUnordered,
+};
 use std::{future::Future, pin::pin};
 
 /// Why a pipe stopped moving chunks.
@@ -39,8 +43,12 @@ where
         let (_, writer) = destination.get_writer()?;
         let (_stream, reader) = self.get_reader()?;
 
+        let mut writes = FuturesUnordered::new();
         let transfer = async {
             loop {
+                // A failed write also errors the destination, which is checked next.
+                while let Some(Some(_)) = writes.next().now_or_never() {}
+
                 if let Err(err) = writer.ready().await {
                     return End::DestinationErrored(err);
                 }
@@ -54,8 +62,8 @@ where
                     Either::Right((Ok(None), _)) => return End::SourceClosed,
                     Either::Right((Err(err), _)) => return End::SourceErrored(err),
                 };
-                // Not awaited: the spec fills the destination's queue ahead of the sink.
-                drop(writer.write(chunk));
+                // Not awaited yet: the spec fills the destination's queue ahead of the sink.
+                writes.push(writer.write(chunk));
             }
         };
 
@@ -70,6 +78,13 @@ where
             None => transfer.await,
         };
 
+        let writes_settled = async {
+            let mut outcome = Ok(());
+            while let Some(result) = writes.next().await {
+                outcome = outcome.and(result);
+            }
+            outcome
+        };
         let cancel_source = |reason| async {
             if options.prevent_cancel {
                 return Ok(());
@@ -87,33 +102,46 @@ where
         // what the pipe reports.
         match end {
             End::SourceClosed => {
+                let written = writes_settled.await;
                 if options.prevent_close {
-                    return Ok(());
+                    return written;
                 }
                 writer.close().await
             }
             End::SourceErrored(err) => {
+                let _ = writes_settled.await;
                 abort_destination(Some(err.to_string())).await?;
                 Err(err)
             }
             End::DestinationClosed => {
                 let reason = "cannot pipe to a closed writable stream";
-                cancel_source(Some(reason.to_string())).await?;
+                let cancel = cancel_source(Some(reason.to_string()));
+                join(cancel, writes_settled).await.0?;
                 Err(reason.into())
             }
             End::DestinationErrored(err) => {
-                cancel_source(Some(err.to_string())).await?;
+                let cancel = cancel_source(Some(err.to_string()));
+                join(cancel, writes_settled).await.0?;
                 Err(err)
             }
             End::Signalled(reason) => {
                 let cancelled = cancel_source(reason.clone()).await;
                 let aborted = abort_destination(reason.clone()).await;
+                let _ = writes_settled.await;
                 aborted.and(cancelled)?;
                 Err(StreamError::Aborted(reason))
             }
         }
     }
 
+    /// Moves every chunk into `destination`, then closes it.
+    ///
+    /// If the source fails, the destination is aborted. If the destination fails or is closed by
+    /// someone else, the source is cancelled. Either way the pipe returns the error.
+    /// [`StreamPipeOptions`] can turn off each of these effects on the other end.
+    ///
+    /// The pipe returns only when the destination has settled every chunk it was given. With
+    /// `prevent_close`, a chunk that could not be written is still reported as an error.
     pub async fn pipe_to<Sink>(
         self,
         destination: &WritableStream<T, Sink>,

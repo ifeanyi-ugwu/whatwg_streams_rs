@@ -1586,9 +1586,8 @@ impl WritableSink<u32> for OrderRecordingSink {
 
 // "Closing must be propagated forward: shutdown must not occur until the final
 //  write completes"
-// The source closes while a write is still in-flight. The pipe gates each read on
-// writer.ready(), which stays pending until the in-flight write drains, so close()
-// cannot reach the destination before the write finishes.
+// The source closes while a write is still in-flight. The pipe waits for the writes it has
+// started before it closes the destination.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn pipe_to_close_waits_for_in_flight_write() {
