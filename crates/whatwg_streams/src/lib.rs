@@ -7,20 +7,26 @@
 //! - **`send` (default)**: Multi-threaded streams using `Arc` (requires `Send + Sync`)
 //! - **`local`**: Single-threaded streams using `Rc` (no `Send + Sync` required)
 //!
+//! ## Spawning
+//!
+//! Each stream is driven by a task, which `spawn` hands to a function of your
+//! choice. The function's return value is dropped: a handle that cancels its task
+//! on drop, such as `smol::Task`, has to be detached.
+//!
 //! ## Examples
 //!
 //! ### Multi-threaded (default)
 //!
 //! ```toml
 //! [dependencies]
-//! whatwg_streams = "0.1"
+//! whatwg_streams = "0.1.0-alpha.11"
 //! ```
 //!
 //! ### Single-threaded (WASM or LocalSet)
 //!
 //! ```toml
 //! [dependencies]
-//! whatwg_streams = { version = "0.1", default-features = false, features = ["local"] }
+//! whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
 //! ```
 
 // Ensure mutual exclusion of features
@@ -53,3 +59,7 @@ pub use streams::*;
 // the crate lets downstream code name those types without taking a separate,
 // version-matched dependency on `bytes`.
 pub use bytes::{self, Bytes, BytesMut};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
