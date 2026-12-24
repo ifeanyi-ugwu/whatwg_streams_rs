@@ -12,7 +12,7 @@ pub use self::{
 use self::controller::ControllerMsg;
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::shared::{StreamResult, WakerSet};
+use super::shared::{StreamResult, WakerSet, WakerSlot};
 use super::{Locked, Unlocked};
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -88,20 +88,20 @@ impl<T> Shared<T> {
     }
 
     /// What `writer.ready()` reports: a stream that is closing has nothing left to wait for.
-    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        poll_registered(&self.ready_wakers, cx, || self.readiness())
+    fn poll_ready(&self, waiter: &WakerSlot, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(waiter, cx, || self.readiness())
     }
 
     /// Waits until a write can be accepted, and fails once none ever will be.
-    fn poll_accepting(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        poll_registered(&self.ready_wakers, cx, || {
+    fn poll_accepting(&self, waiter: &WakerSlot, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(waiter, cx, || {
             let rejection = self.status.lock().write_rejection();
             rejection.map_or_else(|| self.readiness(), |error| Poll::Ready(Err(error)))
         })
     }
 
-    fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        poll_registered(&self.closed_wakers, cx, || match self.state() {
+    fn poll_closed(&self, waiter: &WakerSlot, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        poll_registered(waiter, cx, || match self.state() {
             StreamState::Errored(error) => Poll::Ready(Err(error)),
             StreamState::Closed => Poll::Ready(Ok(())),
             StreamState::Writable => Poll::Pending,
@@ -187,14 +187,14 @@ impl<T> Shared<T> {
 /// Checks again after registering, because the change being waited for may have come, and woken
 /// everyone, between the first check and the registration.
 fn poll_registered(
-    wakers: &WakerSet,
+    waiter: &WakerSlot,
     cx: &mut Context<'_>,
     check: impl Fn() -> Poll<StreamResult<()>>,
 ) -> Poll<StreamResult<()>> {
     if let Poll::Ready(result) = check() {
         return Poll::Ready(result);
     }
-    wakers.register(cx.waker());
+    waiter.register(cx.waker());
     check()
 }
 
@@ -238,6 +238,8 @@ pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
     _state: PhantomData<S>,
     flush_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
     close_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
+    /// Where this handle waits as a `Sink` or an `AsyncWrite`.
+    ready_waiter: WakerSlot,
     pub(crate) controller: SharedPtr<WritableStreamDefaultController>,
 }
 
@@ -335,6 +337,7 @@ where
             _state: PhantomData::<Locked>,
             flush_receiver: None,
             close_receiver: None,
+            ready_waiter: self.shared.ready_wakers.slot(),
             controller: self.controller.clone(),
         };
 
@@ -367,6 +370,7 @@ where
             ctrl_rx,
         ));
 
+        let ready_waiter = shared.ready_wakers.slot();
         let stream = Self {
             command_tx,
             shared,
@@ -375,6 +379,7 @@ where
             _state: PhantomData,
             flush_receiver: None,
             close_receiver: None,
+            ready_waiter,
             controller: controller.into(),
         };
 
@@ -392,6 +397,7 @@ impl<T: MaybeSend + 'static, Sink> Clone for WritableStream<T, Sink, Locked> {
             _state: PhantomData,
             flush_receiver: None,
             close_receiver: None,
+            ready_waiter: self.shared.ready_wakers.slot(),
             controller: self.controller.clone(),
         }
     }

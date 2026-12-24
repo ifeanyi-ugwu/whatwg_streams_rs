@@ -1,37 +1,85 @@
 use crate::platform::SharedPtr;
 use futures::future::poll_fn;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
 
 pub type StreamResult<T> = Result<T, super::error::StreamError>;
 
-/// A lightweight, thread-safe set storing multiple wakers.
-/// It ensures wakers are stored without duplicates (based on `will_wake`).
+/// The wakers of everyone waiting for the same change.
+///
+/// No waker is woken or dropped while the set is locked: either can run the waiting task, or its
+/// destructor, on the spot, and that may come back to this set.
 #[derive(Clone, Default)]
-pub struct WakerSet(SharedPtr<parking_lot::Mutex<Vec<Waker>>>);
+pub struct WakerSet(SharedPtr<parking_lot::Mutex<Wakers>>);
+
+#[derive(Default)]
+struct Wakers {
+    next_key: u64,
+    by_key: BTreeMap<u64, Waker>,
+}
+
+impl Wakers {
+    fn new_key(&mut self) -> u64 {
+        let key = self.next_key;
+        self.next_key += 1;
+        key
+    }
+}
 
 impl WakerSet {
     /// Creates a new, empty `WakerSet`.
     pub fn new() -> Self {
-        WakerSet(SharedPtr::new(parking_lot::Mutex::new(Vec::new())))
+        Self::default()
     }
 
-    /// Adds a waker to the set.
+    /// A place in the set for one waiter. Whoever may stop waiting before the change comes needs
+    /// one, since [`register`](Self::register) keeps a waker until then.
+    pub fn slot(&self) -> WakerSlot {
+        WakerSlot {
+            key: self.0.lock().new_key(),
+            set: self.clone(),
+        }
+    }
+
+    /// Adds a waker to the set, where it stays until the next [`wake_all`](Self::wake_all).
     /// If a waker that would wake the same task is already present, it does not add a duplicate.
     pub fn register(&self, waker: &Waker) {
         let mut wakers = self.0.lock();
-        if !wakers.iter().any(|w| w.will_wake(waker)) {
-            wakers.push(waker.clone());
+        if !wakers.by_key.values().any(|w| w.will_wake(waker)) {
+            let key = wakers.new_key();
+            wakers.by_key.insert(key, waker.clone());
         }
     }
 
     /// Wake all registered wakers and clear the set.
     pub fn wake_all(&self) {
-        let mut wakers = self.0.lock();
-        for waker in wakers.drain(..) {
+        let wakers = std::mem::take(&mut self.0.lock().by_key);
+        for waker in wakers.into_values() {
             waker.wake();
         }
+    }
+}
+
+/// One waiter's place in a [`WakerSet`]. Dropping it takes the waiter's waker out of the set.
+pub struct WakerSlot {
+    set: WakerSet,
+    key: u64,
+}
+
+impl WakerSlot {
+    /// Puts a waker in the slot, in place of the one registered there before.
+    pub fn register(&self, waker: &Waker) {
+        let waker = waker.clone();
+        // Bound to a name so that the old waker drops after the lock is released.
+        let _replaced = self.set.0.lock().by_key.insert(self.key, waker);
+    }
+}
+
+impl Drop for WakerSlot {
+    fn drop(&mut self) {
+        let _removed = self.set.0.lock().by_key.remove(&self.key);
     }
 }
 
@@ -78,11 +126,12 @@ impl AbortSignal {
     /// already has been).
     pub fn aborted_future(&self) -> impl Future<Output = ()> + 'static {
         let inner = self.inner.clone();
+        let waiter = inner.wakers.slot();
         poll_fn(move |cx| {
             if inner.aborted.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            inner.wakers.register(cx.waker());
+            waiter.register(cx.waker());
             // Re-check after registering: an abort between the first load and
             // registration would otherwise leave this waker un-woken.
             if inner.aborted.load(Ordering::Acquire) {

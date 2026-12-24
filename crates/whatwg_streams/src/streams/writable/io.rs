@@ -16,7 +16,7 @@ where
 {
     type Error = StreamError;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.shared.poll_accepting(cx)
+        self.shared.poll_accepting(&self.ready_waiter, cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
@@ -100,7 +100,7 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        ready!(self.shared.poll_accepting(cx)).map_err(io_error)?;
+        ready!(self.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
         self.submit_write(T::from(buf), None).map_err(io_error)?;
         // A flush left unfinished does not cover these bytes, so the next one starts over.
         *self.project().flush_receiver = None;

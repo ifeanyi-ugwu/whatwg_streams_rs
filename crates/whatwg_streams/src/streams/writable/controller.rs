@@ -114,13 +114,13 @@ impl WritableStreamDefaultController {
     /// }
     /// ```
     pub fn abort_future(&self) -> impl Future<Output = ()> + use<> {
-        let wakers = self.abort_wakers.clone();
+        let waiter = self.abort_wakers.slot();
         let flag = self.abort_requested.clone();
         poll_fn(move |cx| {
             if flag.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            wakers.register(cx.waker());
+            waiter.register(cx.waker());
             // The abort may have fired between the check and the registration.
             if flag.load(Ordering::Acquire) {
                 Poll::Ready(())

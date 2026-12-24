@@ -3,13 +3,13 @@
 
 mod support;
 
-use futures::FutureExt;
+use futures::{FutureExt, channel::oneshot};
 use std::sync::{Arc, Mutex};
 use support::{run, spawn, timeout};
 use tokio::sync::Notify;
 use whatwg_streams::{
     CountQueuingStrategy, StreamError, StreamResult, WritableSink, WritableStream,
-    WritableStreamDefaultController,
+    WritableStreamDefaultController, WritableStreamDefaultWriter,
 };
 
 /// Records the calls it receives. A test can hold a call open, fail it, or have a write error
@@ -110,9 +110,44 @@ fn message<T: std::fmt::Debug>(result: Result<T, StreamError>) -> String {
     result.expect_err("expected an error").to_string()
 }
 
+/// Hands its controller to the test, and does nothing else.
+struct Capture(Option<oneshot::Sender<WritableStreamDefaultController>>);
+
+impl WritableSink<u32> for Capture {
+    async fn start(
+        &mut self,
+        controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        let _ = self.0.take().unwrap().send(controller.clone());
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
+}
+
+async fn idle_stream(
+    high_water_mark: usize,
+) -> (
+    WritableStreamDefaultWriter<u32, Capture>,
+    WritableStreamDefaultController,
+) {
+    let (captured, controller) = oneshot::channel();
+    let stream = WritableStream::builder(Capture(Some(captured)))
+        .strategy(CountQueuingStrategy::new(high_water_mark))
+        .spawn(spawn);
+    let (_locked, writer) = stream.get_writer().unwrap();
+    (writer, timeout(controller).await.unwrap())
+}
+
 mod ending {
     use super::*;
-    use futures::{channel::oneshot, future::join_all};
+    use futures::future::join_all;
 
     #[test]
     fn abort_rejects_queued_close() {
@@ -412,27 +447,7 @@ mod ending {
     #[test]
     fn earlier_abort_beats_controller_error() {
         run(|| async {
-            struct Capture(Option<oneshot::Sender<WritableStreamDefaultController>>);
-            impl WritableSink<u32> for Capture {
-                async fn start(
-                    &mut self,
-                    controller: &mut WritableStreamDefaultController,
-                ) -> StreamResult<()> {
-                    let _ = self.0.take().unwrap().send(controller.clone());
-                    Ok(())
-                }
-                async fn write(
-                    &mut self,
-                    _chunk: u32,
-                    _controller: &mut WritableStreamDefaultController,
-                ) -> StreamResult<()> {
-                    Ok(())
-                }
-            }
-            let (captured, controller) = oneshot::channel();
-            let stream = WritableStream::builder(Capture(Some(captured))).spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
-            let controller = timeout(controller).await.unwrap();
+            let (writer, controller) = idle_stream(1).await;
 
             let mut abort = Box::pin(writer.abort(Some("first".into())));
             assert!(abort.as_mut().now_or_never().is_none());
@@ -609,7 +624,7 @@ mod accepting {
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    use whatwg_streams::{QueuingStrategy, WritableStreamDefaultWriter};
+    use whatwg_streams::QueuingStrategy;
 
     #[test]
     fn send_all_respects_hwm() {
@@ -989,4 +1004,109 @@ fn async_write_keeps_error_kind() {
         let error = result.expect_err("the sink failed");
         assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     });
+}
+
+mod waking {
+    use super::*;
+    use futures::{SinkExt, future::LocalBoxFuture};
+    use std::{
+        cell::RefCell,
+        future::Future,
+        task::{Context, Wake, Waker},
+    };
+    use whatwg_streams::AbortController;
+
+    struct Idle;
+
+    #[allow(
+        clippy::manual_noop_waker,
+        reason = "`Waker::noop()` has no count of its copies"
+    )]
+    impl Wake for Idle {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    /// Polls a future once, drops it, and reports how many copies of its waker are left.
+    fn wakers_left_by(future: impl Future) -> usize {
+        let idle = Arc::new(Idle);
+        {
+            let waker = Waker::from(idle.clone());
+            let mut future = Box::pin(future);
+            let poll = future.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(poll.is_pending());
+        }
+        Arc::strong_count(&idle) - 1
+    }
+
+    #[test]
+    fn dropped_waits_leave_no_wakers() {
+        run(|| async {
+            let (writer, controller) = idle_stream(0).await;
+            let left = [
+                ("closed", wakers_left_by(writer.closed())),
+                ("ready", wakers_left_by(writer.ready())),
+                ("abort_future", wakers_left_by(controller.abort_future())),
+                (
+                    "with_abort",
+                    wakers_left_by(controller.with_abort(std::future::pending::<()>())),
+                ),
+            ];
+            assert_eq!(left.map(|(_, count)| count), [0; 4], "{left:?}");
+
+            let signal = AbortController::new().signal();
+            assert_eq!(wakers_left_by(signal.aborted_future()), 0);
+
+            let mut stream = WritableStream::builder(ProbeSink(Probe::default()))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            assert_eq!(wakers_left_by(async move { stream.send(1).await }), 0);
+        });
+    }
+
+    thread_local! {
+        static INLINE_TASK: RefCell<Option<LocalBoxFuture<'static, ()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Polls its task inside `wake()`, as an executor may.
+    struct Inline;
+
+    impl Wake for Inline {
+        fn wake(self: Arc<Self>) {
+            if let Some(mut task) = INLINE_TASK.take() {
+                let waker = Waker::from(self);
+                if task
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+                {
+                    INLINE_TASK.set(Some(task));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waking_may_poll_inline() {
+        run(|| async {
+            let probe = Probe::default();
+            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let producer = writer.clone();
+            INLINE_TASK.set(Some(Box::pin(async move {
+                for chunk in 0..3 {
+                    producer.ready().await.unwrap();
+                    producer.enqueue(chunk).unwrap();
+                }
+            })));
+            Arc::new(Inline).wake();
+
+            timeout(async {
+                while probe.calls().len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(probe.calls(), ["write 0", "write 1", "write 2"]);
+        });
+    }
 }

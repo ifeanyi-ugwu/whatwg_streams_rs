@@ -222,7 +222,8 @@ where
     /// first, it resolves with [`StreamError::TaskDropped`] once the stream's task ends.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let shared = SharedPtr::clone(&self.stream.shared);
-        poll_fn(move |cx| shared.poll_ready(cx))
+        let waiter = shared.ready_wakers.slot();
+        poll_fn(move |cx| shared.poll_ready(&waiter, cx))
     }
 
     /// Waits until the stream has closed, or reports the error that ended it.
@@ -230,7 +231,8 @@ where
     /// The future does not keep the stream or the writer lock, as with [`ready()`](Self::ready).
     pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let shared = SharedPtr::clone(&self.stream.shared);
-        poll_fn(move |cx| shared.poll_closed(cx))
+        let waiter = shared.closed_wakers.slot();
+        poll_fn(move |cx| shared.poll_closed(&waiter, cx))
     }
 }
 
