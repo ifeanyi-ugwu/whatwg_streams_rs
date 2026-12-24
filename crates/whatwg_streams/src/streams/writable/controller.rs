@@ -1,11 +1,9 @@
 use super::Completion;
 use crate::platform::SharedPtr;
 use crate::streams::error::StreamError;
-use crate::streams::shared::StreamResult;
-use futures::FutureExt;
+use crate::streams::shared::{StreamResult, WakerSet};
 use futures::channel::mpsc::UnboundedSender;
-use futures::future::poll_fn;
-use futures::task::AtomicWaker;
+use futures::future::{Either, poll_fn, select};
 use parking_lot::RwLock;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +22,7 @@ pub struct WritableStreamDefaultController {
     tx: UnboundedSender<ControllerMsg>,
     abort_requested: SharedPtr<AtomicBool>,
     abort_reason: SharedPtr<RwLock<Option<String>>>,
-    abort_waker: SharedPtr<AtomicWaker>,
+    abort_wakers: WakerSet,
 }
 
 impl WritableStreamDefaultController {
@@ -33,7 +31,7 @@ impl WritableStreamDefaultController {
             tx: sender,
             abort_requested: SharedPtr::new(AtomicBool::new(false)),
             abort_reason: SharedPtr::new(RwLock::new(None)),
-            abort_waker: SharedPtr::new(AtomicWaker::new()),
+            abort_wakers: WakerSet::new(),
         }
     }
 
@@ -83,44 +81,50 @@ impl WritableStreamDefaultController {
         }
         *self.abort_reason.write() = reason;
         self.abort_requested.store(true, Ordering::Release);
-        self.abort_waker.wake();
+        self.abort_wakers.wake_all();
     }
 
     /// Returns a future that resolves once the stream is aborted.
     ///
     /// # Usage
     ///
-    /// Sink implementors should `select!` or `tokio::select!` on this future
-    /// alongside their actual write work, so they can stop promptly if
-    /// the stream aborts:
+    /// Sink implementors should `select!` on this future alongside their actual write work,
+    /// so they can stop promptly if the stream aborts. It does not borrow the controller, so
+    /// it can move into a spawned task.
     ///
-    /// ```ignore
-    /// async fn write(
-    ///     &mut self,
-    ///     chunk: Vec<u8>,
-    ///     controller: &mut WritableStreamDefaultController,
-    /// ) -> StreamResult<()> {
-    ///     tokio::select! {
-    ///         _ = controller.abort_future() => {
-    ///             Err(StreamError::Aborted(None))
-    ///         }
-    ///         _ = async {
-    ///             // do actual I/O
-    ///         } => {
-    ///             Ok(())
+    /// ```
+    /// # use whatwg_streams::{StreamError, StreamResult, WritableSink, WritableStreamDefaultController};
+    /// # struct FileSink;
+    /// # impl FileSink {
+    /// #     async fn save(&mut self, _chunk: Vec<u8>) -> StreamResult<()> { Ok(()) }
+    /// # }
+    /// impl WritableSink<Vec<u8>> for FileSink {
+    ///     async fn write(
+    ///         &mut self,
+    ///         chunk: Vec<u8>,
+    ///         controller: &mut WritableStreamDefaultController,
+    ///     ) -> StreamResult<()> {
+    ///         tokio::select! {
+    ///             _ = controller.abort_future() => {
+    ///                 Err(StreamError::Aborted(controller.abort_reason()))
+    ///             }
+    ///             saved = self.save(chunk) => saved,
     ///         }
     ///     }
     /// }
     /// ```
-    pub fn abort_future(&self) -> impl std::future::Future<Output = ()> {
-        let waker = self.abort_waker.clone();
+    pub fn abort_future(&self) -> impl Future<Output = ()> + use<> {
+        let wakers = self.abort_wakers.clone();
         let flag = self.abort_requested.clone();
         poll_fn(move |cx| {
             if flag.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            wakers.register(cx.waker());
+            // The abort may have fired between the check and the registration.
+            if flag.load(Ordering::Acquire) {
                 Poll::Ready(())
             } else {
-                // register waker so it will be woken when request_abort() calls wake()
-                waker.register(cx.waker());
                 Poll::Pending
             }
         })
@@ -128,38 +132,43 @@ impl WritableStreamDefaultController {
 
     /// Races a future against the abort signal.
     ///
-    /// If the abort fires first, returns `Err(StreamError::Aborted)`.
-    /// Otherwise, returns the result of the future wrapped in `Ok`.
+    /// If the abort fires first, drops the future and returns [`StreamError::Aborted`] with
+    /// the abort's reason. Otherwise, returns the result of the future wrapped in `Ok`.
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// async fn write(
-    ///     &mut self,
-    ///     chunk: Vec<u8>,
-    ///     controller: &mut WritableStreamDefaultController,
-    /// ) -> StreamResult<()> {
-    ///     controller.with_abort(async move {
-    ///         // simulate slow write
-    ///         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    ///         Ok::<_, StreamError>(())
-    ///     }).await
+    /// ```
+    /// # use whatwg_streams::{StreamResult, WritableSink, WritableStreamDefaultController};
+    /// # struct FileSink;
+    /// # impl FileSink {
+    /// #     async fn save(&mut self, _chunk: Vec<u8>) -> StreamResult<()> { Ok(()) }
+    /// # }
+    /// impl WritableSink<Vec<u8>> for FileSink {
+    ///     async fn write(
+    ///         &mut self,
+    ///         chunk: Vec<u8>,
+    ///         controller: &mut WritableStreamDefaultController,
+    ///     ) -> StreamResult<()> {
+    ///         // The first `?` returns the abort, and the inner result is the save's own.
+    ///         controller.with_abort(self.save(chunk)).await?
+    ///     }
     /// }
     /// ```
-    pub fn with_abort<F, T>(&self, fut: F) -> impl Future<Output = Result<T, StreamError>>
+    pub fn with_abort<F, T>(
+        &self,
+        fut: F,
+    ) -> impl Future<Output = Result<T, StreamError>> + use<F, T>
     where
-        F: Future<Output = T> + 'static,
-        T: 'static,
+        F: Future<Output = T>,
     {
-        let abort_fut = self.abort_future();
-
-        // Box::pin makes it Unpin
-        let fut = Box::pin(fut);
-        let abort_fut = Box::pin(abort_fut);
-
-        futures::future::select(fut, abort_fut).map(|either| match either {
-            futures::future::Either::Left((value, _)) => Ok(value),
-            futures::future::Either::Right((_unit, _)) => Err(StreamError::Aborted(None)),
-        })
+        let abort = self.abort_future();
+        let controller = self.clone();
+        async move {
+            futures::pin_mut!(fut, abort);
+            match select(fut, abort).await {
+                Either::Left((value, _)) => Ok(value),
+                Either::Right(((), _)) => Err(StreamError::Aborted(controller.abort_reason())),
+            }
+        }
     }
 }

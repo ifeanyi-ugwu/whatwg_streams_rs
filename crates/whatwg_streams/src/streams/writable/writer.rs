@@ -64,7 +64,7 @@ where
     ///
     /// ```ignore
     /// // Await ready before writing to avoid queue buildup:
-    /// writer.stream.ready().await?;
+    /// writer.ready().await?;
     /// writer.write(chunk).await?;
     /// ```
     ///
@@ -73,7 +73,7 @@ where
     /// unbounded queue growth.
     ///
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
-    pub fn write(&self, chunk: T) -> impl std::future::Future<Output = StreamResult<()>> {
+    pub fn write(&self, chunk: T) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let (tx, rx) = oneshot::channel();
         let accepted = self.stream.submit_write(chunk, Some(tx));
 
@@ -220,7 +220,7 @@ where
     ///
     /// The future does not keep the stream or the writer lock: if every handle is dropped
     /// first, it resolves with [`StreamError::TaskDropped`] once the stream's task ends.
-    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> {
+    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let shared = SharedPtr::clone(&self.stream.shared);
         poll_fn(move |cx| shared.poll_ready(cx))
     }
@@ -228,7 +228,7 @@ where
     /// Waits until the stream has closed, or reports the error that ended it.
     ///
     /// The future does not keep the stream or the writer lock, as with [`ready()`](Self::ready).
-    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> {
+    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
         let shared = SharedPtr::clone(&self.stream.shared);
         poll_fn(move |cx| shared.poll_closed(cx))
     }

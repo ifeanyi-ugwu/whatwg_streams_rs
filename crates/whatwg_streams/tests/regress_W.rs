@@ -585,6 +585,20 @@ mod abandoned {
             );
         });
     }
+
+    #[test]
+    fn closed_does_not_keep_an_abandoned_stream_alive() {
+        run(|| async {
+            let probe = Probe::default();
+            let stream = probe.stream(1);
+            let (locked, writer) = stream.get_writer().unwrap();
+            let closed = writer.closed();
+            drop((writer, locked, stream));
+
+            assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
+            assert_eq!(probe.calls(), ["dropped"]);
+        });
+    }
 }
 
 mod accepting {
@@ -839,6 +853,113 @@ mod accepting {
 
             timeout(writer.write(2)).await.unwrap();
             assert_eq!(probe.calls(), ["write 1", "write 2"]);
+        });
+    }
+}
+
+mod controller_futures {
+    use super::*;
+
+    #[test]
+    fn writer_futures_are_spawnable() {
+        run(|| async {
+            let probe = Probe::holding_writes();
+            let (locked, writer) = probe.stream(1).get_writer().unwrap();
+            let write = spawn(writer.write(1));
+            let ready = spawn(writer.ready());
+            let closed = spawn(writer.closed());
+            drop((writer, locked));
+            probe.release_write();
+
+            assert_eq!(timeout(write).await.unwrap(), Ok(()));
+            assert_eq!(timeout(ready).await.unwrap(), Ok(()));
+            assert_eq!(
+                timeout(closed).await.unwrap(),
+                Err(StreamError::TaskDropped)
+            );
+        });
+    }
+
+    /// Writes into its own buffer from inside `with_abort`, then hangs.
+    struct Buffering {
+        buffer: Vec<u32>,
+        entered: Arc<Notify>,
+    }
+
+    impl WritableSink<u32> for Buffering {
+        async fn write(
+            &mut self,
+            chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            controller
+                .with_abort(async {
+                    self.buffer.push(chunk);
+                    self.entered.notify_one();
+                    std::future::pending().await
+                })
+                .await
+        }
+    }
+
+    #[test]
+    fn with_abort_borrows_sink_and_returns_reason() {
+        run(|| async {
+            let entered = Arc::new(Notify::new());
+            let stream = WritableStream::builder(Buffering {
+                buffer: Vec::new(),
+                entered: entered.clone(),
+            })
+            .spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let write = writer.write(1);
+            timeout(entered.notified()).await;
+
+            timeout(writer.abort(Some("stop".into()))).await.unwrap();
+            assert_eq!(
+                timeout(write).await,
+                Err(StreamError::Aborted(Some("stop".into())))
+            );
+        });
+    }
+
+    /// Waits for the abort signal from several tasks at once.
+    struct Watching(Arc<Notify>);
+
+    impl WritableSink<u32> for Watching {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            let (woken_tx, mut woken) = tokio::sync::mpsc::unbounded_channel();
+            for _ in 0..3 {
+                let (controller, woken_tx) = (controller.clone(), woken_tx.clone());
+                spawn(async move {
+                    controller.abort_future().await;
+                    let _ = woken_tx.send(());
+                });
+            }
+            tokio::task::yield_now().await;
+            self.0.notify_one();
+            for _ in 0..3 {
+                woken.recv().await.unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn all_abort_futures_wake() {
+        run(|| async {
+            let entered = Arc::new(Notify::new());
+            let stream = WritableStream::builder(Watching(entered.clone())).spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            let write = writer.write(1);
+            timeout(entered.notified()).await;
+
+            timeout(writer.abort(None)).await.unwrap();
+            assert_eq!(timeout(write).await, Ok(()));
         });
     }
 }
