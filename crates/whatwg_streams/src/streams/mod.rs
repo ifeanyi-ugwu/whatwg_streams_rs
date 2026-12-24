@@ -15,6 +15,7 @@ pub use readable::{
     PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,
     ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
     ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder, TeeConfig,
+    TryAsyncStreamSource,
 };
 pub use shared::{AbortController, AbortSignal, StreamResult};
 pub use transform::{

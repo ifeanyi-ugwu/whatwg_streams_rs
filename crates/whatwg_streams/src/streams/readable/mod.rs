@@ -7,7 +7,7 @@ mod task;
 mod tee;
 
 pub use self::{
-    builder::ReadableStreamBuilder,
+    builder::{ReadableStreamBuilder, TryAsyncStreamSource},
     byte::{ByobRequest, ReadableByteStreamController, ReadableStreamBYOBReader},
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},

@@ -62,6 +62,37 @@ impl From<std::io::Error> for StreamError {
     }
 }
 
+/// Keeps the [`ErrorKind`](std::io::ErrorKind) of a wrapped `io::Error`; every other
+/// `StreamError` becomes [`ErrorKind::Other`](std::io::ErrorKind::Other).
+///
+/// `Interrupted` and `WouldBlock` become `Other`: a stream stays errored, so a caller
+/// that retries on either would never stop.
+///
+/// Under `send` the result holds the `StreamError`, and its `source()` is the wrapped
+/// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
+/// only the kind and the message are kept.
+impl From<StreamError> for std::io::Error {
+    fn from(e: StreamError) -> Self {
+        let kind = match &e {
+            StreamError::Other(inner) => inner
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+            _ => std::io::ErrorKind::Other,
+        };
+        let kind = match kind {
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
+                std::io::ErrorKind::Other
+            }
+            kind => kind,
+        };
+        #[cfg(feature = "send")]
+        let payload = e;
+        #[cfg(feature = "local")]
+        let payload = e.to_string();
+        std::io::Error::new(kind, payload)
+    }
+}
+
 #[cfg(feature = "send")]
 impl From<Box<dyn Error + Send + Sync>> for StreamError {
     fn from(e: Box<dyn Error + Send + Sync>) -> Self {
@@ -76,13 +107,35 @@ impl From<Box<dyn Error>> for StreamError {
     }
 }
 
+/// Implements `From<E> for StreamError` for each listed error type, so `?` converts
+/// it inside a source, sink or transformer.
+///
+/// ```
+/// use whatwg_streams::{StreamError, impl_stream_error_from};
+///
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(ParseFailed);
+///
+/// let error = StreamError::from(ParseFailed);
+/// assert_eq!(error.to_string(), "parse failed");
+/// ```
 #[macro_export]
 macro_rules! impl_stream_error_from {
     ($($error_type:ty),* $(,)?) => {
         $(
-            impl From<$error_type> for $crate::streams::error::StreamError {
+            impl From<$error_type> for $crate::StreamError {
                 fn from(e: $error_type) -> Self {
-                    $crate::streams::error::StreamError::Other($crate::platform::SharedPtr::new(e))
+                    $crate::StreamError::other(e)
                 }
             }
         )*

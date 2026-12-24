@@ -1,185 +1,184 @@
 # whatwg_streams
 
-A high-performance, WHATWG Streams API-compliant implementation for Rust, providing ReadableStream, WritableStream, and TransformStream primitives with full backpressure support.
-
 [![Crates.io](https://img.shields.io/crates/v/whatwg_streams.svg)](https://crates.io/crates/whatwg_streams)
 [![Documentation](https://docs.rs/whatwg_streams/badge.svg)](https://docs.rs/whatwg_streams)
 
-This crate mirrors the browser Streams API while adapting to Rust's ownership model and async ecosystem. It provides built-in flow control to prevent memory exhaustion, BYOB byte readers that read directly into a caller-owned buffer (no intermediate allocation), and type-safe locking to prevent reader/writer conflicts at compile time.
+The [WHATWG Streams Standard](https://streams.spec.whatwg.org/) for Rust:
+`ReadableStream`, `WritableStream` and `TransformStream` with backpressure, byte
+streams with BYOB ("bring your own buffer") readers, teeing and piping. It runs on
+any async runtime.
 
-## Quick Start
-
-Add to your `Cargo.toml`:
+## Install
 
 ```toml
 [dependencies]
-whatwg_streams = "0.1.0-alpha.10"
+whatwg_streams = "0.1.0-alpha.11"
 ```
 
-## Runnable examples
+The examples below also use `tokio = { version = "1", features = ["macros", "rt"] }`
+and `futures = "0.3"`.
 
-The [`examples/`](examples/) directory has small, self-contained programs for each
-core surface:
-
-```sh
-cargo run --example readable_source   # implement a ReadableStream source
-cargo run --example writable_sink     # implement a WritableStream sink
-cargo run --example transform         # a stateful TransformStream with a flush trailer
-cargo run --example piping            # pipe_through + pipe_to a source → transform → sink
-```
-
-## Runtime Agnostic
-
-This crate is **not tied to any specific async runtime**.  
-When you call `.spawn(...)`, you provide a function or closure that schedules/runs background tasks in the runtime you choose.
-
-For example:
-
-### Tokio
+## Quick start
 
 ```rust
-let stream = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(tokio::task::spawn);
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::ReadableStream;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(spawn_local);
+            let (_lock, reader) = stream.get_reader().unwrap();
+
+            let mut got = Vec::new();
+            while let Some(n) = reader.read().await.unwrap() {
+                got.push(n);
+            }
+            assert_eq!(got, [1, 2, 3]);
+        })
+        .await;
+}
 ```
 
-### async-std
+`get_reader` and `get_writer` lock the stream: a second call returns an error
+until the reader or writer is released or dropped.
 
-```rust
-let stream = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(async_std::task::spawn);
-```
+## Spawning
+
+Each stream is driven by a task. `.spawn(..)` takes a function that receives that
+task as a boxed future and runs it on an executor of your choice. The examples
+here use `spawn_local`, which works under both [feature flags](#feature-flags).
+With the default `send` feature, `tokio::spawn` works too.
+
+`.spawn(..)` drops whatever the function returns. A handle that cancels its task
+on drop, such as `smol::Task`, has to be detached, or reads fail with
+`StreamError::TaskDropped`.
 
 ### smol
 
 ```rust
-let stream = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(smol::spawn);
-```
-
-### Custom executor
-
-You can also supply your own executor/spawner.
-Here is how you might use `futures::executor::LocalPool`:
-
-```rust
-use futures::executor::LocalPool;
-use futures::task::LocalSpawnExt;
-
-let mut pool = LocalPool::new();
-let spawner = pool.spawner();
-
-// Drive your application code on the pool
-pool.run_until(async move {
-    let stream = ReadableStream::from_vec(vec![10, 20, 30])
-        .spawn(|fut| spawner.spawn_local(fut).unwrap());
-
-    let (_, reader) = stream.get_reader().unwrap();
-
-    let mut got = Vec::new();
-    while let Some(item) = reader.read().await.expect("read failed") {
-        got.push(item);
-    }
-
-    assert_eq!(got, vec![10, 20, 30]);
-
-    // you can run other async tasks here too
-});
-```
-
-### Raw Thread Execution
-
-Streams are fully runtime-agnostic: `.spawn(...)` accepts any spawner that drives a future.
-This means you can even run a stream on a raw thread without a full async runtime:
-
-```rust
-use futures::executor::block_on;
 use whatwg_streams::ReadableStream;
 
-// Each future is driven to completion inside a separate thread
-let stream = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(|fut| {
-        std::thread::spawn(move || {
-            block_on(fut);
-        });
+fn main() {
+    let executor = smol::LocalExecutor::new();
+
+    smol::block_on(executor.run(async {
+        let stream = ReadableStream::from_vec(vec![1, 2, 3])
+            .spawn(|task| executor.spawn(task).detach());
+        let (_lock, reader) = stream.get_reader().unwrap();
+
+        assert_eq!(reader.read().await.unwrap(), Some(1));
+    }));
+}
+```
+
+With the `send` feature, the global executor is
+`.spawn(|task| smol::spawn(task).detach())`.
+
+### futures `LocalPool`
+
+```rust
+use futures::{executor::LocalPool, task::LocalSpawnExt};
+use whatwg_streams::ReadableStream;
+
+fn main() {
+    let mut pool = LocalPool::new();
+    let spawner = pool.spawner();
+
+    pool.run_until(async move {
+        let stream = ReadableStream::from_vec(vec![1, 2, 3])
+            .spawn(|task| spawner.spawn_local(task).unwrap());
+        let (_lock, reader) = stream.get_reader().unwrap();
+
+        assert_eq!(reader.read().await.unwrap(), Some(1));
     });
+}
 ```
 
-This approach is useful for lightweight single-use threads or environments where you don’t want a full async runtime.
-For most applications, using a proper runtime like Tokio, async-std, or Smol remains recommended.
+`.prepare()` returns the stream and the task future without spawning, for code
+that drives the future itself.
 
-## Feature Flags: Multi-threaded vs Single-threaded
+## Readable streams
 
-By default, this crate uses **`Arc`** for multi-threaded runtimes (the `send` feature).
-For single-threaded runtimes, you can use the **`local`** feature instead, which uses **`Rc`** internally:
-
-- **`send`** (default): Multi-threaded, uses `Arc`, requires `Send + Sync`
-- **`local`**: Single-threaded, uses `Rc`, no `Send` requirement, lower overhead
-
-### Using the `local` feature
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-whatwg_streams = { version = "0.1.0-alpha.10", default-features = false, features = ["local"] }
-```
-
-Then use with single-threaded executors like `tokio::task::spawn_local` or `futures::executor::LocalPool`:
+A stream can wrap a `Vec`, an iterator or a `futures::Stream`:
 
 ```rust
+use tokio::task::{LocalSet, spawn_local};
 use whatwg_streams::ReadableStream;
-use tokio::task::LocalSet;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let local = LocalSet::new();
+    LocalSet::new()
+        .run_until(async {
+            let _vec = ReadableStream::from_vec(vec![1, 2, 3]).spawn(spawn_local);
+            let _iterator = ReadableStream::from_iterator(0..100).spawn(spawn_local);
 
-    local.run_until(async {
-        let stream = ReadableStream::from_vec(vec![1, 2, 3])
-            .spawn(tokio::task::spawn_local);
+            let letters = futures::stream::iter(["a", "b", "c"]);
+            let stream = ReadableStream::from_stream(letters).spawn(spawn_local);
+            let (_lock, reader) = stream.get_reader().unwrap();
 
-        let (_, mut reader) = stream.get_reader().unwrap();
-        let mut collected = Vec::new();
+            assert_eq!(reader.read().await.unwrap(), Some("a"));
+        })
+        .await;
+}
+```
 
-        while let Some(item) = reader.read().await.unwrap() {
-            collected.push(item);
+`from_stream` passes every item through as a chunk. For a stream of `Result`s,
+[`try_from_stream`](#errors) errors the stream on the first `Err`.
+
+For other producers, implement `ReadableSource`: `pull` runs when the stream
+wants data and calls `enqueue` or `close` on the controller.
+
+```rust
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{
+    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamResult,
+};
+
+struct Countdown(u32);
+
+impl ReadableSource<u32> for Countdown {
+    async fn pull(
+        &mut self,
+        controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        if self.0 == 0 {
+            controller.close()
+        } else {
+            self.0 -= 1;
+            controller.enqueue(self.0)
         }
+    }
+}
 
-        assert_eq!(collected, vec![1, 2, 3]);
-        println!("Local stream read successfully!");
-    }).await;
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let stream = ReadableStream::builder(Countdown(2)).spawn(spawn_local);
+            let (_lock, reader) = stream.get_reader().unwrap();
+
+            assert_eq!(reader.read().await.unwrap(), Some(1));
+            assert_eq!(reader.read().await.unwrap(), Some(0));
+            assert_eq!(reader.read().await.unwrap(), None);
+        })
+        .await;
 }
 ```
 
-The API is identical for both features.
-Choose **`send`** (default) for multi-threaded flexibility,
-or **`local`** when you're certain everything runs on a single thread.
+## Writable streams
 
-### Basic Usage
-
-```rust
-use whatwg_streams::ReadableStream;
-use futures::StreamExt;
-
-// Create a stream from an iterator
-let data = vec![1, 2, 3, 4, 5];
-let stream = ReadableStream::from_iterator(data.into_iter())
-    .spawn(tokio::task::spawn);
-
-let (_, reader) = stream.get_reader().unwrap();
-
-// Read values
-while let Some(value) = reader.read().await.unwrap() {
-    println!("Got: {}", value);
-}
-```
-
-### Writable Streams
+Implement `WritableSink` for the destination. `write` on the writer resolves once
+the sink has processed the chunk.
 
 ```rust
-use whatwg_streams::{WritableStream, WritableSink, error::StreamError};
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{
+    CountQueuingStrategy, StreamResult, WritableSink, WritableStream,
+    WritableStreamDefaultController,
+};
 
-#[derive(Clone)]
 struct ConsoleSink;
 
 impl WritableSink<String> for ConsoleSink {
@@ -187,248 +186,347 @@ impl WritableSink<String> for ConsoleSink {
         &mut self,
         chunk: String,
         _controller: &mut WritableStreamDefaultController,
-    ) -> Result<(), StreamError> {
-        println!("{}", chunk);
+    ) -> StreamResult<()> {
+        println!("{chunk}");
         Ok(())
     }
 }
 
-let stream = WritableStream::builder(ConsoleSink)
-    .spawn(tokio::task::spawn);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let stream = WritableStream::builder(ConsoleSink)
+                .strategy(CountQueuingStrategy::new(10))
+                .spawn(spawn_local);
+            let (_lock, writer) = stream.get_writer().unwrap();
 
-let (_, writer) = stream.get_writer().unwrap();
-writer.write("Hello, World!".to_string()).await.unwrap();
-writer.close().await.unwrap();
+            // Wait for the sink to take this chunk.
+            writer.write("first".to_string()).await.unwrap();
+
+            // Wait for room in the queue, then queue without waiting for the sink.
+            writer.ready().await.unwrap();
+            writer.enqueue("second".to_string()).unwrap();
+
+            // The same two steps in one call.
+            writer.enqueue_when_ready("third".to_string()).await.unwrap();
+
+            // Writes the queued chunks, then closes the sink.
+            writer.close().await.unwrap();
+        })
+        .await;
+}
 ```
 
-### Transform Streams
+## Transform streams
+
+A `Transformer` receives what is written to one side and enqueues its output on
+the other. `pipe_through` connects a readable to it:
 
 ```rust
-use whatwg_streams::{TransformStream, Transformer, TransformStreamDefaultController};
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{
+    ReadableStream, StreamResult, TransformStream, TransformStreamDefaultController,
+    Transformer,
+};
 
-struct UppercaseTransformer;
+struct Uppercase;
 
-impl Transformer<String, String> for UppercaseTransformer {
+impl Transformer<&'static str, String> for Uppercase {
     async fn transform(
         &mut self,
-        chunk: String,
+        chunk: &'static str,
         controller: &mut TransformStreamDefaultController<String>,
-    ) -> Result<(), StreamError> {
+    ) -> StreamResult<()> {
         controller.enqueue(chunk.to_uppercase())
     }
 }
 
-let source = ReadableStream::from_vec(vec!["hello", "world"])
-    .spawn(tokio::task::spawn);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let source =
+                ReadableStream::from_vec(vec!["hello", "world"]).spawn(spawn_local);
+            let transform = TransformStream::builder(Uppercase).spawn(spawn_local);
+            let output = source.pipe_through(transform, None).spawn(spawn_local);
+            let (_lock, reader) = output.get_reader().unwrap();
 
-let transform = TransformStream::builder(UppercaseTransformer)
-    .spawn(tokio::task::spawn);
-
-let output = source.pipe_through(transform, None)
-    .spawn(tokio::task::spawn);
-
-let (_, reader) = output.get_reader().unwrap();
-assert_eq!(reader.read().await.unwrap(), Some("HELLO".to_string()));
-assert_eq!(reader.read().await.unwrap(), Some("WORLD".to_string()));
+            assert_eq!(reader.read().await.unwrap(), Some("HELLO".to_string()));
+            assert_eq!(reader.read().await.unwrap(), Some("WORLD".to_string()));
+        })
+        .await;
+}
 ```
 
-> **Note:** the readable side of a `TransformStream` defaults to a high-water mark of
-> `0` (matching the spec), so a `write` resolves only once the readable side is read.
-> Drive the two sides concurrently — via `pipe_through`/`pipe_to` as above, or by
-> producing and consuming on separate tasks. Writing and then reading _sequentially_ on
-> the same task will deadlock. Set an explicit `readable_strategy` if you want the
-> readable side to buffer ahead.
+The readable side of a `TransformStream` has a high-water mark of `0` by default,
+as in the spec, and a `write` resolves only once the readable side is read. Drive
+the two sides concurrently, through `pipe_through` or `pipe_to` or on separate
+tasks. Writing and then reading on the same task deadlocks. A
+`readable_strategy` with a higher mark lets the readable side buffer ahead.
 
-## Core Concepts
+## Piping
 
-### ReadableStream
-
-Represents a source of data that can be read chunk-by-chunk:
+`pipe_to` moves every chunk into a writable stream and then closes it. An
+`AbortController` stops a pipe in flight:
 
 ```rust
-// From various sources
-let stream1 = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(tokio::task::spawn);
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{
+    AbortController, ReadableStream, StreamError, StreamPipeOptions, StreamResult,
+    WritableSink, WritableStream, WritableStreamDefaultController,
+};
 
-let stream2 = ReadableStream::from_iterator(0..100)
-    .spawn(tokio::task::spawn);
-
-let async_stream = futures::stream::iter(vec!["a", "b", "c"]);
-let stream3 = ReadableStream::from_stream(async_stream)
-    .spawn(tokio::task::spawn);
-```
-
-### WritableStream
-
-Represents a destination that accepts data:
-
-```rust
-#[derive(Clone)]
-struct FileSink {
-    path: PathBuf,
+struct StopAfter {
+    remaining: u32,
+    controller: AbortController,
 }
 
-impl WritableSink<Vec<u8>> for FileSink {
+impl WritableSink<u32> for StopAfter {
     async fn write(
         &mut self,
-        chunk: Vec<u8>,
+        _chunk: u32,
         _controller: &mut WritableStreamDefaultController,
-    ) -> Result<(), StreamError> {
-        tokio::fs::write(&self.path, chunk).await?;
+    ) -> StreamResult<()> {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0 {
+            self.controller.abort(Some("enough".to_string()));
+        }
         Ok(())
     }
 }
 
-let sink = FileSink { path: "output.txt".into() };
-let stream = WritableStream::builder(sink)
-    .strategy(CountQueuingStrategy::new(10)) // Buffer up to 10 chunks
-    .spawn(tokio::task::spawn);
-```
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
 
-### Backpressure
+            let source = ReadableStream::from_iterator(0..).spawn(spawn_local);
+            let destination = WritableStream::builder(StopAfter {
+                remaining: 3,
+                controller,
+            })
+            .spawn(spawn_local);
 
-Streams automatically handle backpressure to prevent memory issues:
+            let result = source.pipe_to(&destination, Some(options)).await;
 
-```rust
-let (_, writer) = writable_stream.get_writer().unwrap();
-
-// Sequential writes - each write waits for completion
-writer.write(data1).await?;
-writer.write(data2).await?;
-
-// For high throughput without waiting for completion:
-// Check if ready first, then enqueue without waiting
-writer.ready().await?;
-writer.enqueue(data3)?; // Enqueues immediately, doesn't wait
-
-// Or use the helper that waits for readiness
-writer.enqueue_when_ready(data4).await?; // Waits for ready, then enqueues
-```
-
-### Byte Streams
-
-Optimized for binary data: a BYOB ("bring your own buffer") reader fills a
-caller-owned buffer directly, so a single reader avoids an intermediate allocation
-per chunk:
-
-```rust
-use whatwg_streams::ReadableByteSource;
-
-struct FileByteSource {
-    file: tokio::fs::File,
+            assert_eq!(
+                result,
+                Err(StreamError::Aborted(Some("enough".to_string())))
+            );
+        })
+        .await;
 }
+```
 
-impl ReadableByteSource for FileByteSource {
+`prevent_close`, `prevent_abort` and `prevent_cancel` leave the corresponding end
+open when the other one finishes or fails.
+
+## Teeing
+
+`tee` splits a stream into two branches that each receive every chunk:
+
+```rust
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::ReadableStream;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let source = ReadableStream::from_vec(vec![1, 2]).spawn(spawn_local);
+            let (left, right) = source.tee().spawn(spawn_local).unwrap();
+
+            for branch in [left, right] {
+                let (_lock, reader) = branch.get_reader().unwrap();
+                assert_eq!(reader.read().await.unwrap(), Some(1));
+                assert_eq!(reader.read().await.unwrap(), Some(2));
+                assert_eq!(reader.read().await.unwrap(), None);
+            }
+        })
+        .await;
+}
+```
+
+By default, as in the spec, the faster branch drives the source and the slower
+one buffers without limit. `BackpressureMode` selects other policies.
+
+## Byte streams
+
+A `ReadableByteSource` produces bytes, and a BYOB reader reads them into a buffer
+you own. With a non-empty buffer, an `n` of `0` from `read` is the end of the
+stream.
+
+```rust
+use futures::io::{AsyncRead, AsyncReadExt, Cursor};
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{
+    ReadableByteSource, ReadableByteStreamController, ReadableStream, StreamResult,
+};
+
+struct ReaderSource<R>(R);
+
+impl<R> ReadableByteSource for ReaderSource<R>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     async fn pull(
         &mut self,
         controller: &mut ReadableByteStreamController,
-        buffer: &mut [u8],
-    ) -> Result<usize, StreamError> {
-        let bytes_read = self.file.read(buffer).await?;
-        if bytes_read == 0 {
-            controller.close()?;
+    ) -> StreamResult<()> {
+        let mut chunk = vec![0; 1024];
+        let n = self.0.read(&mut chunk).await?;
+        if n == 0 {
+            controller.close()
+        } else {
+            chunk.truncate(n);
+            controller.enqueue(chunk)
         }
-        Ok(bytes_read)
     }
 }
 
-let stream = ReadableStream::builder_bytes(source)
-    .spawn(tokio::task::spawn);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let source = ReaderSource(Cursor::new(b"some bytes".to_vec()));
+            let stream = ReadableStream::builder_bytes(source).spawn(spawn_local);
+            let (_lock, reader) = stream.get_byob_reader().unwrap();
 
-// BYOB reader: reads bytes straight into your buffer
-let (_, reader) = stream.get_byob_reader().unwrap();
-let mut buffer = [0u8; 1024];
-let bytes_read = reader.read(&mut buffer).await?;
+            let mut buffer = [0; 4];
+            let mut got = Vec::new();
+            loop {
+                let n = reader.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buffer[..n]);
+            }
+            assert_eq!(got, b"some bytes");
+        })
+        .await;
+}
 ```
 
-## Advanced Features
+## Queuing strategies
 
-### Stream Teeing
-
-Split a stream into multiple independent branches:
-
-```rust
-let source = ReadableStream::from_vec(vec![1, 2, 3])
-    .spawn(tokio::task::spawn_local);
-
-let (stream1, stream2) = source
-    .tee()
-    .spawn(tokio::task::spawn)?;
-
-// Both streams receive the same data
-```
-
-### Piping
-
-Connect readable and writable streams:
+A strategy gives each chunk a size and sets the high-water mark, the queued size
+at which backpressure applies. `CountQueuingStrategy` counts chunks and
+`ByteLengthQueuingStrategy` counts bytes. Implement `QueuingStrategy` for other
+measures:
 
 ```rust
-source_stream.pipe_to(&destination_stream, None).await?;
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{QueuingStrategy, ReadableStream};
 
-// With options: an AbortController's signal can abort the pipe in flight.
-use whatwg_streams::AbortController;
-
-let controller = AbortController::new();
-let options = StreamPipeOptions {
-    prevent_close: false,
-    prevent_abort: false,
-    prevent_cancel: false,
-    signal: Some(controller.signal()),
-};
-
-source_stream.pipe_to(&destination_stream, Some(options)).await?;
-// controller.abort(Some("reason".into())); // from elsewhere, to tear the pipe down
-```
-
-### Custom Queuing Strategies
-
-Control buffering behavior:
-
-```rust
-use whatwg_streams::CountQueuingStrategy;
-
-struct CustomStrategy {
-    max_size: usize,
+struct Characters {
+    limit: usize,
 }
 
-impl QueuingStrategy<MyData> for CustomStrategy {
-    fn size(&self, chunk: &MyData) -> usize {
-        chunk.byte_length()
+impl QueuingStrategy<String> for Characters {
+    fn size(&self, chunk: &String) -> usize {
+        chunk.chars().count()
     }
 
     fn high_water_mark(&self) -> usize {
-        self.max_size
+        self.limit
     }
 }
 
-let stream = ReadableStream::builder(source)
-    .strategy(CustomStrategy { max_size: 1024 })
-    .spawn(tokio::task::spawn);
-```
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let stream = ReadableStream::from_vec(vec!["hello".to_string()])
+                .strategy(Characters { limit: 1024 })
+                .spawn(spawn_local);
+            let (_lock, reader) = stream.get_reader().unwrap();
 
-## Error Handling
-
-Streams provide comprehensive error handling:
-
-```rust
-use whatwg_streams::error::StreamError;
-
-// Errors propagate through the stream
-match reader.read().await {
-    Ok(Some(data)) => process(data),
-    Ok(None) => println!("Stream ended"),
-    Err(e) => println!("Error: {}", e),
+            assert_eq!(reader.read().await.unwrap(), Some("hello".to_string()));
+        })
+        .await;
 }
 ```
 
-## Contributing
+## Errors
 
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+Operations return `StreamError`. Its `Other` variant wraps an error from your
+code, or a message from this crate, such as for a stream that is already locked.
+The remaining variants describe the stream's state, such as `Aborted`, `Closed`
+or `TaskDropped`.
+
+`impl_stream_error_from!` lets `?` convert your own error types, and
+`try_from_stream` takes any `Unpin` stream of `Result`s whose error converts:
+
+```rust
+use std::fmt;
+use tokio::task::{LocalSet, spawn_local};
+use whatwg_streams::{ReadableStream, impl_stream_error_from};
+
+#[derive(Debug)]
+struct BadRecord(u32);
+
+impl fmt::Display for BadRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bad record {}", self.0)
+    }
+}
+
+impl std::error::Error for BadRecord {}
+
+impl_stream_error_from!(BadRecord);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    LocalSet::new()
+        .run_until(async {
+            let records = futures::stream::iter([Ok(1), Err(BadRecord(2))]);
+            let stream = ReadableStream::try_from_stream(records).spawn(spawn_local);
+            let (_lock, reader) = stream.get_reader().unwrap();
+
+            assert_eq!(reader.read().await.unwrap(), Some(1));
+            let error = reader.read().await.unwrap_err();
+            assert_eq!(error.to_string(), "bad record 2");
+        })
+        .await;
+}
+```
+
+`std::io::Error` converts into `StreamError` and back, keeping its
+`ErrorKind`.
+
+## Feature flags
+
+| Feature | Shared state | Use it for |
+|---|---|---|
+| `send` (default) | `Arc`; sources, sinks and chunks are `Send` | multi-threaded runtimes |
+| `local` | `Rc`; no `Send` bounds | single-threaded runtimes, including WebAssembly |
+
+```toml
+[dependencies]
+whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
+```
+
+The two are mutually exclusive. A dependency graph that enables both does not
+build.
+
+## More
+
+- [API documentation](https://docs.rs/whatwg_streams), or `cargo doc --open`
+- [`examples/`](examples/), which use the `send` feature:
+
+```sh
+cargo run --example readable_source   # implement a ReadableStream source
+cargo run --example writable_sink     # implement a WritableStream sink
+cargo run --example transform         # a stateful TransformStream with a flush trailer
+cargo run --example piping            # source -> transform -> sink
+```
 
 ## License
 
-Licensed under the MIT License.
-
-## Acknowledgments
-
-This implementation follows the [WHATWG Streams Standard](https://streams.spec.whatwg.org/) and draws inspiration from the browser Streams API while adapting to Rust's ownership model and async ecosystem.
+[MIT](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/LICENSE)

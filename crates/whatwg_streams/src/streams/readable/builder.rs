@@ -1,11 +1,12 @@
 use super::{
     AsyncStreamSource, ByteStream, DefaultStream, IteratorSource, ReadableByteSource,
-    ReadableSource, ReadableStream, StreamTypeMarker,
+    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamTypeMarker,
 };
 use crate::platform::MaybeSend;
+use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
 use bytes::Bytes;
-use futures::stream::Stream;
+use futures::stream::{Stream, TryStream, TryStreamExt};
 use std::{future::Future, marker::PhantomData};
 
 // ----------- Builder Pattern Implementation -----------
@@ -46,7 +47,11 @@ where
         ReadableStream::new_inner(self.source, self.strategy)
     }
 
-    /// Spawn bundled into one task
+    /// Hands the stream's task to `spawn_fn` and returns the stream.
+    ///
+    /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
+    /// drop, such as `smol::spawn`, has to detach it:
+    /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<T, Source, DefaultStream, Unlocked>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
@@ -98,7 +103,11 @@ where
         ReadableStream::new_bytes_inner(self.source, self.strategy)
     }
 
-    /// Spawn with an owned spawner function
+    /// Hands the stream's task to `spawn_fn` and returns the stream.
+    ///
+    /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
+    /// drop, such as `smol::spawn`, has to detach it:
+    /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, Source, ByteStream, Unlocked>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
@@ -165,6 +174,20 @@ where
     }
 }
 
+impl<T: MaybeSend + 'static, S> ReadableStream<T, TryAsyncStreamSource<S>, DefaultStream, Unlocked>
+where
+    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
+    S::Error: Into<StreamError>,
+{
+    /// Create from a fallible stream - shortcut for
+    /// [`ReadableStreamBuilder::try_from_stream`]
+    pub fn try_from_stream(
+        stream: S,
+    ) -> ReadableStreamBuilder<T, TryAsyncStreamSource<S>, DefaultStream> {
+        ReadableStreamBuilder::try_from_stream(stream)
+    }
+}
+
 // Byte streams
 impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
 where
@@ -205,5 +228,42 @@ where
     /// Create a builder from a Stream
     pub fn from_stream(stream: S) -> Self {
         Self::new(AsyncStreamSource { stream })
+    }
+}
+
+impl<T: MaybeSend + 'static, S> ReadableStreamBuilder<T, TryAsyncStreamSource<S>, DefaultStream>
+where
+    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
+    S::Error: Into<StreamError>,
+{
+    /// Create a builder from a fallible stream. `Ok` items become chunks. The first
+    /// `Err` item errors the stream with that error, and chunks still queued are
+    /// discarded.
+    ///
+    /// [`from_stream`](Self::from_stream) passes each item through as a chunk, `Err`
+    /// items included.
+    pub fn try_from_stream(stream: S) -> Self {
+        Self::new(TryAsyncStreamSource { stream })
+    }
+}
+
+/// The source behind [`ReadableStream::try_from_stream`].
+pub struct TryAsyncStreamSource<S: MaybeSend + 'static> {
+    stream: S,
+}
+
+impl<S, T: MaybeSend + 'static> ReadableSource<T> for TryAsyncStreamSource<S>
+where
+    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
+    S::Error: Into<StreamError>,
+{
+    async fn pull(
+        &mut self,
+        controller: &mut ReadableStreamDefaultController<T>,
+    ) -> StreamResult<()> {
+        match self.stream.try_next().await.map_err(Into::into)? {
+            Some(item) => controller.enqueue(item),
+            None => controller.close(),
+        }
     }
 }
