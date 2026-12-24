@@ -1,78 +1,158 @@
 use super::StreamError;
-use crate::platform::{MaybeSend, SharedPtr};
-use crate::streams::shared::StreamResult;
+use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
+use crate::streams::shared::{StreamResult, WakerSet};
 use futures::channel::mpsc::UnboundedSender;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use parking_lot::{ReentrantMutex, RwLock};
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::{Context, Poll},
+};
 
 // ----------- Controller Messages -----------
 pub(super) enum ControllerMsg<T> {
-    Enqueue { chunk: T },
+    Enqueue { chunk: T, size: usize },
     Close,
     Error(StreamError),
 }
 
-// ----------- Controllers -----------
-pub struct ReadableStreamDefaultController<T: MaybeSend + 'static> {
-    tx: UnboundedSender<ControllerMsg<T>>,
-    queue_total_size: SharedPtr<AtomicUsize>,
+/// What the stream task, the controllers and the readers of one default stream all see.
+///
+/// Only the task moves the stream to closed or errored. Everything here can be read or awaited
+/// without the task's help, which is what lets a waiter find out that the task has died.
+pub(super) struct SharedState<T> {
+    /// Reentrant because `size()` is user code that may hold a controller for this stream and
+    /// enqueue on it.
+    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
     high_water_mark: SharedPtr<AtomicUsize>,
-    desired_size: SharedPtr<AtomicIsize>,
+    /// Includes chunks `enqueue()` has accepted that the task has not processed yet.
+    queue_total_size: SharedPtr<AtomicUsize>,
+    /// Chunks a `read()` would get at once. Unlike `queue_total_size`, this leaves out chunks the
+    /// task has yet to process, since an earlier read may be waiting for those.
+    readable_chunks: AtomicUsize,
     closed: SharedPtr<AtomicBool>,
     errored: SharedPtr<AtomicBool>,
+    stored_error: SharedPtr<RwLock<Option<StreamError>>>,
     // Both flags are set synchronously by close()/error() so that enqueue(),
     // close(), and error() can gate on them immediately — before the async
     // task processes the corresponding ControllerMsg. This mirrors the spec's
     // [[closeRequested]] flag and the synchronous state transitions in JS.
-    close_requested: SharedPtr<AtomicBool>,
-    error_requested: SharedPtr<AtomicBool>,
+    close_requested: AtomicBool,
+    error_requested: AtomicBool,
+    ready_wakers: WakerSet,
+    closed_wakers: WakerSet,
 }
 
-impl<T: MaybeSend + 'static> Clone for ReadableStreamDefaultController<T> {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            queue_total_size: self.queue_total_size.clone(),
-            high_water_mark: self.high_water_mark.clone(),
-            desired_size: self.desired_size.clone(),
-            closed: self.closed.clone(),
-            errored: self.errored.clone(),
-            close_requested: self.close_requested.clone(),
-            error_requested: self.error_requested.clone(),
-        }
-    }
-}
-
-impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
-    #[allow(clippy::too_many_arguments)]
+impl<T> SharedState<T> {
     pub(super) fn new(
-        tx: UnboundedSender<ControllerMsg<T>>,
-        queue_total_size: SharedPtr<AtomicUsize>,
+        strategy: BoxedStrategyStatic<T>,
         high_water_mark: SharedPtr<AtomicUsize>,
-        desired_size: SharedPtr<AtomicIsize>,
+        queue_total_size: SharedPtr<AtomicUsize>,
         closed: SharedPtr<AtomicBool>,
         errored: SharedPtr<AtomicBool>,
-        close_requested: SharedPtr<AtomicBool>,
-        error_requested: SharedPtr<AtomicBool>,
+        stored_error: SharedPtr<RwLock<Option<StreamError>>>,
     ) -> Self {
         Self {
-            tx,
-            queue_total_size,
+            strategy: ReentrantMutex::new(strategy),
             high_water_mark,
-            desired_size,
+            queue_total_size,
+            readable_chunks: AtomicUsize::new(0),
             closed,
             errored,
-            close_requested,
-            error_requested,
+            stored_error,
+            close_requested: AtomicBool::new(false),
+            error_requested: AtomicBool::new(false),
+            ready_wakers: WakerSet::new(),
+            closed_wakers: WakerSet::new(),
         }
     }
 
-    /// Returns true when the stream is in any terminal or terminal-bound state.
-    /// Useful for breaking out of waits (e.g. backpressure loops) early.
-    pub fn is_closed_or_errored(&self) -> bool {
-        self.is_stream_unusable()
+    /// Measures a chunk and counts it as queued. The caller keeps the size and hands it to
+    /// [`uncount`](Self::uncount), because `size()` may answer differently the next time.
+    pub(super) fn count(&self, chunk: &T) -> usize {
+        let size = self.strategy.lock().size(chunk);
+        self.queue_total_size.fetch_add(size, Ordering::AcqRel);
+        size
     }
 
-    pub fn desired_size(&self) -> Option<isize> {
+    pub(super) fn uncount(&self, size: usize) {
+        self.queue_total_size.fetch_sub(size, Ordering::AcqRel);
+    }
+
+    pub(super) fn set_readable_chunks(&self, count: usize) {
+        self.readable_chunks.store(count, Ordering::Release);
+        if count > 0 {
+            self.ready_wakers.wake_all();
+        }
+    }
+
+    pub(super) fn set_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake_all();
+    }
+
+    pub(super) fn set_errored(&self, error: StreamError) {
+        // Stored before the flag, so that whoever sees the flag finds the error.
+        *self.stored_error.write() = Some(error);
+        self.errored.store(true, Ordering::Release);
+        self.wake_all();
+    }
+
+    fn wake_all(&self) {
+        self.closed_wakers.wake_all();
+        self.ready_wakers.wake_all();
+    }
+
+    /// Called however the stream task ends. One that ends with the stream still open died early:
+    /// it panicked, or its runtime dropped it.
+    pub(super) fn task_ended(&self) {
+        if self.outcome().is_none() {
+            self.set_errored(StreamError::TaskDropped);
+        }
+    }
+
+    pub(super) fn stored_error(&self) -> StreamError {
+        self.stored_error
+            .read()
+            .clone()
+            .unwrap_or_else(|| "Stream is errored".into())
+    }
+
+    /// `None` while the stream is still readable.
+    fn outcome(&self) -> Option<StreamResult<()>> {
+        if self.errored.load(Ordering::Acquire) {
+            Some(Err(self.stored_error()))
+        } else if self.closed.load(Ordering::Acquire) {
+            Some(Ok(()))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        Self::poll_registered(&self.closed_wakers, cx, || self.outcome())
+    }
+
+    pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        Self::poll_registered(&self.ready_wakers, cx, || {
+            self.outcome()
+                .or_else(|| (self.readable_chunks.load(Ordering::Acquire) > 0).then_some(Ok(())))
+        })
+    }
+
+    fn poll_registered(
+        wakers: &WakerSet,
+        cx: &mut Context<'_>,
+        check: impl Fn() -> Option<StreamResult<()>>,
+    ) -> Poll<StreamResult<()>> {
+        if let Some(result) = check() {
+            return Poll::Ready(result);
+        }
+        wakers.register(cx.waker());
+        // Checked again because the state may have changed before the waker was in place.
+        check().map_or(Poll::Pending, Poll::Ready)
+    }
+
+    pub(super) fn desired_size(&self) -> Option<isize> {
         // Spec ReadableStreamDefaultControllerGetDesiredSize: errored → null, closed → 0, else
         // HWM − queue size. error()/close() set error_requested/close_requested synchronously, so a
         // read in the same frame (e.g. from start()) reflects the transition before the task commits
@@ -81,20 +161,62 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
             return None;
         }
+        let queued = self.queue_total_size.load(Ordering::Acquire);
         if self.closed.load(Ordering::Acquire)
-            || (self.close_requested.load(Ordering::Acquire)
-                && self.queue_total_size.load(Ordering::Acquire) == 0)
+            || (self.close_requested.load(Ordering::Acquire) && queued == 0)
         {
             return Some(0);
         }
-        Some(self.desired_size.load(Ordering::Acquire))
+        Some(self.high_water_mark.load(Ordering::Acquire) as isize - queued as isize)
+    }
+}
+
+// ----------- Controllers -----------
+pub struct ReadableStreamDefaultController<T: MaybeSend + 'static> {
+    tx: UnboundedSender<ControllerMsg<T>>,
+    pub(super) shared: SharedPtr<SharedState<T>>,
+}
+
+impl<T: MaybeSend + 'static> Clone for ReadableStreamDefaultController<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
+    pub(super) fn new(
+        tx: UnboundedSender<ControllerMsg<T>>,
+        shared: SharedPtr<SharedState<T>>,
+    ) -> Self {
+        Self { tx, shared }
+    }
+
+    /// Returns true when the stream is in any terminal or terminal-bound state.
+    /// Useful for breaking out of waits (e.g. backpressure loops) early.
+    ///
+    /// This includes a stream whose reader and stream handles have all been dropped.
+    pub fn is_closed_or_errored(&self) -> bool {
+        self.is_stream_unusable()
+    }
+
+    /// How much more the queue can take before it reaches the high-water mark. Negative when it
+    /// is over, `Some(0)` once closed, and `None` once errored.
+    ///
+    /// A chunk counts from the moment [`enqueue`](Self::enqueue) returns, so a source can fill the
+    /// queue with `while controller.desired_size() > Some(0)`. A chunk meant for a `read()` that is
+    /// already waiting counts too, until the stream's task delivers it.
+    pub fn desired_size(&self) -> Option<isize> {
+        self.shared.desired_size()
     }
 
     fn is_stream_unusable(&self) -> bool {
-        self.close_requested.load(Ordering::Acquire)
-            || self.closed.load(Ordering::Acquire)
-            || self.error_requested.load(Ordering::Acquire)
-            || self.errored.load(Ordering::Acquire)
+        self.shared.close_requested.load(Ordering::Acquire)
+            || self.shared.closed.load(Ordering::Acquire)
+            || self.shared.error_requested.load(Ordering::Acquire)
+            || self.shared.errored.load(Ordering::Acquire)
     }
 
     pub fn close(&self) -> StreamResult<()> {
@@ -103,31 +225,43 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
                 "Cannot close a ReadableStream that is already closed or errored",
             ));
         }
-        self.close_requested.store(true, Ordering::Release);
+        self.shared.close_requested.store(true, Ordering::Release);
         self.tx
             .unbounded_send(ControllerMsg::Close)
             .map_err(|_| StreamError::from("Failed to close stream"))?;
         Ok(())
     }
 
+    /// Adds a chunk to the stream, for a waiting read or for the queue.
+    ///
+    /// Fails once the stream is closing, closed or errored. Dropping the reader and every stream
+    /// handle closes it too, which is how a source that pushes from outside `pull()` finds out
+    /// that nobody is left to read.
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         // Per spec §3.6.4: ReadableStreamDefaultControllerCanCloseOrEnqueue
         // returns false when closeRequested or state is not "readable".
-        if self.close_requested.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+        if self.shared.close_requested.load(Ordering::Acquire)
+            || self.shared.closed.load(Ordering::Acquire)
+        {
             return Err(StreamError::from(
                 "Cannot enqueue a chunk into a closed ReadableStream",
             ));
         }
-        if self.error_requested.load(Ordering::Acquire) || self.errored.load(Ordering::Acquire) {
+        if self.shared.error_requested.load(Ordering::Acquire)
+            || self.shared.errored.load(Ordering::Acquire)
+        {
             return Err(StreamError::from(
                 "Cannot enqueue a chunk into an errored ReadableStream",
             ));
         }
 
+        let size = self.shared.count(&chunk);
         self.tx
-            .unbounded_send(ControllerMsg::Enqueue { chunk })
-            .map_err(|_| StreamError::from("Failed to enqueue chunk"))?;
-        Ok(())
+            .unbounded_send(ControllerMsg::Enqueue { chunk, size })
+            .map_err(|_| {
+                self.shared.uncount(size);
+                StreamError::from("Failed to enqueue chunk")
+            })
     }
 
     pub fn error(&self, error: StreamError) -> StreamResult<()> {
@@ -136,13 +270,13 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         // this does NOT gate on `close_requested` (unlike enqueue/close). Only a closed, errored,
         // or already-erroring stream is a no-op. A close of an *empty* queue is "closed" at once;
         // the message still sends, but the task's Error handler skips it once state is Closed.
-        if self.closed.load(Ordering::Acquire)
-            || self.errored.load(Ordering::Acquire)
-            || self.error_requested.load(Ordering::Acquire)
+        if self.shared.closed.load(Ordering::Acquire)
+            || self.shared.errored.load(Ordering::Acquire)
+            || self.shared.error_requested.load(Ordering::Acquire)
         {
             return Ok(());
         }
-        self.error_requested.store(true, Ordering::Release);
+        self.shared.error_requested.store(true, Ordering::Release);
         self.tx
             .unbounded_send(ControllerMsg::Error(error))
             .map_err(|_| StreamError::from("Failed to error stream"))?;

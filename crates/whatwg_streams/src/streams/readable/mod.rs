@@ -22,8 +22,8 @@ pub use super::{
     writable::{WritableSink, WritableStream},
 };
 
-use self::task::readable_stream_task;
-use super::shared::{StreamResult, WakerSet};
+use self::{controller::SharedState, reader::PendingRead, task::ReadableStreamTask};
+use super::shared::StreamResult;
 use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
@@ -34,15 +34,14 @@ use futures::{
     io::AsyncRead,
     stream::{Stream, StreamExt},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::VecDeque,
     future::Future,
     io::Result as IoResult,
     marker::PhantomData,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, ready},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +58,25 @@ pub struct ByteStream;
 // ----------- Stream Type Marker Trait -----------
 pub trait StreamTypeMarker: MaybeSend + 'static {
     type Controller<T: MaybeSend + 'static>: MaybeSend + MaybeSync + Clone + 'static;
+
+    /// The controller, for a stream type whose state lives behind the default controller. Lets the
+    /// reader, which serves both stream types, reach that state.
+    #[doc(hidden)]
+    fn as_default_controller<T: MaybeSend + 'static>(
+        _controller: &Self::Controller<T>,
+    ) -> Option<&ReadableStreamDefaultController<T>> {
+        None
+    }
 }
 
 impl StreamTypeMarker for DefaultStream {
     type Controller<T: MaybeSend + 'static> = ReadableStreamDefaultController<T>;
+
+    fn as_default_controller<T: MaybeSend + 'static>(
+        controller: &Self::Controller<T>,
+    ) -> Option<&ReadableStreamDefaultController<T>> {
+        Some(controller)
+    }
 }
 
 impl StreamTypeMarker for ByteStream {
@@ -70,6 +84,11 @@ impl StreamTypeMarker for ByteStream {
 }
 
 // ----------- Source Traits -----------
+/// Where a default stream's chunks come from.
+///
+/// The source is dropped without a call to [`cancel`](Self::cancel) when the reader and every
+/// stream handle are gone, even if `start` or `pull` is still running. Put cleanup that must always
+/// happen in `Drop`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     fn start(
         &mut self,
@@ -88,6 +107,8 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
         async { Ok(()) }
     }
 
+    /// Called when the consumer cancels the stream. A `start` or `pull` still in flight is dropped
+    /// first, at whatever `.await` it had reached.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,
@@ -105,55 +126,8 @@ enum StreamCommand<T> {
         reason: Option<String>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
-    RegisterReadyWaker {
-        waker: Waker,
-    },
-    RegisterClosedWaker {
-        waker: Waker,
-    },
-}
-
-// ----------- Inner State -----------
-struct ReadableStreamInner<T, Source> {
-    state: StreamState,
-    queue: VecDeque<T>,
-    queue_total_size: usize,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
-    source: Option<Source>,
-    cancel_requested: bool,
-    cancel_reason: Option<String>,
-    cancel_completions: Vec<oneshot::Sender<StreamResult<()>>>,
-    pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<T>>>>,
-    ready_wakers: WakerSet,
-    closed_wakers: WakerSet,
-    stored_error: Option<StreamError>,
-    pulling: bool,
-}
-
-impl<T: MaybeSend + 'static, Source> ReadableStreamInner<T, Source> {
-    fn new(source: Source, strategy: crate::platform::BoxedStrategyStatic<T>) -> Self {
-        Self {
-            state: StreamState::Readable,
-            queue: VecDeque::new(),
-            queue_total_size: 0,
-            strategy,
-            source: Some(source),
-            cancel_requested: false,
-            cancel_reason: None,
-            cancel_completions: Vec::new(),
-            pending_reads: VecDeque::new(),
-            ready_wakers: WakerSet::new(),
-            closed_wakers: WakerSet::new(),
-            stored_error: None,
-            pulling: false,
-        }
-    }
-
-    fn get_stored_error(&self) -> StreamError {
-        self.stored_error
-            .clone()
-            .unwrap_or_else(|| StreamError::from("Stream is errored"))
-    }
+    /// A chunk whose read was dropped after the chunk had reached it.
+    Unread { chunk: T },
 }
 
 // ----------- Main ReadableStream with Typestate -----------
@@ -168,11 +142,12 @@ where
     errored: SharedPtr<AtomicBool>,
     locked: SharedPtr<AtomicBool>,
     stored_error: SharedPtr<RwLock<Option<StreamError>>>,
+    /// Set once at construction. The controllers compute the current value.
     desired_size: SharedPtr<AtomicIsize>,
     pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
     pub(crate) byte_state: Option<SharedPtr<dyn ByteStreamStateInterface>>,
-    /// Pending receiver for in-flight poll_next read (used by futures::Stream impl)
-    poll_read_rx: Option<oneshot::Receiver<StreamResult<Option<T>>>>,
+    /// The read `poll_next` has in flight. Behind a lock because `get_reader(&self)` abandons it.
+    poll_read_rx: Option<Mutex<Option<PendingRead<T>>>>,
     #[allow(clippy::type_complexity)]
     _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
 }
@@ -222,35 +197,16 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
         let desired_size = SharedPtr::new(AtomicIsize::new(strategy.high_water_mark() as isize));
 
-        let inner = ReadableStreamInner::new(source, strategy);
-
-        let close_requested = SharedPtr::new(AtomicBool::new(false));
-        let error_requested = SharedPtr::new(AtomicBool::new(false));
-
-        let controller = ReadableStreamDefaultController::new(
-            ctrl_tx.clone(),
-            SharedPtr::clone(&queue_total_size),
+        let shared = SharedPtr::new(SharedState::new(
+            strategy,
             SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&desired_size),
-            SharedPtr::clone(&closed),
-            SharedPtr::clone(&errored),
-            SharedPtr::clone(&close_requested),
-            SharedPtr::clone(&error_requested),
-        );
-
-        let task_fut = readable_stream_task(
-            command_rx,
-            ctrl_rx,
-            inner,
             SharedPtr::clone(&queue_total_size),
-            SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&desired_size),
             SharedPtr::clone(&closed),
             SharedPtr::clone(&errored),
             SharedPtr::clone(&stored_error),
-            ctrl_tx,
-            controller.clone(),
-        );
+        ));
+        let controller = ReadableStreamDefaultController::new(ctrl_tx, shared);
+        let task = ReadableStreamTask::new(source, command_rx, ctrl_rx, controller.clone());
 
         let stream = Self {
             command_tx,
@@ -267,7 +223,7 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
             _phantom: PhantomData,
         };
 
-        (stream, Box::pin(task_fut))
+        (stream, Box::pin(task.run()))
     }
 }
 
@@ -292,6 +248,12 @@ where
             .is_err()
         {
             return Err("Stream already locked".into());
+        }
+        // An abandoned `next()` would otherwise take the reader's first chunk.
+        if let Some(read) = &self.poll_read_rx {
+            // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
+            let abandoned = read.lock().take();
+            drop(abandoned);
         }
 
         let locked_stream = ReadableStream {
@@ -340,60 +302,17 @@ where
         // Safe: ReadableStream is Unpin (all fields are Unpin), so we can get &mut Self
         let this = self.get_mut();
 
-        // If we have an in-flight read, poll it
-        if let Some(rx) = this.poll_read_rx.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(Ok(Some(chunk)))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Ok(chunk)));
-                }
-                Poll::Ready(Ok(Ok(None))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(None); // stream closed
-                }
-                Poll::Ready(Ok(Err(e))) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Err(e)));
-                }
-                Poll::Ready(Err(_)) => {
-                    this.poll_read_rx = None;
-                    return Poll::Ready(Some(Err(StreamError::TaskDropped)));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        // No in-flight read — send a Read command
-        let (tx, rx) = oneshot::channel();
-        if this
-            .command_tx
-            .unbounded_send(StreamCommand::Read { completion: tx })
-            .is_err()
-        {
-            return Poll::Ready(Some(Err(StreamError::TaskDropped)));
-        }
-
-        // Store the receiver and poll it immediately
-        this.poll_read_rx = Some(rx);
-        match Pin::new(this.poll_read_rx.as_mut().unwrap()).poll(cx) {
-            Poll::Ready(Ok(Ok(Some(chunk)))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(Ok(Ok(None))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(None)
-            }
-            Poll::Ready(Ok(Err(e))) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Err(e)))
-            }
-            Poll::Ready(Err(_)) => {
-                this.poll_read_rx = None;
-                Poll::Ready(Some(Err(StreamError::TaskDropped)))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
+        let read = match in_flight {
+            Some(read) => read,
+            None => match PendingRead::begin(&this.command_tx) {
+                Ok(read) => in_flight.insert(read),
+                Err(err) => return Poll::Ready(Some(Err(err))),
+            },
+        };
+        let result = ready!(Pin::new(read).poll(cx));
+        *in_flight = None;
+        Poll::Ready(result.transpose())
     }
 }
 
@@ -411,9 +330,7 @@ where
     ) -> Poll<IoResult<usize>> {
         match self.byte_state.as_ref().unwrap().poll_read_into(cx, buf) {
             Poll::Ready(Ok(bytes)) => Poll::Ready(Ok(bytes)),
-            Poll::Ready(Err(stream_err)) => {
-                Poll::Ready(Err(std::io::Error::other(stream_err.to_string())))
-            }
+            Poll::Ready(Err(stream_err)) => Poll::Ready(Err(stream_err.into())),
             Poll::Pending => Poll::Pending,
         }
     }

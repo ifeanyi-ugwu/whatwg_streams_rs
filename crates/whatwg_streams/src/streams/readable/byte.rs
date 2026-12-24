@@ -346,6 +346,7 @@ async fn readable_byte_stream_task<Source>(
 
     // Pending read requests queued while no data is available
     let mut pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<Bytes>>>> = VecDeque::new();
+    let mut cancelled = false;
 
     loop {
         let pull_fut = poll_fn(|cx| byte_state.poll_pull_needed(cx)).fuse();
@@ -516,6 +517,14 @@ async fn readable_byte_stream_task<Source>(
                         }
                     }
                     Some(StreamCommand::Cancel { reason, completion }) => {
+                        cancelled = true;
+                        // A closed stream can still hold a chunk that an abandoned read gave
+                        // back, and cancel_source leaves a closed stream alone.
+                        if byte_state.is_closed() {
+                            while let Some(Ok(Some(_))) =
+                                poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never()
+                            {}
+                        }
                         let cancel_result = byte_state.cancel_source(reason).await;
                         // cancel_source closed the stream; resolve reads already queued
                         // in this task with EOF, and keep the task alive so later reads
@@ -525,7 +534,23 @@ async fn readable_byte_stream_task<Source>(
                         }
                         let _ = completion.send(cancel_result);
                     }
-                    Some(_) => {}
+                    // cancel() discards the queue, and this chunk belongs to it.
+                    Some(StreamCommand::Unread { .. }) if cancelled => {}
+                    Some(StreamCommand::Unread { chunk }) => {
+                        // The queue only takes chunks at the back, so what is queued goes back in
+                        // behind this one.
+                        let mut queued = Vec::new();
+                        while !byte_state.is_buffer_empty() {
+                            match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
+                                Some(Ok(Some(next))) => queued.push(next),
+                                _ => break,
+                            }
+                        }
+                        byte_state.enqueue_bytes(chunk);
+                        for next in queued {
+                            byte_state.enqueue_bytes(next);
+                        }
+                    }
                     None => {
                         // Command channel closed - exit only if no pending reads
                         if pending_reads.is_empty() {

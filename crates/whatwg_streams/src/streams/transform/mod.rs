@@ -390,6 +390,7 @@ pub struct TransformReadableSource<O: MaybeSend + 'static> {
     writable_controller: crate::platform::SharedPtr<WritableStreamDefaultController>,
     cancel_tx: CancelTx,
     space_signal: SharedPtr<SpaceSignal>,
+    cancelled: bool,
     _phantom: std::marker::PhantomData<O>,
 }
 
@@ -403,7 +404,18 @@ impl<O: MaybeSend + 'static> TransformReadableSource<O> {
             writable_controller,
             cancel_tx,
             space_signal,
+            cancelled: false,
             _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<O: MaybeSend + 'static> Drop for TransformReadableSource<O> {
+    fn drop(&mut self) {
+        // cancel() leaves the writable's error to the transform task, which knows the reason.
+        if !self.cancelled {
+            self.writable_controller.error(StreamError::Canceled);
+            self.space_signal.cancel_fired();
         }
     }
 }
@@ -434,6 +446,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
     }
 
     async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        self.cancelled = true;
         // Unblock a transform parked on backpressure so the task can run the cancel algorithm.
         self.space_signal.cancel_fired();
 

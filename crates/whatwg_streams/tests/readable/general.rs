@@ -557,11 +557,8 @@ async fn controller_desired_size_reflects_hwm() {
 }
 
 // WPT: count-queuing-strategy-integration.any.js (HWM 4) —
-// desired_size = HWM minus the committed queue depth (the existing empty-queue case
-// above only pins depth 0). The synchronous per-enqueue decrement and negative
-// overshoot WPT also asserts are not portable here — enqueue() is async (a channel
-// message the task commits later) and pull() only fires while desired_size > 0, so a
-// negative desired_size is never surfaced through the source API. See WPT_COVERAGE.md.
+// desired_size = HWM minus the queue depth (the empty-queue case above only pins depth 0).
+// The decrement on each enqueue and the negative overshoot are pinned in tests/regress_R.rs.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn controller_desired_size_reflects_queue_depth() {
