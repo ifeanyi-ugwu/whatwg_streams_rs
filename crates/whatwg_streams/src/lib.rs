@@ -4,7 +4,7 @@
 //!
 //! ## Features
 //!
-//! - **`send` (default)**: Multi-threaded streams using `Arc` (requires `Send + Sync`)
+//! - **`send` (default)**: Multi-threaded streams using `Arc` (sources, sinks and chunks must be `Send`)
 //! - **`local`**: Single-threaded streams using `Rc` (no `Send + Sync` required)
 //!
 //! ## Spawning

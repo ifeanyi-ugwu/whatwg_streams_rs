@@ -359,7 +359,8 @@ one buffers without limit. `BackpressureMode` selects other policies.
 ## Byte streams
 
 A `ReadableByteSource` produces bytes, and a BYOB reader reads them into a buffer
-you own. An `n` of `0` from `read` is the end of the stream.
+you own. With a non-empty buffer, an `n` of `0` from `read` is the end of the
+stream.
 
 ```rust
 use futures::io::{AsyncRead, AsyncReadExt, Cursor};
@@ -455,8 +456,9 @@ async fn main() {
 ## Errors
 
 Operations return `StreamError`. Its `Other` variant wraps an error from your
-code; the remaining variants describe the stream's state, such as `Aborted`,
-`Closed` or `TaskDropped`.
+code, or a message from this crate, such as for a stream that is already locked.
+The remaining variants describe the stream's state, such as `Aborted`, `Closed`
+or `TaskDropped`.
 
 `impl_stream_error_from!` lets `?` convert your own error types, and
 `try_from_stream` takes any `Unpin` stream of `Result`s whose error converts:
