@@ -366,7 +366,7 @@ covered (`cancel_calling_controller_error_rejects_cancel_and_parallel_close`,
 `abort_calling_controller_error_rejects_abort_and_later_cancel`), expressible because
 `TransformStreamDefaultController` is `Clone`, so a transformer captures it in `start()` and reaches
 it from `cancel()` (which receives no controller). Two fixes made this work. (1) The cancel routing
-reads the controller error back (`error_raised()`): a `cancel()` that returns `Ok` but errored the
+reads the controller error back: a `cancel()` that returns `Ok` but errored the
 controller now rejects with that error (spec `TransformStreamDefaultSourceCancelAlgorithm`: a
 fulfilled cancel whose readable is now errored rejects with `readable.[[storedError]]`). (2) The
 writable is errored *after* the cancel algorithm runs, not pre-errored with the reason — so a
@@ -374,6 +374,8 @@ writable is errored *after* the cancel algorithm runs, not pre-errored with the 
 `writable.close()` rejects with it), while a clean cancel errors the writable with the reason
 (`TransformStreamErrorWritableAndUnblockWrite`). The idiomatic `Err`-returning-`cancel()` outcome is
 also covered by `cancel_that_throws_rejects_readable_cancel` / `abort_that_throws_rejects_writable_abort`.
+A `flush()` that calls `controller.error()` and returns `Ok` rejects `close()` in the same way
+(`flush_controller_error_rejects_close` in `regress_T.rs`).
 
 ## Byte streams (`readable-byte-streams/`)
 

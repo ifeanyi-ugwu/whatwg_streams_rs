@@ -119,10 +119,9 @@ pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
     writable_controller: SharedPtr<WritableStreamDefaultController>,
     backpressure: SharedPtr<Backpressure>,
-    // The first error passed to `error()`, captured synchronously. A transformer's `cancel()` may
-    // signal failure by calling `error()` rather than returning `Err`; the cancel routing reads
-    // this back to reject the cancel with the same error (the readable/writable stored errors are
-    // set through async channel messages, so their values are not readable synchronously).
+    // The first error passed to `error()`, captured synchronously for `outcome()`. The
+    // readable/writable stored errors are set through async channel messages, so their values are
+    // not readable synchronously.
     errored_with: SharedPtr<std::sync::Mutex<Option<StreamError>>>,
 }
 
@@ -180,10 +179,15 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         }
     }
 
-    /// The first error raised via `error()`, if any. The cancel routing uses this to detect a
-    /// `Transformer::cancel()` that errored the controller instead of returning `Err`.
-    pub(super) fn error_raised(&self) -> Option<StreamError> {
-        self.errored_with.lock().unwrap().clone()
+    /// How a `flush()` or `cancel()` that returned `result` ended. The spec looks at the stream's
+    /// stored error once either fulfils, so calling `error()` fails it as returning `Err` does.
+    fn outcome(&self, result: StreamResult<()>) -> StreamResult<()> {
+        result?;
+        self.errored_with
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), Err)
     }
 
     /// Error only the writable side (spec `TransformStreamErrorWritableAndUnblockWrite`), leaving
@@ -237,7 +241,11 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
         controller: &mut TransformStreamDefaultController<O>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend;
 
-    /// Called when the writable side is closed (before the readable is closed)
+    /// Called when the writable side is closed (before the readable is closed).
+    ///
+    /// Returning `Err`, or calling
+    /// [`error`](TransformStreamDefaultController::error) on the controller, rejects the
+    /// `close()` and errors both sides.
     fn flush(
         &mut self,
         #[allow(unused)] controller: &mut TransformStreamDefaultController<O>,
@@ -251,7 +259,8 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// both `readable.cancel(reason)` and `writable.abort(reason)`. Use it to release
     /// any resources the transformer holds (upstream handles, file descriptors, etc.).
     ///
-    /// If this method returns `Err`, the cancel/abort promise rejects with that error.
+    /// If this method returns `Err`, or errors a controller cloned in `start`, the `cancel()`
+    /// or `abort()` call returns that error.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,
@@ -578,11 +587,7 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
                         if let Some(Some((reason, cancel_completion))) =
                             cancel_rx.next().now_or_never()
                         {
-                            let result = transformer.cancel(reason).await;
-                            let effective = match result {
-                                Ok(()) => controller.error_raised().map_or(Ok(()), Err),
-                                err => err,
-                            };
+                            let effective = controller.outcome(transformer.cancel(reason).await);
                             let reject_err = effective
                                 .clone()
                                 .err()
@@ -593,25 +598,21 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
                             break;
                         }
 
-                        let flush_result = transformer.flush(&mut controller).await;
-                        if let Err(error) = flush_result {
-                            let _ = controller.error(error.clone());
-                            let _ = close_completion.send(Err(error));
-                        } else {
-                            let _ = controller.terminate();
-                            let _ = close_completion.send(Ok(()));
-                        }
+                        let flushed = transformer.flush(&mut controller).await;
+                        let outcome = controller.outcome(flushed);
+                        let _ = match &outcome {
+                            Ok(()) => controller.terminate(),
+                            Err(error) => controller.error(error.clone()),
+                        };
+                        let _ = close_completion.send(outcome);
                         break;
                     }
 
                     Some(TransformCommand::Abort { reason, completion }) => {
                         // Call Transformer::cancel() — spec §6.3.2 uses the same
                         // [[cancelAlgorithm]] for both readable.cancel() and writable.abort().
-                        let cancel_result = transformer.cancel(reason.clone()).await;
-                        let effective = match cancel_result {
-                            Ok(()) => controller.error_raised().map_or(Ok(()), Err),
-                            err => err,
-                        };
+                        let effective =
+                            controller.outcome(transformer.cancel(reason.clone()).await);
                         // A clean cancel errors both sides with the abort reason. If the cancel
                         // failed or errored the controller, that error already stands on both
                         // sides — do not overwrite the readable's stored error with the reason.
@@ -636,14 +637,8 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             cancel_msg = cancel_rx.next().fuse() => {
                 match cancel_msg {
                     Some((reason, completion)) => {
-                        let result = transformer.cancel(reason.clone()).await;
-                        // A cancel() may signal failure by erroring the controller instead of
-                        // returning Err; treat that as the cancel's rejection (spec: a fulfilled
-                        // cancel whose readable is now errored rejects with the stored error).
-                        let effective = match result {
-                            Ok(()) => controller.error_raised().map_or(Ok(()), Err),
-                            err => err,
-                        };
+                        let effective =
+                            controller.outcome(transformer.cancel(reason.clone()).await);
                         let cancel_err = effective.clone().err();
                         let _ = completion.send(effective);
 

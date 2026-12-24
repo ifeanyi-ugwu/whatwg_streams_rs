@@ -21,6 +21,11 @@ async fn settle() {
     }
 }
 
+/// `StreamError::Other` compares by identity, so an error made from a string is told by its text.
+fn message<T: std::fmt::Debug>(result: StreamResult<T>) -> String {
+    result.expect_err("expected an error").to_string()
+}
+
 /// Passes chunks through and records what the stream asked of it.
 #[derive(Clone, Default)]
 struct Identity {
@@ -195,6 +200,33 @@ mod backpressure {
                 }
                 assert_eq!(timeout(reader.read()).await, Ok(None));
             }
+        });
+    }
+}
+
+mod flush {
+    use super::*;
+
+    #[test]
+    fn flush_controller_error_rejects_close() {
+        struct BadTrailer;
+        impl Transformer<u32, u32> for BadTrailer {
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                Ok(())
+            }
+
+            async fn flush(&mut self, controller: &mut Controller) -> StreamResult<()> {
+                controller.error("bad trailer".into())
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(BadTrailer).spawn(spawn).split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let expected = "bad trailer";
+            assert_eq!(message(timeout(writer.close()).await), expected);
+            assert_eq!(message(timeout(writer.closed()).await), expected);
+            assert_eq!(message(timeout(reader.closed()).await), expected);
         });
     }
 }

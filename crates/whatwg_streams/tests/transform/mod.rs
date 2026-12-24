@@ -729,7 +729,7 @@ async fn close_rejects_when_parallel_cancel_throws() {
 // a transformer.cancel() calls controller.error()". The transformer captures the controller in
 // start() (expressible now that TransformStreamDefaultController is Clone) and errors it from
 // cancel() instead of returning Err; both the cancel and the parallel close must reject with that
-// error. The cancel routing reads back the controller error (via error_raised()) to reject
+// error. The cancel routing reads back the controller error to reject
 // readable.cancel() with it, and the writable is errored after the algorithm runs (not pre-errored
 // with the cancel reason), so the thrown error stands.
 #[cfg(feature = "send")]
