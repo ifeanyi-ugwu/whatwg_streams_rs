@@ -14,7 +14,7 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use super::shared::StreamResult;
@@ -36,6 +36,14 @@ enum TransformCommand<I> {
 }
 
 /// TransformStream connecting readable and writable sides
+///
+/// # Dropping one side
+///
+/// Dropping every handle to the writable side without closing it is not a clean end. The
+/// transformer still gets the chunks already accepted, but neither
+/// [`flush`](Transformer::flush) nor [`cancel`](Transformer::cancel) runs. Reads return what is
+/// left on the readable side and then an error. This is also how a `pipe_through` with
+/// `prevent_close` ends, because the pipe owns the writable side.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
     writable: WritableStream<I, TransformWritableSink<I>, Unlocked>,
@@ -70,6 +78,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             backpressure: Backpressure::new(high_water_mark),
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
+            unclosed: AtomicBool::new(false),
         });
 
         let readable_source = TransformReadableSource::new(cancel_tx, shared.clone());
@@ -189,6 +198,20 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         self.shared.error_writable(error);
     }
 
+    /// Ends the readable side for a writable side that went away without closing.
+    fn writable_dropped(&self) {
+        if self.readable_controller.is_closed_or_errored() {
+            return;
+        }
+        self.shared.unclosed.store(true, Ordering::Release);
+        match self.shared.unclosed_error(&self.readable_controller) {
+            Some(error) => {
+                let _ = self.readable_controller.error(error);
+            }
+            None => self.shared.backpressure.wake_all(),
+        }
+    }
+
     /// Closes the readable side and errors the writable side of the stream
     pub fn terminate(&self) -> StreamResult<()> {
         self.readable_controller.close()?;
@@ -279,6 +302,9 @@ struct Shared {
     /// The first error sent to the writable side from here. The writable side stores it only when
     /// its own task runs, and a write waiting in the transform has to fail with it before that.
     writable_error: std::sync::Mutex<Option<StreamError>>,
+    /// The writable side is gone and was not closed. The readable side errors for it once its
+    /// queue is empty, since an error discards what is queued.
+    unclosed: AtomicBool,
 }
 
 impl Shared {
@@ -298,6 +324,32 @@ impl Shared {
             controller
                 .is_aborted()
                 .then(|| StreamError::Aborted(controller.abort_reason()))
+        })
+    }
+
+    /// What the readable side fails with if the writable side went away without closing and
+    /// everything it wrote has been read.
+    fn unclosed_error<O: MaybeSend + 'static>(
+        &self,
+        readable: &ReadableStreamDefaultController<O>,
+    ) -> Option<StreamError> {
+        let drained = readable.desired_size() == Some(self.backpressure.high_water_mark);
+        (self.unclosed.load(Ordering::Acquire) && drained).then(|| {
+            "The writable side of the TransformStream was dropped without being closed".into()
+        })
+    }
+
+    /// Resolves once the `round` that a `pull()` released is over, or no chunk will end it.
+    fn poll_applied<O: MaybeSend + 'static>(
+        &self,
+        cx: &mut Context<'_>,
+        round: usize,
+        readable: &ReadableStreamDefaultController<O>,
+    ) -> Poll<()> {
+        poll_registered(&self.backpressure.pull_waker, cx, || {
+            self.backpressure.round() != round
+                || self.unclosed.load(Ordering::Acquire)
+                || readable.is_closed_or_errored()
         })
     }
 
@@ -399,18 +451,6 @@ impl Backpressure {
         Some(round | 1)
     }
 
-    /// Resolves once the `round` that a `pull()` released is over.
-    fn poll_applied<O: MaybeSend + 'static>(
-        &self,
-        cx: &mut Context<'_>,
-        round: usize,
-        readable: &ReadableStreamDefaultController<O>,
-    ) -> Poll<()> {
-        poll_registered(&self.pull_waker, cx, || {
-            self.round() != round || readable.is_closed_or_errored()
-        })
-    }
-
     /// Makes both waiters look again at how the stream stands.
     fn wake_all(&self) {
         self.task_waker.wake();
@@ -477,9 +517,10 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
         if let Some(round) = self.shared.backpressure.release(controller.desired_size()) {
             // The readable side pulls again as soon as this returns and there is room, so
             // returning before a chunk came would spin while the upstream is still working.
-            poll_fn(|cx| self.shared.backpressure.poll_applied(cx, round, controller)).await;
+            poll_fn(|cx| self.shared.poll_applied(cx, round, controller)).await;
         }
-        Ok(())
+        // With chunks still queued, the read that takes the next one brings another pull.
+        self.shared.unclosed_error(controller).map_or(Ok(()), Err)
     }
 
     async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
@@ -674,7 +715,10 @@ where
                 return outcome;
             }
 
-            None => return Ok(()),
+            None => {
+                controller.writable_dropped();
+                return Ok(());
+            }
         }
     }
 }

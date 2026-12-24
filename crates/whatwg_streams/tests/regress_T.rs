@@ -9,8 +9,8 @@ use std::sync::{
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
-    QueuingStrategy, StreamError, StreamResult, TransformStream, TransformStreamDefaultController,
-    Transformer,
+    CountQueuingStrategy, QueuingStrategy, ReadableStream, StreamError, StreamPipeOptions,
+    StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
 };
 
 type Controller = TransformStreamDefaultController<u32>;
@@ -326,6 +326,108 @@ mod parked_write {
             let expected = "upstream failed";
             assert_eq!(message(timeout(parked).await), expected);
             assert_eq!(transformed.load(SeqCst), 0, "transform() ran after error");
+        });
+    }
+}
+
+mod dropped_side {
+    use super::*;
+
+    fn assert_dropped_writable(result: StreamResult<Option<u32>>) {
+        let error = result.expect_err("a dropped writable is not a clean end");
+        assert!(
+            error.to_string().contains("without being closed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn dropped_writable_errors_readable() {
+        run(|| async {
+            for high_water_mark in [0, 4] {
+                let (readable, writable) = TransformStream::builder(Identity::default())
+                    .readable_strategy(CountQueuingStrategy::new(high_water_mark))
+                    .spawn(spawn)
+                    .split();
+                let (_locked, reader) = readable.get_reader().unwrap();
+                drop(writable);
+                assert_dropped_writable(timeout(reader.closed()).await.map(|()| None));
+                assert_dropped_writable(timeout(reader.read()).await);
+            }
+        });
+    }
+
+    #[test]
+    fn dropped_writable_keeps_queued_chunks() {
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Identity::default())
+                .readable_strategy(CountQueuingStrategy::new(4))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                timeout(writer.write(1)).await.unwrap();
+                timeout(writer.write(2)).await.unwrap();
+            }
+            drop(writable);
+            settle().await;
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+            assert_dropped_writable(timeout(reader.read()).await);
+        });
+    }
+
+    #[test]
+    fn dropped_writable_after_terminate_is_a_clean_end() {
+        struct First;
+        impl Transformer<u32, u32> for First {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut Controller,
+            ) -> StreamResult<()> {
+                controller.enqueue(chunk)?;
+                controller.terminate()
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(First)
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                timeout(writer.write(1)).await.unwrap();
+            }
+            drop(writable);
+            settle().await;
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn pipe_through_prevent_close_does_not_hang() {
+        run(|| async {
+            for high_water_mark in [0, 4] {
+                let transform = TransformStream::builder(Identity::default())
+                    .readable_strategy(CountQueuingStrategy::new(high_water_mark))
+                    .spawn(spawn);
+                let options = StreamPipeOptions {
+                    prevent_close: true,
+                    ..Default::default()
+                };
+                let output = ReadableStream::from_vec(vec![1, 2])
+                    .spawn(spawn)
+                    .pipe_through(transform, Some(options))
+                    .spawn(spawn);
+                let (_locked, reader) = output.get_reader().unwrap();
+                assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+                assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+                assert_dropped_writable(timeout(reader.read()).await);
+            }
         });
     }
 }
