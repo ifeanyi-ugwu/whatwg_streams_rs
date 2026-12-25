@@ -178,6 +178,8 @@ The documentation of `get_reader`, `get_writer`, `pipe_to` and `WritableStreamDe
 - `writer_desired_size_goes_negative`
 - `dropped_pipe_returns_its_held_chunk`, `dropped_pipe_returns_its_held_bytes` and
   `a_refused_write_returns_the_chunk_to_the_source`
-- `dropped_output_ends_a_pipe_with_a_stuck_transform` and `a_plain_pipe_waits_for_a_stuck_transform`
+- `dropped_output_ends_a_pipe_with_a_stuck_transform`,
+  `dropped_output_ends_a_pipe_whose_transform_is_stuck_in_start` and
+  `a_plain_pipe_waits_for_a_stuck_transform`
 - `late_signal_ends_a_stuck_write`, `late_signal_ends_a_write_that_the_pipe_did_not_make` and
   `late_signal_with_prevent_abort_leaves_the_sink_alone`

@@ -487,6 +487,92 @@ mod stuck_transform {
         });
     }
 
+    /// Nothing has been written here, so the pipe is past its writes and waits for its close or abort.
+    #[test]
+    fn dropped_output_ends_a_pipe_whose_transform_is_stuck_in_start() {
+        struct StuckStart(#[allow(dead_code)] Arc<()>);
+
+        impl Transformer<u32, u32> for StuckStart {
+            async fn start(
+                &mut self,
+                _controller: &mut TransformStreamDefaultController<u32>,
+            ) -> StreamResult<()> {
+                std::future::pending().await
+            }
+
+            async fn transform(
+                &mut self,
+                _chunk: u32,
+                _controller: &mut TransformStreamDefaultController<u32>,
+            ) -> StreamResult<()> {
+                unreachable!("start() never returns")
+            }
+        }
+
+        run(|| async {
+            for error in [None, Some("no disk".into())] {
+                let alive = Arc::new(());
+                let transform = TransformStream::builder(StuckStart(alive.clone())).spawn(spawn);
+                let (output, pipe) = ReadableStream::builder(Ends(error.clone()))
+                    .spawn(spawn)
+                    .pipe_through(transform, None)
+                    .prepare();
+                let pipe = spawn(pipe);
+                settle().await;
+                assert!(!pipe.is_finished());
+
+                drop(output);
+                assert!(timeout(pipe).await.unwrap().is_err(), "source: {error:?}");
+                settle().await;
+                assert_eq!(Arc::strong_count(&alive), 1, "source: {error:?}");
+            }
+        });
+    }
+
+    /// The output is dropped at any moment of the pipe's life, a shutdown included.
+    #[cfg(feature = "send")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_output_ends_a_pipe_with_a_stuck_transform_across_threads() {
+        for round in 0..500 {
+            let (alive, transform) = stuck();
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let source = ReadableStream::builder(OneThen(
+                false,
+                move |controller: &ReadableStreamDefaultController<u32>| match round % 4 {
+                    0 => controller.close(),
+                    1 => controller.error("no disk".into()),
+                    _ => Ok(()),
+                },
+            ))
+            .spawn(spawn);
+            let (output, pipe) = source.pipe_through(transform, Some(options)).prepare();
+            let pipe = spawn(pipe);
+            for _ in 0..round % 7 {
+                tokio::task::yield_now().await;
+            }
+            let fire = spawn(async move {
+                if round % 4 == 3 {
+                    controller.abort(None);
+                }
+            });
+            drop(output);
+
+            let result = timeout(pipe).await.unwrap();
+            assert!(result.is_err(), "round {round}");
+            fire.await.unwrap();
+            timeout(async {
+                while Arc::strong_count(&alive) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+    }
+
     /// The caller of `pipe_to` holds the destination, so the transform is still in use.
     #[test]
     fn a_plain_pipe_waits_for_a_stuck_transform() {
@@ -663,5 +749,52 @@ mod late_signal {
             }
             assert!(!sink.controller().is_aborted());
         });
+    }
+
+    /// The failure, the signal and the pipe's own steps meet in a different order each time.
+    #[cfg(feature = "send")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn late_signal_ends_a_stuck_write_across_threads() {
+        for round in 0..500 {
+            let sink = UntilAborted::default();
+            let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
+            let mut source = ReadableStream::builder(OneThen(
+                false,
+                move |controller: &ReadableStreamDefaultController<u32>| match round % 3 {
+                    0 => Ok(()),
+                    1 => controller.close(),
+                    _ => controller.error("no disk".into()),
+                },
+            ))
+            .spawn(spawn);
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let pipe = spawn(async move { source.pipe_to(&mut destination, Some(options)).await });
+            timeout(async {
+                while sink.0.lock().unwrap().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+
+            let failing = sink.controller();
+            let fail = spawn(async move { failing.error("disk full".into()) });
+            let fire = spawn(async move {
+                for _ in 0..round % 5 {
+                    tokio::task::yield_now().await;
+                }
+                controller.abort(Some("enough".into()));
+            });
+            let error = timeout(pipe).await.unwrap().unwrap_err().to_string();
+            assert!(
+                ["disk full", "no disk", "enough"].contains(&error.as_str()),
+                "round {round}: {error}"
+            );
+            fail.await.unwrap();
+            fire.await.unwrap();
+        }
     }
 }
