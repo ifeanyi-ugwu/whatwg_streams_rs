@@ -231,7 +231,7 @@ async fn test_abort_stream() {
     assert_eq!(reader.read().await.unwrap(), Some("HELLO".to_string()));
 
     // Per spec: abort() resolves with Ok — it's the readable that errors, not the abort call.
-    let abort_result = writer.abort(Some("Test abort".to_string())).await;
+    let abort_result = writer.abort(Some("Test abort".into())).await;
     assert!(abort_result.is_ok(), "abort() must resolve per spec");
 
     // Subsequent reads should fail

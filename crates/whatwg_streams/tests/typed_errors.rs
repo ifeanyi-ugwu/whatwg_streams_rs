@@ -9,8 +9,9 @@ use std::{
 };
 use support::{run, spawn, timeout};
 use whatwg_streams::{
-    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult, WritableSink, WritableStream,
+    AbortController, ReadableByteSource, ReadableByteStreamController, ReadableSource,
+    ReadableStream, ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult,
+    TransformStream, TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
     WritableStreamDefaultController, impl_stream_error_from,
 };
 
@@ -161,5 +162,245 @@ fn a_second_close_names_the_state_that_refused_it() {
         assert_eq!(timeout(writer.close()).await, Err(StreamError::Closing));
         assert_eq!(timeout(close).await, Ok(()));
         assert_eq!(timeout(writer.close()).await, Err(StreamError::Closed));
+    });
+}
+
+#[test]
+fn a_refused_async_write_close_is_a_broken_pipe() {
+    struct DiscardBytes;
+    impl WritableSink<Vec<u8>> for DiscardBytes {
+        async fn write(
+            &mut self,
+            _chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    run(|| async {
+        let mut stream = WritableStream::builder(DiscardBytes).spawn(spawn);
+        {
+            let mut close = Box::pin(stream.close());
+            assert!(futures::poll!(&mut close).is_pending());
+        }
+
+        let refused = timeout(futures::AsyncWriteExt::close(&mut stream)).await;
+
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    });
+}
+
+type Reasons = Arc<Mutex<Vec<Option<StreamError>>>>;
+
+/// Produces and discards nothing. Records the reasons it is cancelled or aborted with.
+#[derive(Clone, Default)]
+struct Recorder {
+    reasons: Reasons,
+}
+
+impl Recorder {
+    fn only_reason(&self) -> Option<StreamError> {
+        let reasons = self.reasons.lock().unwrap();
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        reasons[0].clone()
+    }
+}
+
+impl ReadableSource<u32> for Recorder {
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.reasons.lock().unwrap().push(reason);
+        Ok(())
+    }
+}
+
+impl WritableSink<u32> for Recorder {
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
+
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.reasons.lock().unwrap().push(reason);
+        Ok(())
+    }
+}
+
+impl Transformer<u32, u32> for Recorder {
+    async fn transform(
+        &mut self,
+        chunk: u32,
+        controller: &mut TransformStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        controller.enqueue(chunk)
+    }
+
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.reasons.lock().unwrap().push(reason);
+        Ok(())
+    }
+}
+
+#[test]
+fn typed_error_survives_two_pipes() {
+    run(|| async {
+        let items = futures::stream::iter([Ok(1), Err(BadRecord(2))]);
+        let transformers = [Recorder::default(), Recorder::default()];
+        let [first, second] = transformers
+            .clone()
+            .map(|transformer| TransformStream::builder(transformer).spawn(spawn));
+        let output = ReadableStream::try_from_stream(items)
+            .spawn(spawn)
+            .pipe_through(first, None)
+            .spawn(spawn)
+            .pipe_through(second, None)
+            .spawn(spawn);
+        let (_lock, reader) = output.get_reader().unwrap();
+
+        let error = timeout(async {
+            loop {
+                match reader.read().await {
+                    Ok(chunk) => assert!(chunk.is_some(), "a clean end"),
+                    Err(error) => break error,
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(error.downcast_ref(), Some(&BadRecord(2)));
+        for transformer in transformers {
+            assert_eq!(transformer.only_reason(), Some(error.clone()));
+        }
+    });
+}
+
+#[test]
+fn a_destination_error_reaches_the_source_with_its_type() {
+    struct Failing;
+    impl WritableSink<u32> for Failing {
+        async fn start(
+            &mut self,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Err(BadRecord(3).into())
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    run(|| async {
+        let source = Recorder::default();
+        let destination = WritableStream::builder(Failing).spawn(spawn);
+        let transformer = Recorder::default();
+        let transform = TransformStream::builder(transformer.clone()).spawn(spawn);
+        let output = ReadableStream::builder(source.clone())
+            .spawn(spawn)
+            .pipe_through(transform, None)
+            .spawn(spawn);
+
+        let error = timeout(output.pipe_to(&destination, None)).await;
+        let error = error.unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&BadRecord(3)));
+        assert_eq!(transformer.only_reason(), Some(error.clone()));
+        timeout(async {
+            while source.reasons.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(source.only_reason(), Some(error));
+    });
+}
+
+#[test]
+fn abort_reason_is_the_stream_error() {
+    run(|| async {
+        for reason in [Some(StreamError::from(BadRecord(4))), None] {
+            let sink = Recorder::default();
+            let stream = WritableStream::builder(sink.clone()).spawn(spawn);
+            let (_lock, writer) = stream.get_writer().unwrap();
+
+            let queued = writer.write(1);
+            let abort = timeout(writer.abort(reason.clone())).await;
+            assert_eq!(abort, Ok(()));
+
+            let expected = reason.clone().unwrap_or(StreamError::Aborted);
+            assert_eq!(sink.only_reason(), reason);
+            assert_eq!(timeout(queued).await, Err(expected.clone()));
+            assert_eq!(timeout(writer.write(2)).await, Err(expected.clone()));
+            assert_eq!(timeout(writer.closed()).await, Err(expected));
+        }
+    });
+}
+
+#[test]
+fn signal_reason_is_the_pipe_error() {
+    run(|| async {
+        for reason in [Some(StreamError::from(BadRecord(5))), None] {
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let (source, sink) = (Recorder::default(), Recorder::default());
+            let readable = ReadableStream::builder(source.clone()).spawn(spawn);
+            let writable = WritableStream::builder(sink.clone()).spawn(spawn);
+            let mut pipe = Box::pin(readable.pipe_to(&writable, Some(options)));
+            assert!(futures::poll!(&mut pipe).is_pending());
+
+            controller.abort(reason.clone());
+
+            let expected = reason.clone().unwrap_or(StreamError::Aborted);
+            assert_eq!(timeout(pipe).await, Err(expected));
+            assert_eq!(controller.signal().reason(), reason);
+            assert_eq!(source.only_reason(), reason);
+            assert_eq!(sink.only_reason(), reason);
+        }
+    });
+}
+
+#[test]
+fn tee_joins_two_typed_reasons() {
+    run(|| async {
+        let source = Recorder::default();
+        let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+        let (first, second) = stream.tee().spawn(spawn).unwrap();
+        let (first_reason, second_reason) = (BadRecord(6).into(), StreamError::Closed);
+
+        // The order in which the branches leave does not change the order of their reasons.
+        timeout(second.cancel(Some(second_reason))).await.unwrap();
+        timeout(first.cancel(Some(first_reason))).await.unwrap();
+
+        let joined = source.only_reason().expect("both branches gave a reason");
+        assert_eq!(joined.to_string(), "bad record 6; Stream is closed");
+        let first = joined
+            .source()
+            .and_then(|source| source.downcast_ref::<StreamError>())
+            .expect("the first branch's reason is the source");
+        assert_eq!(first.downcast_ref(), Some(&BadRecord(6)));
+    });
+}
+
+#[test]
+fn tee_forwards_a_single_reason_unchanged() {
+    run(|| async {
+        let source = Recorder::default();
+        let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+        let (first, second) = stream.tee().spawn(spawn).unwrap();
+        let reason = StreamError::from(BadRecord(7));
+
+        timeout(first.cancel(None)).await.unwrap();
+        timeout(second.cancel(Some(reason.clone()))).await.unwrap();
+
+        assert_eq!(source.only_reason(), Some(reason));
     });
 }

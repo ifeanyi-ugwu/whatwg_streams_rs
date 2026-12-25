@@ -179,7 +179,7 @@ chunks in that queue?**
 | | queued chunks | `sink.abort()` runs |
 | --- | --- | --- |
 | Spec | all written first | after the last of them |
-| This impl | rejected with `Aborted` | after the write already in the sink, if there is one |
+| This impl | rejected with the signal's reason | after the write already in the sink, if there is one |
 
 The spec's "shutdown with an action" waits until every chunk that was read has been written, and only
 then performs the action, here cancelling the source and aborting the destination. With a slow sink

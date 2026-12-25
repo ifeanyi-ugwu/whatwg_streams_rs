@@ -209,7 +209,7 @@ where
     /// Abort the stream asynchronously with an optional reason.
     ///
     /// See [`WritableStream::abort`] for what this does to work in progress.
-    pub async fn abort(&self, reason: Option<String>) -> StreamResult<()> {
+    pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.stream.request_abort(reason).await
     }
 

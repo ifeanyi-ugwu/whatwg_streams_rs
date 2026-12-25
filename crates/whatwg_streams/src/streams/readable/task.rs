@@ -22,7 +22,7 @@ struct QueuedChunk<T> {
 }
 
 struct CancelRequest {
-    reason: Option<String>,
+    reason: Option<StreamError>,
     completion: oneshot::Sender<StreamResult<()>>,
 }
 

@@ -36,7 +36,7 @@ enum TransformCommand<I> {
         completion: oneshot::Sender<StreamResult<()>>,
     },
     Abort {
-        reason: Option<String>,
+        reason: Option<StreamError>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
 }
@@ -343,6 +343,11 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// both `readable.cancel(reason)` and `writable.abort(reason)`. Use it to release
     /// any resources the transformer holds (upstream handles, file descriptors, etc.).
     ///
+    /// The other side then fails with `reason`. Without one, it fails with
+    /// [`StreamError::Aborted`] after an abort and [`StreamError::Canceled`] after a cancel. A pipe
+    /// that broke passes on the error that broke it, which [`StreamError::downcast_ref`] returns with
+    /// its own type.
+    ///
     /// It runs even if [`start`](Self::start) fails, when the `cancel()` or `abort()` came first,
     /// and after a `start` or [`transform`](Self::transform) that a `cancel()`
     /// [interrupted](Self#interrupted-calls).
@@ -353,7 +358,7 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// `cancel()` too, because it errors the writable side.
     fn cancel(
         &mut self,
-        #[allow(unused)] reason: Option<String>,
+        #[allow(unused)] reason: Option<StreamError>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend {
         future::ready(Ok(()))
     }
@@ -366,7 +371,7 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
 // ReadableStream type parameter.
 type CancelTx = UnboundedSender<CancelRequest>;
 type CancelRx = UnboundedReceiver<CancelRequest>;
-type CancelRequest = (Option<String>, oneshot::Sender<StreamResult<()>>);
+type CancelRequest = (Option<StreamError>, oneshot::Sender<StreamResult<()>>);
 
 /// What the transform's controllers and the readable side's source both act on.
 struct Shared {
@@ -406,7 +411,7 @@ impl Shared {
             let controller = &self.writable_controller;
             controller
                 .is_aborted()
-                .then(|| StreamError::Aborted(controller.abort_reason()))
+                .then(|| controller.abort_reason().unwrap_or(StreamError::Aborted))
         })
     }
 
@@ -628,7 +633,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
         self.cancelled = true;
         // The writable is errored by the task *after* Transformer::cancel() runs, not
         // pre-emptively: the spec errors it with the cancel reason only when the algorithm
@@ -639,16 +644,12 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
         match self.cancel_tx.unbounded_send((reason.clone(), result_tx)) {
             Ok(()) => result_rx.await.unwrap_or(Err(StreamError::TaskDropped)),
             Err(_) => {
-                self.shared.error_writable(cancel_error(reason));
+                self.shared
+                    .error_writable(reason.unwrap_or(StreamError::Canceled));
                 self.shared.late_cancel()
             }
         }
     }
-}
-
-/// What the writable side fails with once the readable side is cancelled.
-fn cancel_error(reason: Option<String>) -> StreamError {
-    reason.map_or(StreamError::Canceled, |reason| reason.as_str().into())
 }
 
 /// Writable sink
@@ -743,7 +744,7 @@ impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
             .await
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
         self.request(|completion| TransformCommand::Abort { reason, completion })
             .await
     }
@@ -996,7 +997,7 @@ async fn fail<O: MaybeSend + 'static>(
 async fn abort<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     transformer: &mut T,
     controller: &TransformStreamDefaultController<O>,
-    reason: Option<String>,
+    reason: Option<StreamError>,
 ) -> StreamResult<()>
 where
     T: Transformer<I, O>,
@@ -1006,7 +1007,7 @@ where
     // If the cancel failed or errored the controller, that error already stands on both sides and
     // the readable's stored error must not become the reason.
     let error = match &outcome {
-        Ok(()) => StreamError::Aborted(reason),
+        Ok(()) => reason.unwrap_or(StreamError::Aborted),
         Err(error) => error.clone(),
     };
     let _ = controller.error(error);
@@ -1033,7 +1034,7 @@ where
         outcome = controller.shared.raised_error().map_or(Ok(()), Err);
     }
     let error = match &outcome {
-        Ok(()) => cancel_error(reason),
+        Ok(()) => reason.unwrap_or(StreamError::Canceled),
         Err(error) => error.clone(),
     };
     controller.error_writable(error);

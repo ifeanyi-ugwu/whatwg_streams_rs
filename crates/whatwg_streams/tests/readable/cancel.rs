@@ -2,7 +2,7 @@
 
 use whatwg_streams::{
     CountQueuingStrategy, ReadableSource, ReadableStream, ReadableStreamDefaultController,
-    StreamResult,
+    StreamError, StreamResult,
 };
 
 struct CountingSource {
@@ -20,8 +20,8 @@ impl ReadableSource<u32> for CountingSource {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-        *self.cancel_reason.lock().unwrap() = reason;
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        *self.cancel_reason.lock().unwrap() = reason.map(|reason| reason.to_string());
         Ok(())
     }
 }
@@ -158,8 +158,8 @@ async fn cancel_while_pull_in_flight_calls_source_cancel() {
             Ok(())
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            *self.cancel_reason.lock().unwrap() = reason;
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            *self.cancel_reason.lock().unwrap() = reason.map(|reason| reason.to_string());
             Ok(())
         }
     }

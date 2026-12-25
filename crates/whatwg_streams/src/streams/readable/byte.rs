@@ -283,7 +283,7 @@ where
         self.0.byte_stream().closed().await
     }
 
-    pub async fn cancel(&self, reason: Option<String>) -> Result<(), StreamError> {
+    pub async fn cancel(&self, reason: Option<StreamError>) -> Result<(), StreamError> {
         let (tx, rx) = oneshot::channel();
         self.0
             .command_tx
@@ -357,7 +357,7 @@ impl<Source, LockState> Drop for ReadableStreamBYOBReader<Source, LockState> {
 
 // ----------- Byte Stream Task Implementation -----------
 struct CancelRequest {
-    reason: Option<String>,
+    reason: Option<StreamError>,
     completion: oneshot::Sender<StreamResult<()>>,
 }
 

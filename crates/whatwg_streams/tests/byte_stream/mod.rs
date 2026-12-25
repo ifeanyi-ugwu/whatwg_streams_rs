@@ -2,7 +2,7 @@
 
 use whatwg_streams::{
     ByteLengthQueuingStrategy, Bytes, BytesMut, ReadableByteSource, ReadableByteStreamController,
-    ReadableStream, StreamResult,
+    ReadableStream, StreamError, StreamResult,
 };
 
 struct ChunkedByteSource {
@@ -27,8 +27,8 @@ impl ReadableByteSource for ChunkedByteSource {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-        *self.cancel_reason.lock().unwrap() = reason;
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        *self.cancel_reason.lock().unwrap() = reason.map(|reason| reason.to_string());
         Ok(())
     }
 }
@@ -466,7 +466,7 @@ async fn byte_tee_cancelling_both_branches_cancels_source() {
             controller.enqueue(b"data".to_vec())?;
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             self.cancels.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }

@@ -1,4 +1,4 @@
-use super::{readable::ReadableByteStreamController, shared::StreamResult};
+use super::{error::StreamError, readable::ReadableByteStreamController, shared::StreamResult};
 use crate::platform::MaybeSend;
 
 /// Where a byte stream's bytes come from.
@@ -40,9 +40,12 @@ pub trait ReadableByteSource: MaybeSend + 'static {
 
     /// Called when the consumer cancels the stream, unless it has already closed or errored. A
     /// `start` or `pull` still in flight is dropped first, at whatever `.await` it had reached.
+    ///
+    /// A pipe whose destination failed cancels with the destination's error, which
+    /// [`StreamError::downcast_ref`] returns with its own type.
     fn cancel(
         &mut self,
-        #[allow(unused)] reason: Option<String>,
+        #[allow(unused)] reason: Option<StreamError>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend {
         async { Ok(()) }
     }

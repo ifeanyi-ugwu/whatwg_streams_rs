@@ -103,8 +103,8 @@ impl WritableSink<String> for TestSink {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        let reason_str = reason.as_deref().unwrap_or("no reason");
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        let reason_str = reason.map_or("no reason".to_string(), |reason| reason.to_string());
         self.log_operation(&format!("abort called with reason: {}", reason_str));
         self.log_operation("abort completed");
         Ok(())
@@ -271,7 +271,7 @@ async fn handles_abort_with_reason() {
     writer.write("item2".to_string()).await.unwrap();
 
     writer
-        .abort(Some("Test abort reason".to_string()))
+        .abort(Some("Test abort reason".into()))
         .await
         .unwrap();
 

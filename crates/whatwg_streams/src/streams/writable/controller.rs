@@ -18,7 +18,7 @@ pub(super) struct ControllerMsg {
 pub(super) enum Failure {
     Error(StreamError),
     Abort {
-        reason: Option<String>,
+        reason: Option<StreamError>,
         completion: Completion,
     },
 }
@@ -46,7 +46,7 @@ pub struct WritableStreamDefaultController {
     tx: UnboundedSender<ControllerMsg>,
     requests: Requests,
     abort_requested: SharedPtr<AtomicBool>,
-    abort_reason: SharedPtr<RwLock<Option<String>>>,
+    abort_reason: SharedPtr<RwLock<Option<StreamError>>>,
     abort_wakers: WakerSet,
 }
 
@@ -76,7 +76,7 @@ impl WritableStreamDefaultController {
 
     pub(super) fn send_abort(
         &self,
-        reason: Option<String>,
+        reason: Option<StreamError>,
         completion: Completion,
     ) -> StreamResult<()> {
         self.send(Failure::Abort { reason, completion })
@@ -97,7 +97,7 @@ impl WritableStreamDefaultController {
     ///
     /// [`abort_future()`]: Self::abort_future
     /// [`with_abort()`]: Self::with_abort
-    pub fn abort_reason(&self) -> Option<String> {
+    pub fn abort_reason(&self) -> Option<StreamError> {
         self.abort_reason.read().clone()
     }
 
@@ -106,7 +106,7 @@ impl WritableStreamDefaultController {
     ///
     /// The reason is stored before the flag so a waiter that observes the flag also sees
     /// the reason.
-    pub(super) fn request_abort(&self, reason: Option<String>) {
+    pub(super) fn request_abort(&self, reason: Option<StreamError>) {
         if self.is_aborted() {
             return;
         }
@@ -137,7 +137,7 @@ impl WritableStreamDefaultController {
     ///     ) -> StreamResult<()> {
     ///         tokio::select! {
     ///             _ = controller.abort_future() => {
-    ///                 Err(StreamError::Aborted(controller.abort_reason()))
+    ///                 Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
     ///             }
     ///             saved = self.save(chunk) => saved,
     ///         }
@@ -163,8 +163,9 @@ impl WritableStreamDefaultController {
 
     /// Races a future against the abort signal.
     ///
-    /// If the abort fires first, drops the future and returns [`StreamError::Aborted`] with
-    /// the abort's reason. Otherwise, returns the result of the future wrapped in `Ok`.
+    /// If the abort fires first, drops the future and returns the abort's reason, or
+    /// [`StreamError::Aborted`] if it has none. Otherwise, returns the result of the future wrapped
+    /// in `Ok`.
     ///
     /// # Example
     ///
@@ -198,7 +199,9 @@ impl WritableStreamDefaultController {
             futures::pin_mut!(fut, abort);
             match select(fut, abort).await {
                 Either::Left((value, _)) => Ok(value),
-                Either::Right(((), _)) => Err(StreamError::Aborted(controller.abort_reason())),
+                Either::Right(((), _)) => {
+                    Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
+                }
             }
         }
     }

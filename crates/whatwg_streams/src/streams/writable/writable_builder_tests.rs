@@ -67,7 +67,7 @@ impl WritableSink<String> for TestSink {
         Ok(())
     }
 
-    async fn abort(&mut self, _reason: Option<String>) -> Result<(), StreamError> {
+    async fn abort(&mut self, _reason: Option<StreamError>) -> Result<(), StreamError> {
         Ok(())
     }
 }

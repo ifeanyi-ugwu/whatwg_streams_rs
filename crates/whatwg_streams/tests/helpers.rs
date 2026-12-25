@@ -1,6 +1,6 @@
 //! Shared sink and source helpers used across the WPT integration suite.
 
-use whatwg_streams::{StreamResult, WritableSink, WritableStreamDefaultController};
+use whatwg_streams::{StreamError, StreamResult, WritableSink, WritableStreamDefaultController};
 
 // ── CollectSink ───────────────────────────────────────────────────────────────
 
@@ -27,8 +27,8 @@ impl<T: Send + 'static> WritableSink<T> for CollectSink<T> {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        *self.aborted.lock().unwrap() = reason;
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        *self.aborted.lock().unwrap() = reason.map(|reason| reason.to_string());
         Ok(())
     }
 }
@@ -58,8 +58,8 @@ impl WritableSink<u32> for LifecycleSink {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        *self.aborted.lock().unwrap() = reason;
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        *self.aborted.lock().unwrap() = reason.map(|reason| reason.to_string());
         Ok(())
     }
 }

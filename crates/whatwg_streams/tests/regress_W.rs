@@ -94,7 +94,8 @@ impl WritableSink<u32> for ProbeSink {
         self.0.close_error.map_or(Ok(()), |e| Err(e.into()))
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        let reason = reason.map(|reason| reason.to_string());
         self.0.note(format!("abort {reason:?}"));
         Ok(())
     }
@@ -152,6 +153,7 @@ mod ending {
     #[test]
     fn abort_rejects_queued_close() {
         run(|| async {
+            let reason = StreamError::from("stop");
             let probe = Probe::holding_writes();
             let (_locked, writer) = probe.stream(1).get_writer().unwrap();
 
@@ -159,15 +161,12 @@ mod ending {
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
             timeout(probe.started.notified()).await;
-            let mut abort = Box::pin(writer.abort(Some("stop".into())));
+            let mut abort = Box::pin(writer.abort(Some(reason.clone())));
             assert!(abort.as_mut().now_or_never().is_none());
             tokio::task::yield_now().await;
             probe.release_write();
 
-            assert_eq!(
-                timeout(close).await,
-                Err(StreamError::Aborted(Some("stop".into())))
-            );
+            assert_eq!(timeout(close).await, Err(reason));
             assert_eq!(timeout(write).await, Ok(()));
             assert_eq!(timeout(abort).await, Ok(()));
             assert_eq!(
@@ -188,8 +187,8 @@ mod ending {
             })
             .await;
 
-            assert_eq!(write, Err(StreamError::Aborted(None)));
-            assert_eq!(close, Err(StreamError::Aborted(None)));
+            assert_eq!(write, Err(StreamError::Aborted));
+            assert_eq!(close, Err(StreamError::Aborted));
             assert_eq!(abort, Ok(()));
             assert_eq!(probe.calls(), ["abort None", "dropped"]);
         });
@@ -281,7 +280,7 @@ mod ending {
             let mut abort = Box::pin(writer.abort(None));
             assert!(abort.as_mut().now_or_never().is_none());
 
-            assert_eq!(timeout(flush).await, Err(StreamError::Aborted(None)));
+            assert_eq!(timeout(flush).await, Err(StreamError::Aborted));
             probe.release_write();
             assert_eq!(timeout(abort).await, Ok(()));
         });
@@ -312,6 +311,7 @@ mod ending {
     #[test]
     fn inflight_close_failure_rejects_abort() {
         run(|| async {
+            let reason = StreamError::from("late");
             let probe = Probe {
                 close_error: Some("sync failed"),
                 ..Probe::holding_close()
@@ -321,7 +321,7 @@ mod ending {
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
             timeout(probe.started.notified()).await;
-            let mut abort = Box::pin(writer.abort(Some("late".into())));
+            let mut abort = Box::pin(writer.abort(Some(reason.clone())));
             assert!(abort.as_mut().now_or_never().is_none());
             tokio::task::yield_now().await;
             probe.release_close();
@@ -329,10 +329,7 @@ mod ending {
             assert_eq!(message(timeout(close).await), "sync failed");
             assert_eq!(message(timeout(abort).await), "sync failed");
             // The abort errored the stream first, so its reason is the stored error.
-            assert_eq!(
-                timeout(writer.closed()).await,
-                Err(StreamError::Aborted(Some("late".into())))
-            );
+            assert_eq!(timeout(writer.closed()).await, Err(reason));
         });
     }
 
@@ -351,7 +348,7 @@ mod ending {
             let controller = self.controller.clone().unwrap();
             self.entered.notify_one();
             controller.abort_future().await;
-            Err(StreamError::Aborted(controller.abort_reason()))
+            Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
         }
     }
 
@@ -401,12 +398,10 @@ mod ending {
             assert!(close.as_mut().now_or_never().is_none());
             timeout(entered.notified()).await;
 
-            let given_up = Err(StreamError::Aborted(Some("too slow".into())));
-            assert_eq!(
-                timeout(writer.abort(Some("too slow".into()))).await,
-                given_up
-            );
-            assert_eq!(timeout(close).await, given_up);
+            let reason = StreamError::from("too slow");
+            let abort = timeout(writer.abort(Some(reason.clone()))).await;
+            assert_eq!(abort, Err(reason.clone()));
+            assert_eq!(timeout(close).await, Err(reason));
         });
     }
 
@@ -423,13 +418,14 @@ mod ending {
     #[test]
     fn abort_of_errored_stream_releases_running_write() {
         run(|| async {
+            let reason = StreamError::from("second");
             let (entered, stream) = hanging("write after error");
             let (_locked, writer) = stream.get_writer().unwrap();
             let write = writer.write(1);
             timeout(entered.notified()).await;
 
             let aborts = timeout(join_all([
-                writer.abort(Some("second".into())).boxed_local(),
+                writer.abort(Some(reason.clone())).boxed_local(),
                 writer.abort(Some("third".into())).boxed_local(),
             ]))
             .await;
@@ -437,27 +433,22 @@ mod ending {
             for abort in aborts {
                 assert_eq!(message(abort), "first");
             }
-            assert_eq!(
-                timeout(write).await,
-                Err(StreamError::Aborted(Some("second".into())))
-            );
+            assert_eq!(timeout(write).await, Err(reason));
         });
     }
 
     #[test]
     fn earlier_abort_beats_controller_error() {
         run(|| async {
+            let reason = StreamError::from("first");
             let (writer, controller) = idle_stream(1).await;
 
-            let mut abort = Box::pin(writer.abort(Some("first".into())));
+            let mut abort = Box::pin(writer.abort(Some(reason.clone())));
             assert!(abort.as_mut().now_or_never().is_none());
             controller.error("second".into());
 
             timeout(abort).await.unwrap();
-            assert_eq!(
-                timeout(writer.closed()).await,
-                Err(StreamError::Aborted(Some("first".into())))
-            );
+            assert_eq!(timeout(writer.closed()).await, Err(reason));
         });
     }
 }
@@ -972,6 +963,7 @@ mod controller_futures {
     #[test]
     fn with_abort_borrows_sink_and_returns_reason() {
         run(|| async {
+            let reason = StreamError::from("stop");
             let entered = Arc::new(Notify::new());
             let stream = WritableStream::builder(Buffering {
                 buffer: Vec::new(),
@@ -982,11 +974,8 @@ mod controller_futures {
             let write = writer.write(1);
             timeout(entered.notified()).await;
 
-            timeout(writer.abort(Some("stop".into()))).await.unwrap();
-            assert_eq!(
-                timeout(write).await,
-                Err(StreamError::Aborted(Some("stop".into())))
-            );
+            timeout(writer.abort(Some(reason.clone()))).await.unwrap();
+            assert_eq!(timeout(write).await, Err(reason));
         });
     }
 

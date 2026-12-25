@@ -106,7 +106,7 @@ async fn handles_destination_write_errors() {
 
         fn abort(
             &mut self,
-            _reason: Option<String>,
+            _reason: Option<StreamError>,
         ) -> impl std::future::Future<Output = StreamResult<()>> {
             let abort_called = self.abort_called.clone();
             async move {
@@ -147,7 +147,7 @@ async fn handles_destination_write_errors() {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancelled.lock() = true;
             Ok(())
         }
@@ -272,13 +272,13 @@ async fn handles_source_read_errors() {
 
         fn abort(
             &mut self,
-            reason: Option<String>,
+            reason: Option<StreamError>,
         ) -> impl std::future::Future<Output = StreamResult<()>> {
             let abort_called = self.abort_called.clone();
             let abort_reason = self.abort_reason.clone();
             async move {
                 *abort_called.lock() = true;
-                *abort_reason.lock() = reason;
+                *abort_reason.lock() = reason.map(|reason| reason.to_string());
                 Ok(())
             }
         }
@@ -357,7 +357,7 @@ async fn respects_prevent_options() {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancelled.lock() = true;
             Ok(())
         }
@@ -408,7 +408,7 @@ async fn respects_prevent_options() {
 
         fn abort(
             &mut self,
-            _reason: Option<String>,
+            _reason: Option<StreamError>,
         ) -> impl std::future::Future<Output = StreamResult<()>> {
             let aborted = self.aborted.clone();
             async move {

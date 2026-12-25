@@ -93,7 +93,7 @@ impl WritableSink<u32> for HeldSink {
         Ok(())
     }
 
-    async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+    async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
         self.0.call("abort", "abort".into()).await;
         Ok(())
     }
@@ -147,7 +147,7 @@ fn settled(call: &mut Call<'_>) -> Outcome {
 }
 
 fn aborted() -> Outcome {
-    outcome(Err(StreamError::Aborted(Some("stop".into()))))
+    failed("stop")
 }
 
 fn failed(message: &str) -> Outcome {

@@ -320,7 +320,7 @@ impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
         self.locked.load(Ordering::Acquire)
     }
 
-    async fn request_abort(&self, reason: Option<String>) -> StreamResult<()> {
+    async fn request_abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
         let (completion, result) = oneshot::channel();
         self.controller.send_abort(reason, completion)?;
         result.await.unwrap_or(Err(StreamError::TaskDropped))
@@ -367,9 +367,9 @@ where
 {
     /// Abort the stream: it takes no more chunks, and the sink's [`abort`](WritableSink::abort)
     /// runs once the write in progress, if any, has finished. Queued writes then reject with
-    /// [`StreamError::Aborted`]. A queued close, and the writer's
-    /// [`closed()`](WritableStreamDefaultWriter::closed), reject once the sink's `abort` has
-    /// finished too.
+    /// `reason` itself, or with [`StreamError::Aborted`] if it is `None`. A queued close, and the
+    /// writer's [`closed()`](WritableStreamDefaultWriter::closed), reject with it once the sink's
+    /// `abort` has finished too.
     ///
     /// A write or close requested while the sink had nothing to do counts as in progress, even if
     /// the stream's task has not run since.
@@ -377,7 +377,7 @@ where
     /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
     /// [`WritableStreamDefaultController::abort_future`] to give up early, `close` included.
-    pub async fn abort(&self, reason: Option<String>) -> StreamResult<()> {
+    pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.request_abort(reason).await
     }
 
@@ -531,9 +531,12 @@ pub trait WritableSink<T: MaybeSend + 'static>: MaybeSend + Sized + 'static {
 
     /// Called when the stream is aborted with the abort reason, for reason-carrying
     /// cleanup. Not called once `close` has started — see the trait docs.
+    ///
+    /// A pipe whose source failed aborts with the source's error, which
+    /// [`StreamError::downcast_ref`] returns with its own type.
     fn abort(
         &mut self,
-        reason: Option<String>,
+        reason: Option<StreamError>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend {
         let _ = reason;
         future::ready(Ok(())) // default no-op

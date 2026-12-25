@@ -91,9 +91,9 @@ mod stuck_call {
             Ok(())
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            self.events
-                .record(format!("cancel({})", reason.unwrap_or_default()));
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            let reason = reason.map_or(String::new(), |reason| reason.to_string());
+            self.events.record(format!("cancel({reason})"));
             Ok(())
         }
     }
@@ -593,7 +593,7 @@ mod terminate {
             std::future::pending().await
         }
 
-        async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
             let controller = self.controller.lock().unwrap().clone().unwrap();
             self.terminated
                 .store(controller.terminate().is_ok(), SeqCst);

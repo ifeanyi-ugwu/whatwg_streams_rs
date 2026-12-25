@@ -270,14 +270,16 @@ tasks. Writing and then reading on the same task deadlocks. A
 
 ## Piping
 
-`pipe_to` moves every chunk into a writable stream and then closes it. An
-`AbortController` stops a pipe in flight:
+`pipe_to` moves every chunk into a writable stream and then closes it. If one end
+fails, the pipe passes that error on as the reason to cancel or abort the other end,
+and returns it. An `AbortController` stops a pipe in flight, and the pipe then returns
+the reason it was given, or `StreamError::Aborted` without one:
 
 ```rust
 use tokio::task::{LocalSet, spawn_local};
 use whatwg_streams::{
-    AbortController, ReadableStream, StreamError, StreamPipeOptions, StreamResult,
-    WritableSink, WritableStream, WritableStreamDefaultController,
+    AbortController, ReadableStream, StreamPipeOptions, StreamResult, WritableSink,
+    WritableStream, WritableStreamDefaultController,
 };
 
 struct StopAfter {
@@ -293,7 +295,7 @@ impl WritableSink<u32> for StopAfter {
     ) -> StreamResult<()> {
         self.remaining = self.remaining.saturating_sub(1);
         if self.remaining == 0 {
-            self.controller.abort(Some("enough".to_string()));
+            self.controller.abort(Some("enough".into()));
         }
         Ok(())
     }
@@ -318,10 +320,7 @@ async fn main() {
 
             let result = source.pipe_to(&destination, Some(options)).await;
 
-            assert_eq!(
-                result,
-                Err(StreamError::Aborted(Some("enough".to_string())))
-            );
+            assert_eq!(result.unwrap_err().to_string(), "enough");
         })
         .await;
 }
@@ -465,18 +464,23 @@ async fn main() {
 
 Operations return `StreamError`. Its `Other` variant wraps an error from your
 code, or a message from this crate, such as for a stream that is already locked.
-The remaining variants describe the stream's state, such as `Aborted`, `Closed`
-or `TaskDropped`.
+The remaining variants name what happened to the stream, such as `Aborted`,
+`Closed` or `TaskDropped`, or a value that a call cannot take.
 
 `impl_stream_error_from!` lets `?` convert your own error types, and
-`try_from_stream` takes any `Unpin` stream of `Result`s whose error converts:
+`try_from_stream` takes any `Unpin` stream of `Result`s whose error converts.
+`downcast_ref` gives such an error back with its own type, also at the far end of a
+pipeline:
 
 ```rust
 use std::fmt;
 use tokio::task::{LocalSet, spawn_local};
-use whatwg_streams::{ReadableStream, impl_stream_error_from};
+use whatwg_streams::{
+    ReadableStream, StreamResult, TransformStream, TransformStreamDefaultController,
+    Transformer, impl_stream_error_from,
+};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct BadRecord(u32);
 
 impl fmt::Display for BadRecord {
@@ -489,17 +493,32 @@ impl std::error::Error for BadRecord {}
 
 impl_stream_error_from!(BadRecord);
 
+struct Double;
+
+impl Transformer<u32, u32> for Double {
+    async fn transform(
+        &mut self,
+        chunk: u32,
+        controller: &mut TransformStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        controller.enqueue(chunk * 2)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     LocalSet::new()
         .run_until(async {
-            let records = futures::stream::iter([Ok(1), Err(BadRecord(2))]);
-            let stream = ReadableStream::try_from_stream(records).spawn(spawn_local);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let records = futures::stream::iter([Err(BadRecord(2))]);
+            let transform = TransformStream::builder(Double).spawn(spawn_local);
+            let output = ReadableStream::try_from_stream(records)
+                .spawn(spawn_local)
+                .pipe_through(transform, None)
+                .spawn(spawn_local);
+            let (_lock, reader) = output.get_reader().unwrap();
 
-            assert_eq!(reader.read().await.unwrap(), Some(1));
             let error = reader.read().await.unwrap_err();
-            assert_eq!(error.to_string(), "bad record 2");
+            assert_eq!(error.downcast_ref(), Some(&BadRecord(2)));
         })
         .await;
 }

@@ -14,8 +14,12 @@ type DynError = dyn Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StreamError {
+    /// The readable side of a transform was cancelled without a reason, or dropped. Its writable
+    /// side fails with this.
     Canceled,
-    Aborted(Option<String>),
+    /// The stream or the pipe was aborted, and no reason was given. An abort with a reason fails
+    /// with that reason instead.
+    Aborted,
     /// The stream takes nothing more, because its `close()` has been called.
     Closing,
     /// The stream has closed.
@@ -150,8 +154,8 @@ impl From<std::io::Error> for StreamError {
 /// that retries on either would never stop.
 ///
 /// Under `send` the result holds the `StreamError`, which
-/// [`get_ref`](std::io::Error::get_ref) returns. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
-/// only the kind and the message are kept.
+/// [`get_ref`](std::io::Error::get_ref) returns. Under `local` a `StreamError` is not
+/// `Send`, which `io::Error` requires, so only the kind and the message are kept.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
         let kind = e
@@ -224,8 +228,7 @@ impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StreamError::Canceled => write!(f, "Stream operation was canceled"),
-            StreamError::Aborted(Some(reason)) => write!(f, "Stream was aborted: {}", reason),
-            StreamError::Aborted(None) => write!(f, "Stream was aborted"),
+            StreamError::Aborted => write!(f, "Stream was aborted"),
             StreamError::Closing => write!(f, "Stream is closing"),
             StreamError::Closed => write!(f, "Stream is closed"),
             StreamError::Errored => write!(f, "Stream has failed"),

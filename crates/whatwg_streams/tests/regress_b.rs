@@ -85,8 +85,11 @@ impl ReadableByteSource for Push {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-        self.cancels.lock().unwrap().push(reason);
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.cancels
+            .lock()
+            .unwrap()
+            .push(reason.map(|reason| reason.to_string()));
         Ok(())
     }
 }
@@ -384,8 +387,11 @@ mod pull_in_progress {
             pending().await
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            self.cancels.lock().unwrap().push(reason);
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            self.cancels
+                .lock()
+                .unwrap()
+                .push(reason.map(|reason| reason.to_string()));
             Err("cleanup".into())
         }
     }

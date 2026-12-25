@@ -180,8 +180,8 @@ async fn sink_reads_abort_reason_during_in_flight_write() {
         ) -> StreamResult<()> {
             controller.abort_future().await;
             let reason = controller.abort_reason();
-            *self.observed.lock().unwrap() = reason.clone();
-            Err(StreamError::Aborted(reason))
+            *self.observed.lock().unwrap() = reason.as_ref().map(ToString::to_string);
+            Err(reason.unwrap_or(StreamError::Aborted))
         }
     }
 
@@ -323,7 +323,7 @@ async fn sink_abort_waits_for_inflight_write() {
             Ok(())
         }
 
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.abort_seen.lock().unwrap() = *self.write_done.lock().unwrap();
             Ok(())
         }
@@ -375,7 +375,7 @@ async fn sink_abort_throws_rejects_abort_promise() {
         ) -> StreamResult<()> {
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("abort threw"))
         }
     }
@@ -423,7 +423,7 @@ async fn sink_abort_not_called_when_close_already_started() {
             self.unblock.notified().await;
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.abort_called.lock().unwrap() = true;
             Ok(())
         }
@@ -486,7 +486,7 @@ async fn abort_during_write_with_queued_close_still_calls_sink_abort() {
             self.unblock.notified().await;
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.abort_called.lock().unwrap() = true;
             Ok(())
         }
@@ -557,7 +557,7 @@ async fn sink_abort_waits_for_slow_start() {
         ) -> StreamResult<()> {
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.abort_saw.lock().unwrap() = *self.start_done.lock().unwrap();
             Ok(())
         }
@@ -788,7 +788,7 @@ async fn abort_error_not_overwritten_by_later_write_rejection() {
     let write_fut = writer.write(1u32);
     let orchestrate = async {
         started.notified().await; // the sink's write() is in flight
-        let abort_fut = writer.abort(Some("error2".to_string()));
+        let abort_fut = writer.abort(Some("error2".into()));
         futures::pin_mut!(abort_fut);
         // Send the abort command while the write is still in flight, then let the write finish.
         let _ = futures::poll!(&mut abort_fut);
