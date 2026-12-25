@@ -87,7 +87,7 @@ mod backpressure {
             })
             .spawn(spawn)
             .split();
-        let (_locked, writer) = writable.get_writer().unwrap();
+        let writer = writable.get_writer();
         for _ in 0..5 {
             writer.enqueue(chunk).unwrap();
         }
@@ -121,8 +121,8 @@ mod backpressure {
                 })
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             writer.enqueue(25).unwrap();
             writer.enqueue(11).unwrap();
             settle().await;
@@ -160,7 +160,7 @@ mod backpressure {
                 })
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             timeout(writer.write(25)).await.unwrap();
             assert_eq!(*sizes.lock().unwrap(), [Some(10), Some(-15)]);
         });
@@ -206,13 +206,13 @@ mod backpressure {
                     .spawn_parts(on_its_own_thread, on_its_own_thread, on_its_own_thread)
                     .split();
                 on_its_own_thread(async move {
-                    let (_locked, writer) = writable.get_writer().unwrap();
+                    let writer = writable.get_writer();
                     for chunk in 0..CHUNKS {
                         writer.write(chunk).await.unwrap();
                     }
                     writer.close().await.unwrap();
                 });
-                let (_locked, reader) = readable.get_reader().unwrap();
+                let reader = readable.get_reader();
                 for chunk in 0..CHUNKS {
                     for _ in 0..3 {
                         assert_eq!(timeout(reader.read()).await, Ok(Some(chunk)));
@@ -241,8 +241,8 @@ mod flush {
         }
         run(|| async {
             let (readable, writable) = TransformStream::builder(BadTrailer).spawn(spawn).split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let expected = "bad trailer";
             assert_eq!(message(timeout(writer.close()).await), expected);
             assert_eq!(message(timeout(writer.closed()).await), expected);
@@ -272,8 +272,8 @@ mod flush {
             let (readable, writable) = TransformStream::builder(TerminatesThenErrors(None))
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             assert_eq!(timeout(writer.close()).await, Ok(()));
             assert_eq!(timeout(writer.closed()).await, Ok(()));
             assert_eq!(timeout(reader.read()).await, Ok(None));
@@ -287,8 +287,8 @@ mod flush {
             let (readable, writable) = TransformStream::builder(TerminatesThenErrors(Some(1)))
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             assert_eq!(message(timeout(writer.close()).await), "too late");
             assert_eq!(message(timeout(reader.read()).await), "too late");
         });
@@ -301,8 +301,8 @@ mod flush {
             let (readable, writable) = TransformStream::builder(LastChunk(slot.clone()))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
             let (read, closed) = timeout(async {
                 futures::join!(reader.read(), async {
                     settle().await;
@@ -348,8 +348,8 @@ mod parked_write {
             let (readable, writable) = TransformStream::builder(transformer.clone())
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let parked = writer.write(1);
             settle().await;
 
@@ -369,8 +369,8 @@ mod parked_write {
             let (readable, writable) = TransformStream::builder(transformer.clone())
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let parked = writer.write(1);
             settle().await;
 
@@ -413,7 +413,7 @@ mod parked_write {
             })
             .spawn(spawn)
             .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let parked = writer.write(1);
             settle().await;
 
@@ -445,7 +445,7 @@ mod dropped_side {
                     .readable_strategy(CountQueuingStrategy::new(high_water_mark))
                     .spawn(spawn)
                     .split();
-                let (_locked, reader) = readable.get_reader().unwrap();
+                let reader = readable.get_reader();
                 drop(writable);
                 assert_dropped_writable(timeout(reader.closed()).await.map(|()| None));
                 assert_dropped_writable(timeout(reader.read()).await);
@@ -460,13 +460,11 @@ mod dropped_side {
                 .readable_strategy(CountQueuingStrategy::new(4))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                timeout(writer.write(1)).await.unwrap();
-                timeout(writer.write(2)).await.unwrap();
-            }
-            drop(writable);
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
+            timeout(writer.write(1)).await.unwrap();
+            timeout(writer.write(2)).await.unwrap();
+            drop(writer);
             settle().await;
             assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
             assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
@@ -492,12 +490,10 @@ mod dropped_side {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                timeout(writer.write(1)).await.unwrap();
-            }
-            drop(writable);
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
+            timeout(writer.write(1)).await.unwrap();
+            drop(writer);
             settle().await;
             assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
             assert_eq!(timeout(reader.read()).await, Ok(None));
@@ -519,7 +515,7 @@ mod dropped_side {
                     .spawn(spawn)
                     .pipe_through(transform, Some(options))
                     .spawn(spawn);
-                let (_locked, reader) = output.get_reader().unwrap();
+                let reader = output.get_reader();
                 assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
                 assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
                 assert_dropped_writable(timeout(reader.read()).await);
@@ -534,7 +530,7 @@ mod dropped_side {
             let (readable, writable) = TransformStream::builder(transformer.clone())
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let parked = writer.write(1);
             settle().await;
             drop(readable);
@@ -573,7 +569,7 @@ mod dropped_side {
             .readable_strategy(CountQueuingStrategy::new(1))
             .spawn(spawn)
             .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let write = writer.write(1);
             settle().await;
 
@@ -600,7 +596,7 @@ mod dropped_side {
                 .readable_strategy(CountQueuingStrategy::new(usize::MAX))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let reader = readable.get_reader();
             drop(writable);
             assert_dropped_writable(timeout(reader.read()).await);
         });
@@ -623,13 +619,11 @@ mod dropped_side {
                 .readable_strategy(Weightless)
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                timeout(writer.write(1)).await.unwrap();
-                timeout(writer.write(2)).await.unwrap();
-            }
-            drop(writable);
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
+            timeout(writer.write(1)).await.unwrap();
+            timeout(writer.write(2)).await.unwrap();
+            drop(writer);
             settle().await;
             assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
             assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
@@ -644,12 +638,10 @@ mod dropped_side {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                timeout(writer.write(7)).await.unwrap();
-            }
-            drop(writable);
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
+            timeout(writer.write(7)).await.unwrap();
+            drop(writer);
             settle().await;
             {
                 let mut read = Box::pin(reader.read());
@@ -678,12 +670,10 @@ mod dropped_side {
         }
         run(|| async {
             let (readable, writable) = TransformStream::builder(Twice).spawn(spawn).split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                writer.enqueue(7).unwrap();
-            }
-            drop(writable);
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
+            writer.enqueue(7).unwrap();
+            drop(writer);
             assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
             settle().await;
             assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
@@ -730,8 +720,8 @@ mod cancel_during_a_call {
             .readable_strategy(CountQueuingStrategy::new(1))
             .spawn(spawn)
             .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let write = writer.write(1);
             settle().await;
 
@@ -761,8 +751,8 @@ mod cancel_during_a_call {
             })
             .spawn(spawn)
             .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let (closed, cancelled, ()) = timeout(async {
                 futures::join!(
                     writer.close(),
@@ -813,7 +803,7 @@ mod cancel_during_a_call {
                     .readable_strategy(CountQueuingStrategy::new(1))
                     .spawn_parts(spawn, spawn, spawn)
                     .split();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let writer = writable.get_writer();
                 let write = writer.write(1);
                 let terminated =
                     std::thread::spawn(move || received.recv().unwrap().terminate().unwrap());
@@ -861,8 +851,8 @@ mod cancel_during_a_call {
                 })
                 .spawn(spawn)
                 .split();
-                let (_locked, reader) = readable.get_reader().unwrap();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let reader = readable.get_reader();
+                let writer = writable.get_writer();
                 let reason = Some("stop".to_string());
                 let (cancelled, ()) = timeout(async {
                     futures::join!(reader.cancel(reason.clone().map(Into::into)), async {
@@ -891,8 +881,8 @@ mod cancel_during_a_call {
                 })
                 .spawn(spawn)
                 .split();
-                let (_locked, reader) = readable.get_reader().unwrap();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let reader = readable.get_reader();
+                let writer = writable.get_writer();
                 let write = with_a_write.then(|| writer.write(1));
                 settle().await;
                 let reason = Some("stop".to_string());
@@ -934,8 +924,8 @@ mod task_end {
             let (readable, writable) = TransformStream::builder(Panics(gate.clone()))
                 .spawn_parts(spawn, spawn, spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let (read, write, ()) = timeout(async {
                 futures::join!(reader.read(), writer.write(1), async {
                     settle().await;
@@ -964,8 +954,8 @@ mod task_end {
             let (readable, writable) = TransformStream::builder(PanicsInCancel)
                 .spawn_parts(spawn, spawn, spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             let dropped = Err(StreamError::TaskDropped);
             assert_eq!(timeout(reader.cancel(None)).await, dropped);
             assert_eq!(timeout(writer.closed()).await, dropped);
@@ -981,8 +971,8 @@ mod task_end {
             spawn(writable_task);
             drop(transform_task);
             let (readable, writable) = stream.split();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            let (_locked, reader) = readable.get_reader().unwrap();
+            let writer = writable.get_writer();
+            let reader = readable.get_reader();
             assert_eq!(
                 timeout(writer.closed()).await,
                 Err(StreamError::TaskDropped)
@@ -1009,7 +999,7 @@ mod task_end {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let write = writer.write(1);
             settle().await;
             let (aborted, ()) = timeout(async {
@@ -1034,7 +1024,7 @@ mod task_end {
                 spawn(writable_task);
                 spawn(transform_task);
                 let (_readable, writable) = stream.split();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let writer = writable.get_writer();
                 let write = writer.write(1);
                 let mut readable_task = Box::pin(readable_task);
                 if polled {
@@ -1059,7 +1049,7 @@ mod task_end {
             spawn(readable_task);
             spawn(writable_task);
             spawn(transform_task);
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             assert_eq!(timeout(writer.closed()).await, Err(StreamError::Canceled));
         });
     }

@@ -79,7 +79,7 @@ pub fn run_fetch_progress_demo(url: String, total_bytes: f64, progress_id: Strin
 
         let reader = response.body().unwrap().get_reader();
         let stream = ReadableStream::builder(FetchByteSource { reader }).spawn(spawn_local);
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         let mut received = 0usize;
         while let Ok(Some(chunk)) = reader.read().await {

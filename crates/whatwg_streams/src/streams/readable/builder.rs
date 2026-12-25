@@ -4,7 +4,7 @@ use super::{
 };
 use crate::platform::MaybeSend;
 use crate::streams::shared::StreamResult;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
+use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::stream::{Stream, TryStream, TryStreamExt};
 use std::{future::Future, marker::PhantomData};
@@ -47,12 +47,7 @@ where
     }
 
     /// Return stream + future without spawning
-    pub fn prepare(
-        self,
-    ) -> (
-        ReadableStream<T, Source, DefaultStream, Unlocked>,
-        impl Future<Output = ()>,
-    ) {
+    pub fn prepare(self) -> (ReadableStream<T>, impl Future<Output = ()>) {
         ReadableStream::new_inner(self.source, self.strategy)
     }
 
@@ -61,7 +56,7 @@ where
     /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
     /// drop, such as `smol::spawn`, has to detach it:
     /// `.spawn(|task| smol::spawn(task).detach())`.
-    pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<T, Source, DefaultStream, Unlocked>
+    pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<T>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -71,10 +66,7 @@ where
     }
 
     /// Spawn using a static function reference
-    pub fn spawn_ref<F, R>(
-        self,
-        spawn_fn: &'static F,
-    ) -> ReadableStream<T, Source, DefaultStream, Unlocked>
+    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> ReadableStream<T>
     where
         F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -108,12 +100,7 @@ where
     }
 
     /// Return stream + future without spawning
-    pub fn prepare(
-        self,
-    ) -> (
-        ReadableStream<Bytes, Source, ByteStream, Unlocked>,
-        impl Future<Output = ()>,
-    ) {
+    pub fn prepare(self) -> (ReadableStream<Bytes, ByteStream>, impl Future<Output = ()>) {
         ReadableStream::new_bytes_inner(self.source, self.strategy)
     }
 
@@ -122,7 +109,7 @@ where
     /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
     /// drop, such as `smol::spawn`, has to detach it:
     /// `.spawn(|task| smol::spawn(task).detach())`.
-    pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, Source, ByteStream, Unlocked>
+    pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, ByteStream>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -132,10 +119,7 @@ where
     }
 
     /// Spawn using a static spawner function reference
-    pub fn spawn_ref<F, R>(
-        self,
-        spawn_fn: &'static F,
-    ) -> ReadableStream<Bytes, Source, ByteStream, Unlocked>
+    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> ReadableStream<Bytes, ByteStream>
     where
         F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -146,70 +130,53 @@ where
 }
 
 // Main ReadableStream impl - default streams
-impl<T: MaybeSend + 'static, Source> ReadableStream<T, Source, DefaultStream, Unlocked>
-where
-    Source: ReadableSource<T>,
-{
+impl<T: MaybeSend + 'static> ReadableStream<T> {
     /// Returns a builder for this readable stream
-    pub fn builder(source: Source) -> ReadableStreamBuilder<T, Source, DefaultStream> {
+    pub fn builder<Source: ReadableSource<T>>(source: Source) -> ReadableStreamBuilder<T, Source> {
         ReadableStreamBuilder::new(source)
     }
-}
 
-// Shortcut methods on ReadableStream for common cases
-impl<T: MaybeSend + 'static>
-    ReadableStream<T, IteratorSource<std::vec::IntoIter<T>>, DefaultStream, Unlocked>
-{
     /// Create from Vec - shortcut for ReadableStreamBuilder::from_vec()
     pub fn from_vec(
         vec: Vec<T>,
-    ) -> ReadableStreamBuilder<T, IteratorSource<std::vec::IntoIter<T>>, DefaultStream> {
+    ) -> ReadableStreamBuilder<T, IteratorSource<std::vec::IntoIter<T>>> {
         ReadableStreamBuilder::from_vec(vec)
     }
-}
 
-impl<T: MaybeSend + 'static, I> ReadableStream<T, IteratorSource<I>, DefaultStream, Unlocked>
-where
-    I: Iterator<Item = T> + MaybeSend + 'static,
-{
     /// Create from Iterator - shortcut for ReadableStreamBuilder::from_iterator()
-    pub fn from_iterator(iter: I) -> ReadableStreamBuilder<T, IteratorSource<I>, DefaultStream> {
+    pub fn from_iterator<I>(iter: I) -> ReadableStreamBuilder<T, IteratorSource<I>>
+    where
+        I: Iterator<Item = T> + MaybeSend + 'static,
+    {
         ReadableStreamBuilder::from_iterator(iter)
     }
-}
 
-impl<T: MaybeSend + 'static, S> ReadableStream<T, AsyncStreamSource<S>, DefaultStream, Unlocked>
-where
-    S: Stream<Item = T> + Unpin + MaybeSend + 'static,
-{
     /// Create from Stream - shortcut for ReadableStreamBuilder::from_stream()
-    pub fn from_stream(stream: S) -> ReadableStreamBuilder<T, AsyncStreamSource<S>, DefaultStream> {
+    pub fn from_stream<S>(stream: S) -> ReadableStreamBuilder<T, AsyncStreamSource<S>>
+    where
+        S: Stream<Item = T> + Unpin + MaybeSend + 'static,
+    {
         ReadableStreamBuilder::from_stream(stream)
     }
-}
 
-impl<T: MaybeSend + 'static, S> ReadableStream<T, TryAsyncStreamSource<S>, DefaultStream, Unlocked>
-where
-    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
-    S::Error: Into<StreamError>,
-{
     /// Create from a fallible stream - shortcut for
     /// [`ReadableStreamBuilder::try_from_stream`]
-    pub fn try_from_stream(
-        stream: S,
-    ) -> ReadableStreamBuilder<T, TryAsyncStreamSource<S>, DefaultStream> {
+    pub fn try_from_stream<S>(stream: S) -> ReadableStreamBuilder<T, TryAsyncStreamSource<S>>
+    where
+        S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
+        S::Error: Into<StreamError>,
+    {
         ReadableStreamBuilder::try_from_stream(stream)
     }
 }
 
 // Byte streams
-impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
-where
-    Source: ReadableByteSource,
-{
+impl ReadableStream<Bytes, ByteStream> {
     /// Returns a builder for byte streams. The source is not pulled until a reader asks, unless
     /// [`strategy`](ReadableStreamBuilder::strategy) sets a high-water mark.
-    pub fn builder_bytes(source: Source) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {
+    pub fn builder_bytes<Source: ReadableByteSource>(
+        source: Source,
+    ) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {
         ReadableStreamBuilder::new_bytes(source)
     }
 }

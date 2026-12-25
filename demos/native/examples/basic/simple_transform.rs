@@ -74,12 +74,12 @@ impl WritableSink<String> for ConsoleSink {
 async fn main() {
     let source = ReadableStream::builder(WordSource::default()).spawn(tokio::spawn);
     let transform = TransformStream::builder(UppercaseTransformer).spawn(tokio::spawn);
-    let sink = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
 
     println!("source -> uppercase -> sink:");
-    let upper = source.pipe_through(transform, None).spawn(tokio::spawn);
+    let mut upper = source.pipe_through(transform, None).spawn(tokio::spawn);
     upper
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 }

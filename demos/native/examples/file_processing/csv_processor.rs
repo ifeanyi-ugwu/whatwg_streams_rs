@@ -121,11 +121,11 @@ async fn main() {
         value: "admin".into(),
     })
     .spawn(tokio::spawn);
-    let sink = WritableStream::builder(CsvFileWriter::new(output_path)).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(CsvFileWriter::new(output_path)).spawn(tokio::spawn);
 
-    let admins = source.pipe_through(filter, None).spawn(tokio::spawn);
+    let mut admins = source.pipe_through(filter, None).spawn(tokio::spawn);
     admins
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 

@@ -37,18 +37,18 @@ impl WritableSink<Vec<u8>> for CountingSink {
 #[tokio_localset_test::localset_test]
 async fn pipes_data_from_readable_to_writable() {
     let data = vec![vec![1u8, 2, 3], vec![4u8, 5], vec![6u8]];
-    let readable =
+    let mut readable =
         ReadableStream::from_iterator(data.clone().into_iter()).spawn(tokio::task::spawn_local);
 
     let sink = CountingSink::new();
-    let writable = WritableStream::builder(sink.clone())
+    let mut writable = WritableStream::builder(sink.clone())
         .strategy(CountQueuingStrategy::new(10))
         .spawn(|fut| {
             tokio::task::spawn_local(fut);
         });
 
     readable
-        .pipe_to(&writable, None)
+        .pipe_to(&mut writable, None)
         .await
         .expect("pipe_to failed");
 
@@ -161,16 +161,16 @@ async fn handles_destination_write_errors() {
     ];
 
     let source = TrackingSource::new(data.clone());
-    let readable = ReadableStream::builder(source).spawn(|fut| {
+    let mut readable = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
 
     let sink = FailingWriteSink::new(2);
-    let writable = WritableStream::builder(sink.clone())
+    let mut writable = WritableStream::builder(sink.clone())
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
 
-    let pipe_result = readable.pipe_to(&writable, None).await;
+    let pipe_result = readable.pipe_to(&mut writable, None).await;
     assert!(
         pipe_result.is_err(),
         "pipe_to should fail when write errors"
@@ -287,16 +287,16 @@ async fn handles_source_read_errors() {
     let data = vec![vec![1u8, 2, 3], vec![4u8, 5, 6]];
 
     let source = ErroringSource::new(data.clone(), 2);
-    let readable = ReadableStream::builder(source).spawn(|fut| {
+    let mut readable = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
 
     let sink = TrackingSink::new();
-    let writable = WritableStream::builder(sink.clone())
+    let mut writable = WritableStream::builder(sink.clone())
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
 
-    let pipe_result = readable.pipe_to(&writable, None).await;
+    let pipe_result = readable.pipe_to(&mut writable, None).await;
     assert!(
         pipe_result.is_err(),
         "pipe_to should fail when source errors"
@@ -429,15 +429,15 @@ async fn respects_prevent_options() {
     // Test successful pipe with normal cleanup
     let data = vec![vec![1u8, 2, 3], vec![4u8, 5, 6]];
     let source = TestSource::new(data.clone());
-    let readable = ReadableStream::builder(source.clone()).spawn(|fut| {
+    let mut readable = ReadableStream::builder(source.clone()).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
     let sink = TestSink::new();
-    let writable = WritableStream::builder(sink.clone())
+    let mut writable = WritableStream::builder(sink.clone())
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
 
-    let result = readable.pipe_to(&writable, None).await;
+    let result = readable.pipe_to(&mut writable, None).await;
     assert!(result.is_ok(), "Normal pipe should succeed");
     assert!(
         !source.was_cancelled(),
@@ -450,11 +450,11 @@ async fn respects_prevent_options() {
     // Test prevent_close = true
     let data = vec![vec![7u8, 8, 9]];
     let source = TestSource::new(data.clone());
-    let readable = ReadableStream::builder(source).spawn(|fut| {
+    let mut readable = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
     let sink = TestSink::new();
-    let writable = WritableStream::builder(sink.clone())
+    let mut writable = WritableStream::builder(sink.clone())
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
 
@@ -463,7 +463,7 @@ async fn respects_prevent_options() {
         ..Default::default()
     };
 
-    let result = readable.pipe_to(&writable, Some(options)).await;
+    let result = readable.pipe_to(&mut writable, Some(options)).await;
     assert!(result.is_ok(), "Pipe with prevent_close should succeed");
     assert!(
         !sink.was_closed(),

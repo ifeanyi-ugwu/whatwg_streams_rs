@@ -162,7 +162,7 @@ macro_rules! assert_refusals_name_the_state {
         run(|| async {
             let source = Push::new();
             let stream = $build(source.clone()).spawn(spawn);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             timeout(reader.ready()).await.unwrap();
             let controller = source.controller();
             controller.close().unwrap();
@@ -175,7 +175,7 @@ macro_rules! assert_refusals_name_the_state {
 
             let source = Push::new();
             let stream = $build(source.clone()).spawn(spawn);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             timeout(reader.ready()).await.unwrap();
             let controller = source.controller();
             controller.error(BadRecord(2).into()).unwrap();
@@ -213,7 +213,7 @@ fn a_closing_stream_with_only_weightless_chunks_is_not_closed() {
         let stream = ReadableStream::builder(source.clone())
             .strategy(Weightless)
             .spawn(spawn);
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
         timeout(reader.ready()).await.unwrap();
         let controller = source.controller();
         controller.close().unwrap();
@@ -231,7 +231,7 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
     run(|| async {
         let source = Push::<ReadableByteStreamController>::new();
         let stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
-        let (_lock, reader) = stream.get_byob_reader().unwrap();
+        let reader = stream.get_byob_reader();
         // Takes the chunk that `start()` queued.
         let first = timeout(reader.read_owned(BytesMut::zeroed(4))).await;
         assert_eq!(first.unwrap().1, 1);
@@ -272,7 +272,7 @@ impl WritableSink<u32> for Discard {
 fn a_second_close_names_the_state_that_refused_it() {
     run(|| async {
         let stream = WritableStream::builder(Discard).spawn(spawn);
-        let (_lock, writer) = stream.get_writer().unwrap();
+        let writer = stream.get_writer();
         let mut close = Box::pin(writer.close());
         assert!(futures::poll!(&mut close).is_pending());
         assert_eq!(timeout(writer.close()).await, Err(StreamError::Closing));
@@ -377,7 +377,7 @@ fn typed_error_survives_two_pipes() {
             .spawn(spawn)
             .pipe_through(second, None)
             .spawn(spawn);
-        let (_lock, reader) = output.get_reader().unwrap();
+        let reader = output.get_reader();
 
         let error = timeout(async {
             loop {
@@ -418,15 +418,15 @@ fn a_destination_error_reaches_the_source_with_its_type() {
 
     run(|| async {
         let source = Recorder::default();
-        let destination = WritableStream::builder(Failing).spawn(spawn);
+        let mut destination = WritableStream::builder(Failing).spawn(spawn);
         let transformer = Recorder::default();
         let transform = TransformStream::builder(transformer.clone()).spawn(spawn);
-        let output = ReadableStream::builder(source.clone())
+        let mut output = ReadableStream::builder(source.clone())
             .spawn(spawn)
             .pipe_through(transform, None)
             .spawn(spawn);
 
-        let error = timeout(output.pipe_to(&destination, None)).await;
+        let error = timeout(output.pipe_to(&mut destination, None)).await;
         let error = error.unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&BadRecord(3)));
         assert_eq!(transformer.only_reason(), Some(error.clone()));
@@ -443,19 +443,16 @@ fn a_destination_error_reaches_the_source_with_its_type() {
 #[test]
 fn a_closed_destination_shows_as_closed_upstream() {
     run(|| async {
-        let destination = WritableStream::builder(Discard).spawn(spawn);
-        {
-            let (_lock, writer) = destination.get_writer().unwrap();
-            timeout(writer.close()).await.unwrap();
-        }
-        let (readable, upstream) = TransformStream::builder(Recorder::default())
+        let mut destination = WritableStream::builder(Discard).spawn(spawn);
+        timeout(destination.close()).await.unwrap();
+        let (mut readable, upstream) = TransformStream::builder(Recorder::default())
             .spawn(spawn)
             .split();
 
-        let pipe = timeout(readable.pipe_to(&destination, None)).await;
+        let pipe = timeout(readable.pipe_to(&mut destination, None)).await;
 
         assert_eq!(pipe, Err(StreamError::Closed));
-        let (_lock, writer) = upstream.get_writer().unwrap();
+        let writer = upstream.get_writer();
         assert_eq!(timeout(writer.closed()).await, Err(StreamError::Closed));
     });
 }
@@ -473,7 +470,7 @@ fn prevent_abort_hides_the_source_error_from_the_reader() {
             .spawn(spawn)
             .pipe_through(transform, Some(options))
             .spawn(spawn);
-        let (_lock, reader) = output.get_reader().unwrap();
+        let reader = output.get_reader();
 
         let read = timeout(reader.read()).await;
 
@@ -487,7 +484,7 @@ fn abort_reason_is_the_stream_error() {
         for reason in [Some(StreamError::from(BadRecord(4))), None] {
             let sink = Recorder::default();
             let stream = WritableStream::builder(sink.clone()).spawn(spawn);
-            let (_lock, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
 
             let queued = writer.write(1);
             let abort = timeout(writer.abort(reason.clone())).await;
@@ -512,9 +509,9 @@ fn signal_reason_is_the_pipe_error() {
                 ..Default::default()
             };
             let (source, sink) = (Recorder::default(), Recorder::default());
-            let readable = ReadableStream::builder(source.clone()).spawn(spawn);
-            let writable = WritableStream::builder(sink.clone()).spawn(spawn);
-            let mut pipe = Box::pin(readable.pipe_to(&writable, Some(options)));
+            let mut readable = ReadableStream::builder(source.clone()).spawn(spawn);
+            let mut writable = WritableStream::builder(sink.clone()).spawn(spawn);
+            let mut pipe = Box::pin(readable.pipe_to(&mut writable, Some(options)));
             assert!(futures::poll!(&mut pipe).is_pending());
 
             controller.abort(reason.clone());
@@ -533,7 +530,7 @@ fn tee_joins_two_typed_reasons() {
     run(|| async {
         let source = Recorder::default();
         let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-        let (first, second) = stream.tee().spawn(spawn).unwrap();
+        let (first, second) = stream.tee().spawn(spawn);
         let (first_reason, second_reason) = (BadRecord(6).into(), StreamError::Closed);
 
         // The order in which the branches leave does not change the order of their reasons.
@@ -555,7 +552,7 @@ fn tee_forwards_a_single_reason_unchanged() {
     run(|| async {
         let source = Recorder::default();
         let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-        let (first, second) = stream.tee().spawn(spawn).unwrap();
+        let (first, second) = stream.tee().spawn(spawn);
         let reason = StreamError::from(BadRecord(7));
 
         timeout(first.cancel(None)).await.unwrap();
@@ -570,16 +567,17 @@ fn tee_forwards_a_reason_shared_by_both_branches_unchanged() {
     run(|| async {
         let source = Recorder::default();
         let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-        let (first, second) = stream.tee().spawn(spawn).unwrap();
-        let sinks = [Discard, Discard].map(|sink| WritableStream::builder(sink).spawn(spawn));
+        let (mut first, mut second) = stream.tee().spawn(spawn);
+        let mut sinks = [Discard, Discard].map(|sink| WritableStream::builder(sink).spawn(spawn));
         let controller = AbortController::new();
         let options = || StreamPipeOptions {
             signal: Some(controller.signal()),
             ..Default::default()
         };
+        let [left, right] = &mut sinks;
         let mut pipes = Box::pin(futures::future::join(
-            first.pipe_to(&sinks[0], Some(options())),
-            second.pipe_to(&sinks[1], Some(options())),
+            first.pipe_to(left, Some(options())),
+            second.pipe_to(right, Some(options())),
         ));
         assert!(futures::poll!(&mut pipes).is_pending());
         let reason = StreamError::from(BadRecord(8));

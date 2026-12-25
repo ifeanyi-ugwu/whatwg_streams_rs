@@ -35,7 +35,7 @@ pub async fn run_append_demo(element_id: &str) {
 
     let writable = WritableStream::builder(AppendChildSink { parent })
         .spawn(wasm_bindgen_futures::spawn_local);
-    let (_lock, writer) = writable.get_writer().unwrap();
+    let writer = writable.get_writer();
 
     for chunk in [
         "Hello from Rust + WASM!",

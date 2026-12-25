@@ -148,7 +148,7 @@ what keeps everything else simple:
 
 So BYOB-direct can only be *opportunistic*: it applies when exactly one BYOB
 reader is waiting and the queue is empty, and falls back to the queue otherwise.
-(The single reader is guaranteed by the stream lock; the empty queue is FIFO.)
+(The single reader is guaranteed by `get_byob_reader(self)`, which consumes the stream; the empty queue is FIFO.)
 
 Second, the handoff has to transfer ownership. Rust cannot lend the consumer's
 `&mut [u8]` to the source — the source runs in a separate task, and the borrow
@@ -214,7 +214,7 @@ the implementation:
 
 - It serves only one BYOB consumer. The same bytes cannot be written directly into
   two buffers at once — which is why tee copies, in any implementation. (Here the
-  single reader is guaranteed by the stream lock.)
+  single reader is guaranteed by `get_byob_reader(self)`, which consumes the stream.)
 - It requires the queue to be empty. FIFO ordering means already-queued bytes
   must be delivered before freshly-pulled ones; if anything is queued, even a
   BYOB reader drains it first (copy), and only then can a fresh pull go direct.

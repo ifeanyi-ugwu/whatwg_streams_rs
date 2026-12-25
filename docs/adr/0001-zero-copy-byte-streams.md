@@ -132,9 +132,8 @@ Wins:
   (move/refcount). Allocation churn (per-pull and per-read scratch `Vec`s) is
   eliminated on those paths.
 - Pipe-through is zero-copy without any writable-side change: `pipe_to` is
-  homogeneous in the chunk type (`WritableStream<T, Sink>` where
-  `Sink: WritableSink<T>`), and the writable core was already chunk-generic, so a
-  byte readable pipes its `Bytes` handles straight into any `WritableSink<Bytes>`.
+  homogeneous in the chunk type (it takes a `WritableStream<T>` for a stream of
+  `T`), and the writable core was already chunk-generic, so a byte readable pipes its `Bytes` handles straight into any `WritableSink<Bytes>`.
 - Native interop with the `bytes`-based async ecosystem (hyper, tonic, object
   stores) without a `.to_vec()` at the boundary.
 - BYOB reads can be zero-copy too via `read_owned` (see the BYOB-direct section):
@@ -184,7 +183,7 @@ opportunistic BYOB-direct path — and this implements both halves. The fast pat
 limits are intrinsic, not implementation choices, and hold here exactly as in the
 spec: it serves only one BYOB consumer (the same bytes cannot fill two buffers,
 which is why tee copies), and it requires an empty queue (FIFO). The single BYOB
-reader is guaranteed by the stream lock, so no extra gating is needed.
+reader is guaranteed by `get_byob_reader(self)`, which consumes the stream, so no extra gating is needed.
 
 `read_owned` supports pipelining: concurrent reads queue and are served in FIFO
 order (a single waiting slot would have silently dropped all but the last).

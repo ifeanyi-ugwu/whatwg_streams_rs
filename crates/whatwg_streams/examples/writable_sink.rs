@@ -47,8 +47,7 @@ impl WritableSink<String> for LogSink {
 async fn main() {
     let stream = WritableStream::builder(LogSink { lines: Vec::new() }).spawn(tokio::spawn);
 
-    // A writer locks the stream for exclusive production.
-    let (_lock, writer) = stream.get_writer().expect("a fresh stream is unlocked");
+    let writer = stream.get_writer();
 
     for line in ["hello", "from", "whatwg_streams"] {
         // `write` resolves once the sink has processed the chunk — this is where

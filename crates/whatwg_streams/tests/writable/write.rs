@@ -22,7 +22,7 @@ async fn writes_are_processed_in_order() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Enqueue multiple writes and await each in sequence
     for i in 1u32..=5 {
@@ -63,7 +63,7 @@ async fn sink_receives_chunks_in_enqueue_order() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write(10u32).await.unwrap();
     writer.write(20u32).await.unwrap();
@@ -104,7 +104,7 @@ async fn write_promise_resolves_after_sink_write_completes() {
         completed: sink_completed2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // write() resolves → sink.write() must have completed
     writer.write(42u32).await.unwrap();
@@ -147,7 +147,7 @@ async fn writes_are_serialized_through_sink() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write(1u32).await.unwrap();
     writer.write(2u32).await.unwrap();
@@ -192,7 +192,7 @@ async fn write_while_closing_returns_error() {
     }
 
     let stream = WritableStream::builder(SlowCloseSink { unblock: unblock2 }).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let writer = std::sync::Arc::new(writer);
 
     // Start close in a background task so it blocks on notify
@@ -252,7 +252,7 @@ async fn enqueue_while_closing_is_rejected() {
         unblock: unblock2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let writer = std::sync::Arc::new(writer);
 
     let w = writer.clone();
@@ -296,7 +296,7 @@ async fn write_on_errored_stream_returns_stored_error() {
     }
 
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // First write errors the stream
     assert!(writer.write(1u32).await.is_err());
@@ -312,7 +312,7 @@ async fn desired_size_tracks_queue_depth() {
     let stream = WritableStream::builder(LifecycleSink::default())
         .strategy(CountQueuingStrategy::new(3))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Empty queue → desired_size == HWM
     assert_eq!(writer.desired_size(), Some(3));
@@ -359,7 +359,7 @@ async fn desired_size_tracks_queue_depth_with_inflight() {
     let stream = WritableStream::builder(BlockingSink { unblock: unblock2 })
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Before any write: desiredSize = HWM = 1
     assert_eq!(
@@ -425,7 +425,7 @@ async fn close_waits_for_all_pending_writes() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Queue five writes fire-and-forget, then close without awaiting them individually.
     for i in 1u32..=5 {
@@ -457,7 +457,7 @@ async fn large_queue_processed_completely() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(1000))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     for i in 0u32..1000 {
         writer.enqueue(i).unwrap();
@@ -488,7 +488,7 @@ async fn write_rejection_clears_pending_queue_and_close() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Chunk 1 is queued first (ordered command channel) and will fail in the sink.
     writer.enqueue(1u32).unwrap();
@@ -535,7 +535,7 @@ async fn controller_error_before_write_rejection_wins_stream_error() {
     }
 
     let stream = WritableStream::builder(ErrThenReturnErrSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     let write_err = writer.write(1u32).await.expect_err("write() must reject");
     assert!(
@@ -588,7 +588,7 @@ async fn controller_error_while_idle_rejects_closed_promptly() {
         ctrl: ctrl_slot.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // No writes are issued: the task is idle. Wait for start() to capture the controller.
     let ctrl = loop {
@@ -629,7 +629,7 @@ async fn surplus_controller_error_is_noop_first_wins() {
     }
 
     let stream = WritableStream::builder(DoubleErrorSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let _ = writer.write(1u32).await;
 
     let closed_err = writer.closed().await.expect_err("closed() must reject");

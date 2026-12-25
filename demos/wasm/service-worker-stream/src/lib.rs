@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -30,7 +31,7 @@ impl WritableSink<String> for StreamingElementSink {
 /// service-worker response, then close it.
 #[wasm_bindgen]
 pub struct StreamingElementHandle {
-    writer: WritableStreamDefaultWriter<String, StreamingElementSink>,
+    writer: Rc<WritableStreamDefaultWriter<String>>,
 }
 
 #[wasm_bindgen]
@@ -47,19 +48,19 @@ impl StreamingElementHandle {
             .unwrap();
         let writable =
             WritableStream::builder(StreamingElementSink { parent: el }).spawn(spawn_local);
-        let (_lock, writer) = writable.get_writer().unwrap();
+        let writer = Rc::new(writable.get_writer());
         StreamingElementHandle { writer }
     }
 
     pub fn write_chunk(&mut self, chunk: String) {
-        let mut writer = self.writer.clone();
+        let writer = Rc::clone(&self.writer);
         spawn_local(async move {
             writer.write(chunk).await.unwrap();
         });
     }
 
     pub fn close(&mut self) {
-        let mut writer = self.writer.clone();
+        let writer = Rc::clone(&self.writer);
         spawn_local(async move {
             writer.close().await.unwrap();
         });

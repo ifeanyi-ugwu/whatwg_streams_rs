@@ -41,7 +41,7 @@ async fn start_is_called_on_construction() {
         start_called: start_called2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Force start() to run by making a write (drives the task)
     writer.write(1u32).await.unwrap();
@@ -78,7 +78,7 @@ async fn start_receives_controller_and_can_error_stream() {
     }
 
     let stream = WritableStream::builder(ErroringStartSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(
         writer.write(1u32).await.is_err(),
         "stream errored via controller.error() in start() should reject writes"
@@ -127,7 +127,7 @@ async fn writes_queued_during_start() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let writer = std::sync::Arc::new(writer);
 
     // Submit writes while start() is blocking
@@ -191,7 +191,7 @@ async fn start_called_exactly_once() {
         call_count: call_count2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write(1u32).await.unwrap();
     writer.write(2u32).await.unwrap();
@@ -232,7 +232,7 @@ async fn start_can_read_desired_size() {
     let stream = WritableStream::builder(CapturingSink)
         .strategy(CountQueuingStrategy::new(4))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // After start() has run, desired_size should equal the HWM
     assert_eq!(

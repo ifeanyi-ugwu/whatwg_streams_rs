@@ -383,9 +383,10 @@ impl ByteStreamState {
         match inner.state {
             State::Errored(_) => None,
             State::Closed => Some(0),
-            State::Readable | State::Closing => {
-                Some(remaining_capacity(inner.high_water_mark, inner.queued))
-            }
+            State::Readable | State::Closing => Some(remaining_capacity(
+                inner.high_water_mark,
+                inner.queued.into(),
+            )),
         }
     }
 

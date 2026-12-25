@@ -51,7 +51,7 @@ pub async fn run_invert_demo(canvas_id: &str) {
     let source = ReadableStream::from_vec(vec![pixels]).spawn(spawn_local);
     let transform = TransformStream::builder(InvertColors).spawn(spawn_local);
     let output = source.pipe_through(transform, None).spawn(spawn_local);
-    let (_lock, reader) = output.get_reader().unwrap();
+    let reader = output.get_reader();
 
     while let Ok(Some(chunk)) = reader.read().await {
         let clamped = Clamped(&chunk[..]);

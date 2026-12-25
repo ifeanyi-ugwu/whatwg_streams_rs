@@ -92,12 +92,12 @@ async fn main() {
 
     let source = ReadableStream::builder(SampleChunkSource::new(chunks)).spawn(tokio::spawn);
     let parser = TransformStream::builder(FrameParser::default()).spawn(tokio::spawn);
-    let sink = WritableStream::builder(FramePrinter).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(FramePrinter).spawn(tokio::spawn);
 
     println!("parsing length-prefixed frames:");
-    let frames = source.pipe_through(parser, None).spawn(tokio::spawn);
+    let mut frames = source.pipe_through(parser, None).spawn(tokio::spawn);
     frames
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 }

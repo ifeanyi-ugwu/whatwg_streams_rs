@@ -57,7 +57,7 @@ async fn main() {
 
     let response =
         ReadableStream::builder(HttpResponseSource::new(stream, 1024)).spawn(tokio::spawn);
-    let (_lock, reader) = response.get_reader().expect("a fresh stream is unlocked");
+    let reader = response.get_reader();
 
     let mut total = 0;
     while let Some(chunk) = reader.read().await.expect("read should not error") {

@@ -1,9 +1,7 @@
 use super::{
-    DefaultStream, ReadableStream, StreamError, StreamTypeMarker, TransformReadableSource,
-    TransformStream, WritableSink, WritableStream,
+    DefaultStream, ReadableStream, StreamError, StreamTypeMarker, TransformStream, WritableStream,
 };
 use crate::platform::MaybeSend;
-use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
 use futures::{
     FutureExt, StreamExt,
@@ -27,21 +25,16 @@ impl End {
     }
 }
 
-impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
-where
-    S: StreamTypeMarker,
-{
-    async fn pipe_to_inner<Sink>(
-        self,
-        destination: &WritableStream<T, Sink>,
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
+    async fn pipe_to_inner(
+        &mut self,
+        destination: &mut WritableStream<T>,
         options: Option<StreamPipeOptions>,
-    ) -> StreamResult<()>
-    where
-        Sink: WritableSink<T> + 'static,
-    {
+    ) -> StreamResult<()> {
         let options = options.unwrap_or_default();
-        let (_, writer) = destination.get_writer()?;
-        let (_stream, reader) = self.get_reader()?;
+        // The read that a dropped `next()` left behind would take a chunk from the pipe.
+        self.poll_read.in_flight = None;
+        let (reader, writer) = (&self.handle, &destination.handle);
 
         let mut writes = FuturesUnordered::new();
         let transfer = async {
@@ -218,42 +211,104 @@ where
     /// Moves every chunk into `destination`, then closes it.
     ///
     /// If the source fails, the destination is aborted with the source's error. If the destination
-    /// fails, or someone else starts to close it, the source is cancelled with that error, which is
-    /// [`StreamError::Closed`] for a destination that is closing or closed. Either way the pipe
-    /// returns the error. [`StreamPipeOptions`] can turn off each of these effects on the other end.
+    /// fails, or has been told to close before the pipe started, the source is cancelled with that
+    /// error, which is [`StreamError::Closed`] for a destination that is closing or closed. Either way
+    /// the pipe returns the error. [`StreamPipeOptions`] can turn off each of these effects on the
+    /// other end.
     ///
     /// The pipe returns only when the destination has settled every chunk it was given. With
     /// `prevent_close`, a chunk that could not be written is still reported as an error.
-    pub async fn pipe_to<Sink>(
-        self,
-        destination: &WritableStream<T, Sink>,
+    ///
+    /// # Using the ends afterwards
+    ///
+    /// Both ends are the caller's again once the pipe has returned or been dropped. Dropping it closes
+    /// and cancels nothing, and a chunk whose read it leaves behind stays with the source.
+    ///
+    /// ```
+    /// # use futures::StreamExt;
+    /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
+    /// async fn append_and_close(
+    ///     source: &mut ReadableStream<u32>,
+    ///     log: &mut WritableStream<u32>,
+    /// ) -> StreamResult<()> {
+    ///     let options = StreamPipeOptions {
+    ///         prevent_close: true,
+    ///         ..Default::default()
+    ///     };
+    ///     let pipe = source.pipe_to(log, Some(options));
+    ///     pipe.await?;
+    ///     log.close().await
+    /// }
+    /// ```
+    ///
+    /// Neither end can be used while the pipe runs. To stop it from elsewhere, give it a
+    /// [`signal`](StreamPipeOptions::signal). Closing the destination does not compile:
+    ///
+    /// ```compile_fail,E0502
+    /// # use futures::StreamExt;
+    /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
+    /// async fn append_and_close(
+    ///     source: &mut ReadableStream<u32>,
+    ///     log: &mut WritableStream<u32>,
+    /// ) -> StreamResult<()> {
+    ///     let options = StreamPipeOptions {
+    ///         prevent_close: true,
+    ///         ..Default::default()
+    ///     };
+    ///     let pipe = source.pipe_to(log, Some(options));
+    ///     log.close().await?;
+    ///     pipe.await?;
+    ///     log.close().await
+    /// }
+    /// ```
+    ///
+    /// Nor does reading from the source:
+    ///
+    /// ```compile_fail,E0499
+    /// # use futures::StreamExt;
+    /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
+    /// async fn append_and_close(
+    ///     source: &mut ReadableStream<u32>,
+    ///     log: &mut WritableStream<u32>,
+    /// ) -> StreamResult<()> {
+    ///     let options = StreamPipeOptions {
+    ///         prevent_close: true,
+    ///         ..Default::default()
+    ///     };
+    ///     let pipe = source.pipe_to(log, Some(options));
+    ///     source.next().await;
+    ///     pipe.await?;
+    ///     log.close().await
+    /// }
+    /// ```
+    pub async fn pipe_to(
+        &mut self,
+        destination: &mut WritableStream<T>,
         options: Option<StreamPipeOptions>,
-    ) -> StreamResult<()>
-    where
-        Sink: WritableSink<T> + 'static,
-    {
+    ) -> StreamResult<()> {
         self.pipe_to_inner(destination, options).await
     }
 }
 
-pub struct PipeBuilder<T, O, Source, S>
+pub struct PipeBuilder<T, O, K = DefaultStream>
 where
     T: MaybeSend + 'static,
     O: MaybeSend + 'static,
-    S: StreamTypeMarker,
+    K: StreamTypeMarker,
 {
-    source_stream: ReadableStream<T, Source, S, Unlocked>,
+    source_stream: ReadableStream<T, K>,
     transform: TransformStream<T, O>,
     options: Option<StreamPipeOptions>,
 }
 
-impl<T: MaybeSend + 'static, O: MaybeSend + 'static, Source, S> PipeBuilder<T, O, Source, S>
+impl<T, O, K> PipeBuilder<T, O, K>
 where
-    Source: MaybeSend + 'static,
-    S: StreamTypeMarker,
+    T: MaybeSend + 'static,
+    O: MaybeSend + 'static,
+    K: StreamTypeMarker,
 {
     pub fn new(
-        source_stream: ReadableStream<T, Source, S, Unlocked>,
+        source_stream: ReadableStream<T, K>,
         transform: TransformStream<T, O>,
         options: Option<StreamPipeOptions>,
     ) -> Self {
@@ -265,24 +320,20 @@ where
     }
 
     /// Prepare without spawning: returns the readable and the unspawned pipe future
-    pub fn prepare(
-        self,
-    ) -> (
-        ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
-        impl Future<Output = StreamResult<()>>,
-    ) {
-        let (readable, writable) = self.transform.split();
+    pub fn prepare(mut self) -> (ReadableStream<O>, impl Future<Output = StreamResult<()>>) {
+        let (readable, mut writable) = self.transform.split();
 
-        let pipe_future = async move { self.source_stream.pipe_to(&writable, self.options).await };
+        let pipe_future = async move {
+            self.source_stream
+                .pipe_to(&mut writable, self.options)
+                .await
+        };
 
         (readable, pipe_future)
     }
 
     /// Spawn the pipeline with an owned spawner closure
-    pub fn spawn<SpawnFn, R>(
-        self,
-        spawn_fn: SpawnFn,
-    ) -> ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>
+    pub fn spawn<SpawnFn, R>(self, spawn_fn: SpawnFn) -> ReadableStream<O>
     where
         SpawnFn: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -295,10 +346,7 @@ where
     }
 
     /// Spawn the pipeline with a static function reference
-    pub fn spawn_ref<SpawnFn, R>(
-        self,
-        spawn_fn: &'static SpawnFn,
-    ) -> ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>
+    pub fn spawn_ref<SpawnFn, R>(self, spawn_fn: &'static SpawnFn) -> ReadableStream<O>
     where
         SpawnFn: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -311,16 +359,12 @@ where
     }
 }
 
-impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
-where
-    Source: MaybeSend + 'static,
-    S: StreamTypeMarker,
-{
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     pub fn pipe_through<O>(
         self,
         transform: TransformStream<T, O>,
         options: Option<StreamPipeOptions>,
-    ) -> PipeBuilder<T, O, Source, S>
+    ) -> PipeBuilder<T, O, K>
     where
         O: MaybeSend + 'static,
     {

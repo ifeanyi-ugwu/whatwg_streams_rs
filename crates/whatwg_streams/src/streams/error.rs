@@ -30,7 +30,7 @@ pub enum StreamError {
     /// The writable side of a transform fails with this once the transformer has called
     /// [`terminate`](crate::TransformStreamDefaultController::terminate).
     Terminated,
-    /// The readable side of a transform ends with this if every handle to the writable side was
+    /// The readable side of a transform ends with this if the writable side was
     /// dropped without a `close()`.
     WritableDropped,
     /// A call was given a value it cannot take. The text says which and why.

@@ -33,12 +33,11 @@ impl Probe {
     }
 
     /// The writer comes back once the stream's task has nothing left to do by itself.
-    async fn writer(&self) -> WritableStreamDefaultWriter<u32, HeldSink> {
-        let (_locked, writer) = WritableStream::builder(HeldSink(self.clone()))
+    async fn writer(&self) -> WritableStreamDefaultWriter<u32> {
+        let writer = WritableStream::builder(HeldSink(self.clone()))
             .strategy(CountQueuingStrategy::new(4))
             .spawn(spawn)
-            .get_writer()
-            .unwrap();
+            .get_writer();
         settle().await;
         writer
     }
@@ -310,13 +309,13 @@ mod erroring {
     fn a_pipe_reports_the_error_of_a_destination_that_is_still_failing() {
         run(|| async {
             let probe = Probe::holding(&["start"]);
-            let destination = WritableStream::builder(HeldSink(probe.clone())).spawn(spawn);
-            let source = ReadableStream::builder(BrokenSource).spawn(spawn);
+            let mut destination = WritableStream::builder(HeldSink(probe.clone())).spawn(spawn);
+            let mut source = ReadableStream::builder(BrokenSource).spawn(spawn);
             settle().await;
             probe.error("destination");
             settle().await;
 
-            let mut pipe = begin(source.pipe_to(&destination, None));
+            let mut pipe = begin(source.pipe_to(&mut destination, None));
             settle().await;
             assert_pending(&mut pipe);
 
@@ -354,7 +353,7 @@ mod erroring {
             let probe = Probe::holding(&["write"]);
             let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
             let task = spawn(task);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             settle().await;
             let running = begin(writer.write(1));
             settle().await;
@@ -392,7 +391,7 @@ mod order {
     fn the_abort_signal_fires_after_the_sink_got_an_earlier_write() {
         run(|| async {
             let stream = WritableStream::builder(RefusingWhenAborted).spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             settle().await;
 
             let write = writer.write(1);
@@ -505,13 +504,14 @@ mod order {
         let mut poll = |waker: &Waker| {
             let _ = task.as_mut().poll(&mut Context::from_waker(waker));
         };
-        let (_locked, writer) = stream.get_writer().unwrap();
+        let writer = Arc::new(stream.get_writer());
         for _ in 0..5 {
             poll(Waker::noop());
         }
 
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let sink = probe.clone();
+        let _kept = Arc::clone(&writer);
         let action = move || {
             let mut result = request(&writer);
             assert!(result.as_mut().now_or_never().is_none());
@@ -530,7 +530,7 @@ mod order {
     }
 
     #[cfg(feature = "send")]
-    type Writer = WritableStreamDefaultWriter<u32, HeldSink>;
+    type Writer = Arc<WritableStreamDefaultWriter<u32>>;
 
     #[cfg(feature = "send")]
     fn abort(writer: &Writer, _probe: &Probe) {
@@ -539,7 +539,7 @@ mod order {
 
     #[cfg(feature = "send")]
     fn close(writer: &Writer) -> futures::future::BoxFuture<'static, StreamResult<()>> {
-        let writer = writer.clone();
+        let writer = Arc::clone(writer);
         async move { writer.close().await }.boxed()
     }
 
@@ -577,10 +577,11 @@ mod order {
     async fn a_write_racing_an_abort_settles_as_the_sink_saw_it() {
         for round in 0..5_000 {
             let probe = Probe::default();
-            let (_locked, writer) = WritableStream::builder(HeldSink(probe.clone()))
-                .spawn(spawn)
-                .get_writer()
-                .unwrap();
+            let writer = Arc::new(
+                WritableStream::builder(HeldSink(probe.clone()))
+                    .spawn(spawn)
+                    .get_writer(),
+            );
             let aborter = writer.clone();
             let abort = spawn(async move { aborter.abort(Some("stop".into())).await });
 

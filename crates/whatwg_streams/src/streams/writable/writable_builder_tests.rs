@@ -78,7 +78,7 @@ async fn builder_spawn_creates_working_stream() {
     let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
 
     let stream = WritableStream::builder(sink).spawn(tokio::task::spawn_local);
-    let (_, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write("hello".to_string()).await.unwrap();
     writer.write("world".to_string()).await.unwrap();
@@ -97,7 +97,7 @@ async fn builder_prepare_allows_manual_spawning() {
 
     tokio::task::spawn_local(fut);
 
-    let (_, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write("test".to_string()).await.unwrap();
     writer.close().await.unwrap();
@@ -116,7 +116,7 @@ async fn builder_spawn_ref_works_with_function_pointer() {
     let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
 
     let stream = WritableStream::builder(sink).spawn_ref(&spawn_local_fn);
-    let (_, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write("reference".to_string()).await.unwrap();
     writer.close().await.unwrap();
@@ -135,7 +135,7 @@ async fn builder_accepts_custom_strategy() {
         .strategy(custom_strategy)
         .spawn(tokio::task::spawn_local);
 
-    let (_, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write("custom".to_string()).await.unwrap();
     writer.close().await.unwrap();

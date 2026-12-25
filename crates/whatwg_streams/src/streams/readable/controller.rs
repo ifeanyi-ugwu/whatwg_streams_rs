@@ -66,13 +66,13 @@ pub(super) struct SharedState<T> {
     /// Reentrant because `size()` is user code that may hold a controller for this stream and
     /// enqueue on it.
     strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
-    high_water_mark: SharedPtr<AtomicUsize>,
+    high_water_mark: usize,
     /// Chunks a `read()` would get at once. Unlike the inbox's `queued_size`, this leaves out
     /// chunks the task has yet to process, since an earlier read may be waiting for those.
     readable_chunks: AtomicUsize,
-    closed: SharedPtr<AtomicBool>,
-    errored: SharedPtr<AtomicBool>,
-    stored_error: SharedPtr<RwLock<Option<StreamError>>>,
+    pub(super) closed: AtomicBool,
+    pub(super) errored: AtomicBool,
+    stored_error: RwLock<Option<StreamError>>,
     /// Held while a call checks that the stream is open and queues its message. If a `close()`
     /// could come in between, the task would discard a chunk that `enqueue()` had accepted.
     ///
@@ -95,20 +95,14 @@ pub(super) struct SharedState<T> {
 }
 
 impl<T> SharedState<T> {
-    pub(super) fn new(
-        strategy: BoxedStrategyStatic<T>,
-        high_water_mark: SharedPtr<AtomicUsize>,
-        closed: SharedPtr<AtomicBool>,
-        errored: SharedPtr<AtomicBool>,
-        stored_error: SharedPtr<RwLock<Option<StreamError>>>,
-    ) -> Self {
+    pub(super) fn new(strategy: BoxedStrategyStatic<T>) -> Self {
         Self {
+            high_water_mark: strategy.high_water_mark(),
             strategy: ReentrantMutex::new(strategy),
-            high_water_mark,
             readable_chunks: AtomicUsize::new(0),
-            closed,
-            errored,
-            stored_error,
+            closed: AtomicBool::new(false),
+            errored: AtomicBool::new(false),
+            stored_error: RwLock::new(None),
             inbox: Mutex::new(Inbox {
                 messages: VecDeque::new(),
                 queued_size: 0,
@@ -309,13 +303,7 @@ impl<T> SharedState<T> {
         {
             return Some(0);
         }
-        let high_water_mark = self.high_water_mark.load(Ordering::Acquire);
-        // What the queue holds up to the mark comes off both, because the total can exceed a `u64`.
-        let within_mark = queued.min(high_water_mark as u128);
-        Some(remaining_capacity(
-            high_water_mark - within_mark as usize,
-            u64::try_from(queued - within_mark).unwrap_or(u64::MAX),
-        ))
+        Some(remaining_capacity(self.high_water_mark, queued))
     }
 }
 
@@ -340,7 +328,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     /// Returns true when the stream is in any terminal or terminal-bound state.
     /// Useful for breaking out of waits (e.g. backpressure loops) early.
     ///
-    /// This includes a stream whose reader and stream handles have all been dropped.
+    /// This includes a stream that has been dropped, or whose reader has.
     pub fn is_closed_or_errored(&self) -> bool {
         self.is_stream_unusable()
     }
@@ -387,8 +375,8 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     /// After `Ok`, only an error or a `cancel()` can discard the chunk. A [`close`](Self::close)
     /// called at the same time on another thread takes effect after it.
     ///
-    /// Fails once the stream is closing, closed or errored. Dropping the reader and every stream
-    /// handle closes it too, which is how a source that pushes from outside `pull()` finds out
+    /// Fails once the stream is closing, closed or errored. Dropping the stream, or the reader it
+    /// became, closes it too, which is how a source that pushes from outside `pull()` finds out
     /// that nobody is left to read.
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         // A refused chunk is not measured.

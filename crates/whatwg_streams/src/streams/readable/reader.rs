@@ -1,22 +1,16 @@
 use super::{
-    ByteStreamHandle, ByteStreamState, ReadableStream, ReadableStreamDefaultController,
-    StreamCommand, StreamError, StreamTypeMarker, controller::SharedState,
+    ByteStreamState, DefaultStream, ReadableStream, StreamCommand, StreamError, StreamTypeMarker,
+    byte::ByteStreamHandle, controller::SharedState, handle::ReadableHandle,
 };
 use crate::platform::MaybeSend;
-use crate::streams::Unlocked;
 use crate::streams::byte_state::ByteRead;
 use crate::streams::shared::{StreamResult, WakerSlot};
 use bytes::Bytes;
-use futures::{
-    channel::{mpsc::UnboundedSender, oneshot},
-    future::poll_fn,
-};
+use futures::channel::{mpsc::UnboundedSender, oneshot};
 use std::{
     future::Future,
-    marker::PhantomData,
     mem,
     pin::Pin,
-    sync::atomic::Ordering,
     task::{Context, Poll},
 };
 
@@ -97,21 +91,21 @@ impl<T> Drop for TaskRead<T> {
 }
 
 // ----------- Waiting for a chunk -----------
-enum ReadyState<'a, T> {
+pub(super) enum ReadyState<'a, T> {
     Default(&'a SharedState<T>),
     Byte(&'a ByteStreamState),
 }
 
 /// One `ready()`. The stream counts it as demand from when it first has to wait until it resolves
 /// or is dropped.
-struct ReadyWait<'a, T> {
+pub(super) struct ReadyWait<'a, T> {
     state: ReadyState<'a, T>,
     waiter: WakerSlot,
     counted: bool,
 }
 
 impl<'a, T> ReadyWait<'a, T> {
-    fn new(state: ReadyState<'a, T>, waiter: WakerSlot) -> Self {
+    pub(super) fn new(state: ReadyState<'a, T>, waiter: WakerSlot) -> Self {
         Self {
             state,
             waiter,
@@ -119,7 +113,7 @@ impl<'a, T> ReadyWait<'a, T> {
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
         let result = match self.state {
             ReadyState::Default(state) => state.poll_ready(&self.waiter, cx),
             ReadyState::Byte(state) => state.poll_ready(&self.waiter, cx),
@@ -153,44 +147,26 @@ impl<T> Drop for ReadyWait<'_, T> {
 }
 
 // ----------- Default Reader -----------
-pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, Source, StreamType, LockState>(
-    pub(super) ReadableStream<T, Source, StreamType, LockState>,
-)
-where
-    StreamType: StreamTypeMarker;
+/// The one reader of a [`ReadableStream`], which it holds until
+/// [`release_lock`](Self::release_lock). Dropping the reader drops the stream with it.
+///
+/// Its methods take `&self`, so tasks that read from the same stream can share it in an `Arc` or an
+/// `Rc`.
+pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream>(
+    pub(super) ReadableHandle<T, K>,
+);
 
-impl<T: MaybeSend + 'static, Source, StreamType, LockState>
-    ReadableStreamDefaultReader<T, Source, StreamType, LockState>
-where
-    StreamType: StreamTypeMarker,
-{
-    pub fn new(stream: ReadableStream<T, Source, StreamType, LockState>) -> Self {
-        ReadableStreamDefaultReader(stream)
-    }
-
-    fn default_controller(&self) -> Option<&ReadableStreamDefaultController<T>> {
-        StreamType::as_default_controller(&self.0.controller)
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T, K> {
+    pub(super) fn new(handle: ReadableHandle<T, K>) -> Self {
+        Self(handle)
     }
 
     pub async fn closed(&self) -> StreamResult<()> {
-        match self.default_controller() {
-            Some(controller) => controller.shared.closed().await,
-            None => self.0.byte_stream().closed().await,
-        }
+        self.0.closed().await
     }
 
     pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        // Byte and default streams both route through their task's Cancel handler,
-        // which applies the spec terminal-state rules and closes the stream.
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .command_tx
-            .unbounded_send(StreamCommand::Cancel {
-                reason,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped)?;
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.0.cancel(reason).await
     }
 
     /// Resolves when the next [`read()`](Self::read) would return immediately: a chunk is queued,
@@ -203,17 +179,7 @@ where
     /// ends when the future resolves or is dropped, but a chunk already on its way still arrives and
     /// stays queued. The WHATWG spec has no such method.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
-        let mut wait = match self.default_controller() {
-            Some(controller) => ReadyWait::new(
-                ReadyState::Default(&controller.shared),
-                controller.shared.ready_waiter(),
-            ),
-            None => {
-                let state = self.0.byte_stream();
-                ReadyWait::new(ReadyState::Byte(state), state.ready_waiter())
-            }
-        };
-        poll_fn(move |cx| wait.poll(cx))
+        self.0.ready()
     }
 
     /// Takes the next chunk, or `None` once the stream has closed and its queue is empty.
@@ -224,33 +190,11 @@ where
     /// next `read()` still gets the chunk, even when another read in flight has already returned
     /// `None`. [`cancel()`](Self::cancel) discards it.
     pub async fn read(&self) -> StreamResult<Option<T>> {
-        PendingRead::begin(&self.0.command_tx, self.0.byte_state.as_ref())?.await
+        self.0.read().await
     }
 
-    pub fn release_lock(self) -> ReadableStream<T, Source, StreamType, Unlocked> {
-        self.0.locked.store(false, Ordering::Release);
-        ReadableStream {
-            command_tx: self.0.command_tx.clone(),
-            queue_total_size: self.0.queue_total_size.clone(),
-            high_water_mark: self.0.high_water_mark.clone(),
-            closed: self.0.closed.clone(),
-            errored: self.0.errored.clone(),
-            locked: self.0.locked.clone(),
-            stored_error: self.0.stored_error.clone(),
-            controller: self.0.controller.clone(),
-            byte_state: self.0.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<T: MaybeSend + 'static, Source, StreamType, LockState> Drop
-    for ReadableStreamDefaultReader<T, Source, StreamType, LockState>
-where
-    StreamType: StreamTypeMarker,
-{
-    fn drop(&mut self) {
-        self.0.locked.store(false, Ordering::Release);
+    /// Gives the stream back, for another reader, a pipe or a tee.
+    pub fn release_lock(self) -> ReadableStream<T, K> {
+        ReadableStream::from_handle(self.0)
     }
 }

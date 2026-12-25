@@ -155,11 +155,12 @@ async fn main() {
     let output_file = "compressed_data.gz";
     let source = ReadableStream::builder(TextDataSource::sample_data()).spawn(tokio::spawn);
     let gzip = TransformStream::builder(GzipCompressor::default()).spawn(tokio::spawn);
-    let sink = WritableStream::builder(CompressedFileWriter::new(output_file)).spawn(tokio::spawn);
+    let mut sink =
+        WritableStream::builder(CompressedFileWriter::new(output_file)).spawn(tokio::spawn);
 
-    let compressed = source.pipe_through(gzip, None).spawn(tokio::spawn);
+    let mut compressed = source.pipe_through(gzip, None).spawn(tokio::spawn);
     compressed
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 

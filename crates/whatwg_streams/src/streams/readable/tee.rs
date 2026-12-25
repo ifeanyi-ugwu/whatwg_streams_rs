@@ -6,7 +6,7 @@ use super::{
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::byte_state::ByteStreamState;
 use crate::streams::shared::StreamResult;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
+use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::{
     future::{Either, maybe_done, poll_fn, select},
@@ -342,13 +342,13 @@ enum Demand {
     BothLeft,
 }
 
-struct TeeCoordinator<T, Source, StreamType, LockState, B>
+struct TeeCoordinator<T, K, B>
 where
     T: MaybeSend + Clone + 'static,
-    StreamType: StreamTypeMarker,
+    K: StreamTypeMarker,
     B: TeeBranch<T>,
 {
-    reader: ReadableStreamDefaultReader<T, Source, StreamType, LockState>,
+    reader: ReadableStreamDefaultReader<T, K>,
     branches: [B; 2],
     high_water_marks: [usize; 2],
     backpressure_mode: BackpressureMode,
@@ -357,10 +357,10 @@ where
     finished: bool,
 }
 
-impl<T, Source, StreamType, LockState, B> TeeCoordinator<T, Source, StreamType, LockState, B>
+impl<T, K, B> TeeCoordinator<T, K, B>
 where
     T: MaybeSend + Clone + 'static,
-    StreamType: StreamTypeMarker,
+    K: StreamTypeMarker,
     B: TeeBranch<T>,
 {
     /// Whether to read another chunk, given the two branches' real `desiredSize`. Because
@@ -535,11 +535,10 @@ where
     }
 }
 
-impl<T, Source, StreamType, LockState, B> Drop
-    for TeeCoordinator<T, Source, StreamType, LockState, B>
+impl<T, K, B> Drop for TeeCoordinator<T, K, B>
 where
     T: MaybeSend + Clone + 'static,
-    StreamType: StreamTypeMarker,
+    K: StreamTypeMarker,
     B: TeeBranch<T>,
 {
     fn drop(&mut self) {
@@ -562,26 +561,24 @@ fn tee_sources<T: MaybeSend + 'static>(
     (source(0), source(1))
 }
 
-pub struct TeeBuilder<T, Source, S>
+pub struct TeeBuilder<T, K = DefaultStream>
 where
     T: MaybeSend + Clone + 'static,
-    Source: MaybeSend + 'static,
-    S: StreamTypeMarker,
+    K: StreamTypeMarker,
 {
     mode: BackpressureMode,
-    stream: ReadableStream<T, Source, S, Unlocked>,
+    stream: ReadableStream<T, K>,
     /// `None` takes the default, which depends on the type of stream.
     branch1_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
     branch2_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
 }
 
-impl<T: MaybeSend + 'static, Source, S> TeeBuilder<T, Source, S>
+impl<T, K> TeeBuilder<T, K>
 where
-    T: Clone,
-    Source: MaybeSend + 'static,
-    S: StreamTypeMarker,
+    T: MaybeSend + Clone + 'static,
+    K: StreamTypeMarker,
 {
-    fn new(stream: ReadableStream<T, Source, S, Unlocked>) -> Self {
+    fn new(stream: ReadableStream<T, K>) -> Self {
         Self {
             stream,
             mode: BackpressureMode::SpecCompliant,
@@ -632,72 +629,46 @@ where
 }
 
 // Terminal methods for a default-stream tee: the branches are default streams.
-#[allow(clippy::type_complexity)]
-impl<T: MaybeSend + 'static, Source> TeeBuilder<T, Source, DefaultStream>
-where
-    T: Clone,
-    Source: MaybeSend + 'static,
-{
+impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     /// Prepare without spawning: returns streams + futures for coordinator and branches
     pub fn prepare(
         self,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            impl Future<Output = ()>, // coordinator future
-            impl Future<Output = ()>, // branch1 future
-            impl Future<Output = ()>, // branch2 future
-        ),
-        StreamError,
-    > {
+    ) -> (
+        ReadableStream<T>,
+        ReadableStream<T>,
+        impl Future<Output = ()>, // coordinator future
+        impl Future<Output = ()>, // branch1 future
+        impl Future<Output = ()>, // branch2 future
+    ) {
         let strategy1 = Self::strategy_or_default(self.branch1_strategy, 1);
         let strategy2 = Self::strategy_or_default(self.branch2_strategy, 1);
         self.stream.tee_inner(self.mode, strategy1, strategy2)
     }
 
     /// Spawn the coordinator and both branches in a single task using owned closures
-    pub fn spawn<F, R>(
-        self,
-        spawn_fn: F,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    pub fn spawn<F, R>(self, spawn_fn: F) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
             futures::join!(coord_fut, rfut1, rfut2);
         };
         spawn_fn(Box::pin(fut));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn the coordinator and both branches in a single task using a 'static function reference.
-    pub fn spawn_ref<F, R>(
-        self,
-        spawn_fn: &'static F,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
             futures::join!(coord_fut, rfut1, rfut2);
         };
         spawn_fn(Box::pin(fut));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn each part separately using owned closures
@@ -706,23 +677,17 @@ where
         coordinator_spawn: F1,
         branch1_spawn: F2,
         branch2_spawn: F3,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F1: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R1,
         F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
         branch1_spawn(Box::pin(rfut1));
         branch2_spawn(Box::pin(rfut2));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn each part separately using static function references
@@ -731,47 +696,34 @@ where
         coordinator_spawn: &'static F1,
         branch1_spawn: &'static F2,
         branch2_spawn: &'static F3,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F1: Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
         F2: Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
         branch1_spawn(Box::pin(rfut1));
         branch2_spawn(Box::pin(rfut2));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 }
 
 // Terminal methods for a byte-stream tee: the branches are byte streams, so a consumer
 // can `get_byob_reader()` on either branch. Config (backpressure_mode/strategies) is
 // shared with the default tee via the universal TeeBuilder impl above.
-#[allow(clippy::type_complexity)]
-impl<Source> TeeBuilder<Bytes, Source, ByteStream>
-where
-    Source: ReadableByteSource,
-{
+impl TeeBuilder<Bytes, ByteStream> {
     /// Prepare without spawning: returns byte branches + futures for coordinator and branches
     pub fn prepare(
         self,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            impl Future<Output = ()>, // coordinator future
-            impl Future<Output = ()>, // branch1 future
-            impl Future<Output = ()>, // branch2 future
-        ),
-        StreamError,
-    > {
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+        impl Future<Output = ()>, // coordinator future
+        impl Future<Output = ()>, // branch1 future
+        impl Future<Output = ()>, // branch2 future
+    ) {
         let strategy1 = Self::strategy_or_default(self.branch1_strategy, 0);
         let strategy2 = Self::strategy_or_default(self.branch2_strategy, 0);
         self.stream.tee_inner_bytes(self.mode, strategy1, strategy2)
@@ -781,44 +733,38 @@ where
     pub fn spawn<F, R>(
         self,
         spawn_fn: F,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+    )
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
             futures::join!(coord_fut, rfut1, rfut2);
         };
         spawn_fn(Box::pin(fut));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn the coordinator and both branches in a single task using a 'static function reference.
     pub fn spawn_ref<F, R>(
         self,
         spawn_fn: &'static F,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+    )
     where
         F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
             futures::join!(coord_fut, rfut1, rfut2);
         };
         spawn_fn(Box::pin(fut));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn each part separately using owned closures
@@ -827,23 +773,20 @@ where
         coordinator_spawn: F1,
         branch1_spawn: F2,
         branch2_spawn: F3,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+    )
     where
         F1: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R1,
         F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
         branch1_spawn(Box::pin(rfut1));
         branch2_spawn(Box::pin(rfut2));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 
     /// Spawn each part separately using static function references
@@ -852,49 +795,37 @@ where
         coordinator_spawn: &'static F1,
         branch1_spawn: &'static F2,
         branch2_spawn: &'static F3,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-        ),
-        StreamError,
-    >
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+    )
     where
         F1: Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
         F2: Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare()?;
+        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
         branch1_spawn(Box::pin(rfut1));
         branch2_spawn(Box::pin(rfut2));
-        Ok((stream1, stream2))
+        (stream1, stream2)
     }
 }
 
-#[allow(clippy::type_complexity)]
-impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
-where
-    T: Clone,
-    Source: MaybeSend + 'static,
-    S: StreamTypeMarker,
-{
+impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn tee_inner(
         self,
         mode: BackpressureMode,
         branch1_strategy: crate::platform::BoxedStrategyStatic<T>,
         branch2_strategy: crate::platform::BoxedStrategyStatic<T>,
-    ) -> Result<
-        (
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            ReadableStream<T, TeeSource<T>, DefaultStream, Unlocked>,
-            impl Future<Output = ()>, // coordinator future
-            impl Future<Output = ()>, // branch1 future
-            impl Future<Output = ()>, // branch2 future
-        ),
-        StreamError,
-    > {
-        let (_, reader) = self.get_reader()?;
+    ) -> (
+        ReadableStream<T>,
+        ReadableStream<T>,
+        impl Future<Output = ()>, // coordinator future
+        impl Future<Output = ()>, // branch1 future
+        impl Future<Output = ()>, // branch2 future
+    ) {
+        let reader = self.get_reader();
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources(&shared);
@@ -910,7 +841,10 @@ where
 
         let coordinator = TeeCoordinator {
             reader,
-            branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            branches: [
+                (**stream1.controller()).clone(),
+                (**stream2.controller()).clone(),
+            ],
             high_water_marks,
             backpressure_mode: mode,
             shared,
@@ -919,7 +853,7 @@ where
 
         let coordinator_fut = coordinator.run();
 
-        Ok((stream1, stream2, coordinator_fut, rfut1, rfut2))
+        (stream1, stream2, coordinator_fut, rfut1, rfut2)
     }
 
     /// Splits the stream into two branches that each receive every chunk.
@@ -935,7 +869,7 @@ where
     ///
     /// By default each branch has a high-water mark of 1 chunk, or of 0 for a byte stream, which is
     /// then read only while a branch is.
-    pub fn tee(self) -> TeeBuilder<T, Source, S> {
+    pub fn tee(self) -> TeeBuilder<T, K> {
         TeeBuilder::new(self)
     }
 }
@@ -943,27 +877,20 @@ where
 // Byte tee path: the coordinator reads Bytes chunks from the source and enqueues them
 // into both branches by refcount, identical to the default tee. The branches are built
 // as byte streams (BYOB-capable), so a consumer can `get_byob_reader()` on a branch.
-#[allow(clippy::type_complexity)]
-impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
-where
-    Source: ReadableByteSource,
-{
+impl ReadableStream<Bytes, ByteStream> {
     fn tee_inner_bytes(
         self,
         mode: BackpressureMode,
         branch1_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
         branch2_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            ReadableStream<Bytes, TeeSource<Bytes>, ByteStream, Unlocked>,
-            impl Future<Output = ()>, // coordinator future
-            impl Future<Output = ()>, // branch1 future
-            impl Future<Output = ()>, // branch2 future
-        ),
-        StreamError,
-    > {
-        let (_, reader) = self.get_reader()?;
+    ) -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableStream<Bytes, ByteStream>,
+        impl Future<Output = ()>, // coordinator future
+        impl Future<Output = ()>, // branch1 future
+        impl Future<Output = ()>, // branch2 future
+    ) {
+        let reader = self.get_reader();
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources::<Bytes>(&shared);
@@ -977,7 +904,10 @@ where
 
         let coordinator = TeeCoordinator {
             reader,
-            branches: [stream1.byte_stream().clone(), stream2.byte_stream().clone()],
+            branches: [
+                stream1.handle.byte_stream().clone(),
+                stream2.handle.byte_stream().clone(),
+            ],
             high_water_marks,
             backpressure_mode: mode,
             shared,
@@ -986,6 +916,6 @@ where
 
         let coordinator_fut = coordinator.run();
 
-        Ok((stream1, stream2, coordinator_fut, rfut1, rfut2))
+        (stream1, stream2, coordinator_fut, rfut1, rfut2)
     }
 }

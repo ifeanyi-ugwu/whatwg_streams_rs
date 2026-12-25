@@ -39,7 +39,7 @@ impl ReadableSource<u32> for FailingPullSource {
 #[tokio::test]
 async fn reading_from_empty_stream_gives_none() {
     let stream = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
@@ -49,44 +49,11 @@ async fn reading_from_empty_stream_gives_none() {
 async fn reading_all_values_in_order_then_closed() {
     let data = vec![1u32, 2, 3];
     let stream = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     for expected in &data {
         assert_eq!(reader.read().await.unwrap(), Some(*expected));
     }
     assert_eq!(reader.read().await.unwrap(), None);
-}
-
-// "ReadableStream: locked reflects whether a reader is held"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn locked_reflects_reader_state() {
-    let stream = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    assert!(!stream.locked());
-    let (_locked_stream, reader) = stream.get_reader().unwrap();
-    assert!(stream.locked());
-    let stream = reader.release_lock();
-    assert!(!stream.locked());
-}
-
-// "ReadableStream: get_reader() on an already-locked stream returns an error"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn get_reader_fails_when_locked() {
-    let stream = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let (_locked, _reader) = stream.get_reader().unwrap();
-    assert!(stream.get_reader().is_err());
-}
-
-// "ReadableStream: dropping the reader releases the lock"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn dropping_reader_releases_lock() {
-    let stream = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    {
-        let (_locked, _reader) = stream.get_reader().unwrap();
-        assert!(stream.locked());
-    }
-    assert!(!stream.locked());
 }
 
 // "ReadableStream: after releasing a reader, a new reader can be acquired"
@@ -94,10 +61,10 @@ async fn dropping_reader_releases_lock() {
 #[tokio::test]
 async fn new_reader_after_release_lock() {
     let stream = ReadableStream::from_vec(vec![1u32, 2]).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(reader.read().await.unwrap(), Some(1));
     let stream = reader.release_lock();
-    let (_locked, reader2) = stream.get_reader().unwrap();
+    let reader2 = stream.get_reader();
     assert_eq!(reader2.read().await.unwrap(), Some(2));
 }
 
@@ -106,7 +73,7 @@ async fn new_reader_after_release_lock() {
 #[tokio::test]
 async fn start_rejection_errors_stream() {
     let stream = ReadableStream::builder(FailingStartSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
 }
 
@@ -115,7 +82,7 @@ async fn start_rejection_errors_stream() {
 #[tokio::test]
 async fn pull_rejection_errors_stream() {
     let stream = ReadableStream::builder(FailingPullSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
 }
 
@@ -124,7 +91,7 @@ async fn pull_rejection_errors_stream() {
 #[tokio::test]
 async fn reads_after_error_also_error() {
     let stream = ReadableStream::builder(FailingPullSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
     assert!(reader.read().await.is_err());
 }
@@ -134,7 +101,7 @@ async fn reads_after_error_also_error() {
 #[tokio::test]
 async fn closed_resolves_when_stream_exhausted() {
     let stream = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
     reader.closed().await.unwrap();
 }
@@ -144,7 +111,7 @@ async fn closed_resolves_when_stream_exhausted() {
 #[tokio::test]
 async fn closed_rejects_when_stream_errored() {
     let stream = ReadableStream::builder(FailingPullSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
     assert!(reader.closed().await.is_err());
 }
@@ -182,7 +149,7 @@ async fn controller_error_puts_stream_in_errored_state() {
     }
 
     let stream = ReadableStream::builder(ErroringSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
 }
 
@@ -220,7 +187,7 @@ async fn controller_error_rejects_pending_read() {
         errored: errored2,
     })
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let read_fut = tokio::spawn(async move { reader.read().await });
 
@@ -253,7 +220,7 @@ async fn two_pending_reads_both_reject_with_same_error() {
     }
 
     let stream = ReadableStream::builder(ErroringSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let (a, b) = futures::join!(reader.read(), reader.read());
     let ea = a.expect_err("first read must reject when the stream errors");
@@ -284,7 +251,7 @@ async fn two_pending_reads_both_resolve_none_on_close() {
     }
 
     let stream = ReadableStream::builder(ClosingSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let (a, b) = futures::join!(reader.read(), reader.read());
     assert_eq!(a.unwrap(), None, "first read must resolve None on close");
@@ -308,7 +275,7 @@ async fn controller_error_rejects_closed_promise() {
     }
 
     let stream = ReadableStream::builder(ErroringSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // trigger the error
     assert!(reader.closed().await.is_err());
 }
@@ -333,7 +300,7 @@ async fn controller_surplus_error_is_noop_first_wins() {
     }
 
     let stream = ReadableStream::builder(DoubleErrorSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let err = reader
         .read()
         .await
@@ -363,7 +330,7 @@ async fn controller_error_after_close_is_noop() {
     }
 
     let stream = ReadableStream::builder(CloseThenerrSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     // Stream should be closed, not errored
     assert_eq!(reader.read().await.unwrap(), None);
     reader.closed().await.unwrap();
@@ -403,7 +370,7 @@ async fn controller_desired_size_is_none_after_error() {
     })
     .strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drives the task to process ControllerMsg::Error
 
     let ctrl = captured_ctrl.lock().unwrap().clone().unwrap();
@@ -449,7 +416,7 @@ async fn start_is_called_before_pull() {
     }
 
     let stream = ReadableStream::builder(OrderTrackingSource { order: order2 }).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drive to closed
 
     let calls = order.lock().unwrap().clone();
@@ -482,7 +449,7 @@ async fn start_can_enqueue_via_controller() {
     }
 
     let stream = ReadableStream::builder(EnqueueingStart).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(reader.read().await.unwrap(), Some(42));
     assert_eq!(reader.read().await.unwrap(), None);
 }
@@ -494,7 +461,7 @@ async fn start_can_enqueue_via_controller() {
 #[tokio::test]
 async fn reader_ready_resolves_when_queue_has_data() {
     let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     // Give the task time to pull data into the queue
     tokio::task::yield_now().await;
     reader.ready().await.unwrap();
@@ -506,7 +473,7 @@ async fn reader_ready_resolves_when_queue_has_data() {
 #[tokio::test]
 async fn reader_ready_resolves_when_stream_is_closed() {
     let stream = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drain to close
     reader.ready().await.unwrap(); // closed → resolves Ok
 }
@@ -516,7 +483,7 @@ async fn reader_ready_resolves_when_stream_is_closed() {
 #[tokio::test]
 async fn reader_ready_rejects_when_stream_is_errored() {
     let stream = ReadableStream::builder(FailingPullSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // trigger error
     assert!(reader.ready().await.is_err());
 }
@@ -549,7 +516,7 @@ async fn controller_desired_size_reflects_hwm() {
     .strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
 
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
     tokio::task::yield_now().await;
 
@@ -600,7 +567,7 @@ async fn controller_desired_size_reflects_queue_depth() {
     .strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
 
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     // The first pull fires autonomously once start()'s enqueues commit (desired_size
     // 2 > 0), before any read drains the queue. Wait for that capture, then read.
     for _ in 0..16 {
@@ -751,7 +718,7 @@ async fn read_succeeds_when_dequeue_triggers_throwing_pull() {
     })
     .strategy(CountQueuingStrategy::new(1))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Wait until the initial pull has committed chunk 0 (desired_size now 0, so no further
     // pull fires until a read drains it — the pull-once gate guarantees exactly one).
@@ -815,7 +782,7 @@ async fn default_controller_desired_size_when_closed_and_errored() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task through start()
 
     assert_eq!(
@@ -856,7 +823,7 @@ async fn default_controller_desired_size_when_closed_and_errored() {
     })
     .strategy(CountQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
 
     assert_eq!(
@@ -887,7 +854,7 @@ async fn controller_close_twice_is_noop() {
     }
 
     let stream = ReadableStream::builder(CloseTwiceSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     // Stream should be closed, not errored
     assert_eq!(reader.read().await.unwrap(), None);
 }
@@ -922,7 +889,7 @@ async fn controller_enqueue_after_close_returns_error() {
         enqueue_result: enqueue_result2,
     })
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task
 
     assert_eq!(
@@ -963,7 +930,7 @@ async fn controller_enqueue_on_errored_stream_returns_error() {
         enqueue_result: enqueue_result2,
     })
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let result = reader.read().await;
     assert!(
         result.is_err(),
@@ -1044,7 +1011,7 @@ async fn pull_not_called_while_queue_full() {
         "pull() must not be called before any reads when queue is pre-filled to HWM"
     );
 
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Both reads return the items enqueued by start()
     assert_eq!(reader.read().await.unwrap(), Some(1));
@@ -1097,7 +1064,7 @@ async fn pull_not_called_after_close_while_draining() {
     })
     .strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Drain the queue: each read re-arms the pull gate and reopens desired_size, but the
     // stream is closing, so pull() must never fire.
@@ -1143,7 +1110,7 @@ async fn cancel_during_deferred_close_drain_succeeds() {
     let stream = ReadableStream::builder(CloseWithQueueSource)
         .strategy(CountQueuingStrategy::new(4))
         .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Read one chunk: queue still holds 2, stream is closing (close_pending), not yet closed.
     assert_eq!(reader.read().await.unwrap(), Some(1));
@@ -1188,7 +1155,7 @@ async fn default_stream_push_model_serves_parked_read() {
 
     let ctrl = Arc::new(Mutex::new(None));
     let stream = ReadableStream::builder(PushSource { ctrl: ctrl.clone() }).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Park a read: pull() blocks and produces nothing, so the read has no data yet.
     let read_fut = tokio::spawn(async move { reader.read().await });

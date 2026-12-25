@@ -32,7 +32,7 @@ impl ReadableSource<String> for TestSource {
 async fn builder_spawn_creates_working_stream() {
     let source = TestSource::new(vec!["hello".to_string(), "world".to_string()]);
     let stream = ReadableStream::builder(source).spawn(tokio::task::spawn_local);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("hello".to_string()));
     assert_eq!(reader.read().await.unwrap(), Some("world".to_string()));
@@ -46,7 +46,7 @@ async fn builder_prepare_allows_manual_task_spawn() {
 
     tokio::task::spawn_local(fut);
 
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("test".to_string()));
     assert_eq!(reader.read().await.unwrap(), None);
@@ -60,7 +60,7 @@ fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
 async fn builder_spawn_ref_works_with_function_pointer() {
     let source = TestSource::new(vec!["reference".to_string()]);
     let stream = ReadableStream::builder(source).spawn_ref(&spawn_local_fn);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("reference".to_string()));
     assert_eq!(reader.read().await.unwrap(), None);
@@ -74,7 +74,7 @@ async fn builder_accepts_custom_strategy() {
         .strategy(custom_strategy)
         .spawn(tokio::task::spawn_local);
 
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("custom".to_string()));
     assert_eq!(reader.read().await.unwrap(), None);
@@ -84,7 +84,7 @@ async fn builder_accepts_custom_strategy() {
 async fn builds_from_vec_data() {
     let data = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let stream = ReadableStreamBuilder::from_vec(data).spawn(tokio::task::spawn_local);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("a".to_string()));
     assert_eq!(reader.read().await.unwrap(), Some("b".to_string()));
@@ -97,7 +97,7 @@ async fn builds_from_iterator_data() {
     let numbers = vec![1, 2, 3];
     let stream =
         ReadableStreamBuilder::from_iterator(numbers.into_iter()).spawn(tokio::task::spawn_local);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));
     assert_eq!(reader.read().await.unwrap(), Some(2));
@@ -109,7 +109,7 @@ async fn builds_from_iterator_data() {
 async fn builds_from_async_stream() {
     let async_stream = futures::stream::iter(vec!["x", "y", "z"]);
     let stream = ReadableStreamBuilder::from_stream(async_stream).spawn(tokio::task::spawn_local);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("x"));
     assert_eq!(reader.read().await.unwrap(), Some("y"));

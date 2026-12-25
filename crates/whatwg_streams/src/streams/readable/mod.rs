@@ -1,6 +1,7 @@
 mod builder;
 mod byte;
 mod controller;
+mod handle;
 mod pipe;
 mod reader;
 mod task;
@@ -23,26 +24,19 @@ pub use super::{
 };
 
 use self::{
-    byte::ByteStreamHandle, controller::SharedState, reader::PendingRead, task::ReadableStreamTask,
+    controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
 use super::shared::StreamResult;
-use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
-    channel::{
-        mpsc::{UnboundedSender, unbounded},
-        oneshot,
-    },
+    channel::{mpsc::unbounded, oneshot},
     io::AsyncRead,
     stream::{Stream, StreamExt},
 };
-use parking_lot::{Mutex, RwLock};
 use std::{
     future::Future,
     io::Result as IoResult,
-    marker::PhantomData,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, ready},
 };
 
@@ -57,8 +51,16 @@ enum StreamState {
 pub struct DefaultStream;
 pub struct ByteStream;
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::DefaultStream {}
+    impl Sealed for super::ByteStream {}
+}
+
 // ----------- Stream Type Marker Trait -----------
-pub trait StreamTypeMarker: MaybeSend + 'static {
+/// The kind of a [`ReadableStream`]: [`DefaultStream`] or [`ByteStream`]. No other type can
+/// implement it.
+pub trait StreamTypeMarker: sealed::Sealed + MaybeSend + 'static {
     type Controller<T: MaybeSend + 'static>: MaybeSend + MaybeSync + Clone + 'static;
 
     /// The controller, for a stream type whose state lives behind the default controller. Lets the
@@ -88,8 +90,8 @@ impl StreamTypeMarker for ByteStream {
 // ----------- Source Traits -----------
 /// Where a default stream's chunks come from.
 ///
-/// The source is dropped without a call to [`cancel`](Self::cancel) when the reader and every
-/// stream handle are gone, even if `start` or `pull` is still running. Put cleanup that must always
+/// The source is dropped without a call to [`cancel`](Self::cancel) when the stream, or the reader it
+/// became, is dropped, even if `start` or `pull` is still running. Put cleanup that must always
 /// happen in `Drop`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     fn start(
@@ -135,7 +137,7 @@ enum StreamCommand<T> {
     Unread { chunk: T },
 }
 
-/// What a handle that is polled directly, not through a reader, has under way.
+/// What a stream that is polled directly, not through a reader, has under way.
 struct PollRead<T> {
     /// The read that `poll_next`, or a byte stream's `poll_read`, has in flight.
     in_flight: Option<PendingRead<T>>,
@@ -152,173 +154,91 @@ impl<T> Default for PollRead<T> {
     }
 }
 
-// ----------- Main ReadableStream with Typestate -----------
-pub struct ReadableStream<T: MaybeSend + 'static, Source, StreamType, LockState = Unlocked>
-where
-    StreamType: StreamTypeMarker,
-{
-    command_tx: UnboundedSender<StreamCommand<T>>,
-    queue_total_size: SharedPtr<AtomicUsize>,
-    high_water_mark: SharedPtr<AtomicUsize>,
-    closed: SharedPtr<AtomicBool>,
-    errored: SharedPtr<AtomicBool>,
-    locked: SharedPtr<AtomicBool>,
-    stored_error: SharedPtr<RwLock<Option<StreamError>>>,
-    pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
-    /// Set for byte streams only.
-    byte_state: Option<ByteStreamHandle<T>>,
-    /// Behind a lock because `get_reader(&self)` abandons the read in flight.
-    poll_read_rx: Option<Mutex<PollRead<T>>>,
-    #[allow(clippy::type_complexity)]
-    _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
+// ----------- Main ReadableStream -----------
+/// A stream of chunks coming from a [`ReadableSource`] or a [`ReadableByteSource`]. A task, which the
+/// builder spawns, drives the source.
+///
+/// # Reading
+///
+/// There is one handle to a stream at a time, so no two parts of a program can take each other's
+/// chunks:
+///
+/// - [`get_reader`](Self::get_reader) turns the stream into its reader, and
+///   [`release_lock`](ReadableStreamDefaultReader::release_lock) turns that back into the stream.
+/// - [`pipe_to`](Self::pipe_to) borrows the stream for as long as the pipe runs.
+/// - [`tee`](Self::tee) and [`pipe_through`](Self::pipe_through) take the stream for good.
+///
+/// The stream also implements [`Stream`], and [`AsyncRead`] if it is a byte stream.
+pub struct ReadableStream<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream> {
+    handle: ReadableHandle<T, K>,
+    poll_read: PollRead<T>,
 }
 
-impl<T: MaybeSend + 'static, Source> ReadableStream<T, Source, DefaultStream, Unlocked> {
-    pub fn locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
+    fn from_handle(handle: ReadableHandle<T, K>) -> Self {
+        Self {
+            handle,
+            poll_read: PollRead::default(),
+        }
     }
-}
 
-impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
-where
-    S: StreamTypeMarker,
-{
+    /// Gives up the read that a dropped `next()` left behind, which would otherwise take the first
+    /// chunk from whoever reads next.
+    fn into_handle(self) -> ReadableHandle<T, K> {
+        self.handle
+    }
+
     pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        // Per WHATWG Streams spec §3.3.3 step 1.
-        if self.locked.load(Ordering::Acquire) {
-            return Err(StreamError::from("Cannot cancel a locked ReadableStream"));
-        }
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .unbounded_send(StreamCommand::Cancel {
-                reason,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped)?;
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.handle.cancel(reason).await
+    }
+
+    /// Turns the stream into its reader.
+    /// [`release_lock`](ReadableStreamDefaultReader::release_lock) gives the stream back:
+    ///
+    /// ```
+    /// # use whatwg_streams::ReadableStream;
+    /// fn read_twice(stream: ReadableStream<u32>) {
+    ///     let first = stream.get_reader();
+    ///     let stream = first.release_lock();
+    ///     let second = stream.get_reader();
+    /// }
+    /// ```
+    ///
+    /// A second reader beside the first does not compile:
+    ///
+    /// ```compile_fail,E0382
+    /// # use whatwg_streams::ReadableStream;
+    /// fn read_twice(stream: ReadableStream<u32>) {
+    ///     let first = stream.get_reader();
+    ///     let second = stream.get_reader();
+    /// }
+    /// ```
+    pub fn get_reader(self) -> ReadableStreamDefaultReader<T, K> {
+        ReadableStreamDefaultReader::new(self.into_handle())
     }
 }
 
-impl<T: MaybeSend + 'static, Source, S, LockState> ReadableStream<T, Source, S, LockState>
-where
-    S: StreamTypeMarker,
-{
-    /// Gives up the read a dropped `next()` left behind, which would otherwise take the first chunk
-    /// from a new reader.
-    fn abandon_poll_read(&self) {
-        if let Some(poll_read) = &self.poll_read_rx {
-            // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
-            let abandoned = poll_read.lock().in_flight.take();
-            drop(abandoned);
-        }
-    }
-
-    fn byte_stream(&self) -> &SharedPtr<ByteStreamState> {
-        let handle = self.byte_state.as_ref();
-        handle
-            .expect("a byte stream is built with its state")
-            .state()
-    }
-}
-
-// ----------- Generic Constructor -----------
-impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
-    ReadableStream<T, Source, DefaultStream, Unlocked>
-{
-    pub(crate) fn new_inner(
+impl<T: MaybeSend + 'static> ReadableStream<T> {
+    pub(crate) fn new_inner<Source: ReadableSource<T>>(
         source: Source,
         strategy: crate::platform::BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let queue_total_size = SharedPtr::new(AtomicUsize::new(0));
-        let closed = SharedPtr::new(AtomicBool::new(false));
-        let errored = SharedPtr::new(AtomicBool::new(false));
-        let locked = SharedPtr::new(AtomicBool::new(false));
-        let stored_error = SharedPtr::new(RwLock::new(None));
-
-        let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
-
-        let shared = SharedPtr::new(SharedState::new(
-            strategy,
-            SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&closed),
-            SharedPtr::clone(&errored),
-            SharedPtr::clone(&stored_error),
-        ));
+        let shared = SharedPtr::new(SharedState::new(strategy));
         let controller = ReadableStreamDefaultController::new(shared);
         let task = ReadableStreamTask::new(source, command_rx, controller.clone());
 
-        let stream = Self {
+        let stream = Self::from_handle(ReadableHandle {
             command_tx,
-            queue_total_size,
-            high_water_mark,
-            closed,
-            errored,
-            locked,
-            stored_error,
             controller: controller.into(),
             byte_state: None,
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        };
+        });
 
         (stream, Box::pin(task.run()))
     }
-}
 
-// ----------- Additional reader methods for generic streams -----------
-impl<T: MaybeSend + 'static, Source, StreamType> ReadableStream<T, Source, StreamType, Unlocked>
-where
-    StreamType: StreamTypeMarker,
-{
-    #[allow(clippy::type_complexity)]
-    pub fn get_reader(
-        &self,
-    ) -> Result<
-        (
-            ReadableStream<T, Source, StreamType, Locked>,
-            ReadableStreamDefaultReader<T, Source, StreamType, Locked>,
-        ),
-        StreamError,
-    > {
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err("Stream already locked".into());
-        }
-        self.abandon_poll_read();
-
-        let locked_stream = ReadableStream {
-            command_tx: self.command_tx.clone(),
-            queue_total_size: SharedPtr::clone(&self.queue_total_size),
-            high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            closed: SharedPtr::clone(&self.closed),
-            errored: SharedPtr::clone(&self.errored),
-            locked: SharedPtr::clone(&self.locked),
-            stored_error: SharedPtr::clone(&self.stored_error),
-            controller: self.controller.clone(),
-            byte_state: self.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        };
-
-        let reader = ReadableStreamDefaultReader::new(ReadableStream {
-            command_tx: self.command_tx.clone(),
-            queue_total_size: self.queue_total_size.clone(),
-            high_water_mark: self.high_water_mark.clone(),
-            closed: self.closed.clone(),
-            errored: self.errored.clone(),
-            locked: self.locked.clone(),
-            stored_error: self.stored_error.clone(),
-            controller: self.controller.clone(),
-            byte_state: self.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        });
-
-        Ok((locked_stream, reader))
+    pub(crate) fn controller(&self) -> &SharedPtr<ReadableStreamDefaultController<T>> {
+        &self.handle.controller
     }
 }
 
@@ -326,26 +246,21 @@ where
 /// Iterates over the chunks. An error is the last item: `next()` returns it once and then `None`.
 ///
 /// The stream itself stays errored, and the reads of a reader taken afterwards return the error.
-impl<T: MaybeSend + 'static, Source, StreamType, LockState> Stream
-    for ReadableStream<T, Source, StreamType, LockState>
-where
-    StreamType: StreamTypeMarker,
-{
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> Stream for ReadableStream<T, K> {
     type Item = StreamResult<T>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Safe: ReadableStream is Unpin (all fields are Unpin), so we can get &mut Self
         let this = self.get_mut();
 
-        let poll_read = this.poll_read_rx.get_or_insert_default().get_mut();
+        let poll_read = &mut this.poll_read;
         if poll_read.iteration_failed {
             return Poll::Ready(None);
         }
         let in_flight = &mut poll_read.in_flight;
         let read = match in_flight {
             Some(read) => Ok(read),
-            None => PendingRead::begin(&this.command_tx, this.byte_state.as_ref())
-                .map(|read| in_flight.insert(read)),
+            None => this.handle.begin_read().map(|read| in_flight.insert(read)),
         };
         let result = match read {
             Ok(read) => ready!(Pin::new(read).poll(cx)),
@@ -359,11 +274,7 @@ where
 
 // Gated to byte streams: only they carry a byte_state to read from. The chunk type T
 // is irrelevant here — AsyncRead fills the caller's buffer, it never constructs a chunk.
-impl<T: MaybeSend + 'static, Source, LockState> AsyncRead
-    for ReadableStream<T, Source, ByteStream, LockState>
-where
-    Source: ReadableByteSource,
-{
+impl<T: MaybeSend + 'static> AsyncRead for ReadableStream<T, ByteStream> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -371,18 +282,11 @@ where
     ) -> Poll<IoResult<usize>> {
         let this = self.get_mut();
         // The read outlives a caller that gives up, as `poll_next`'s does. Whichever of the two is
-        // called next on this handle carries on with it.
-        let in_flight = &mut this
-            .poll_read_rx
-            .get_or_insert_default()
-            .get_mut()
-            .in_flight;
+        // called next carries on with it.
+        let in_flight = &mut this.poll_read.in_flight;
         let read = match in_flight {
             Some(read) => read,
-            None => in_flight.insert(PendingRead::begin(
-                &this.command_tx,
-                this.byte_state.as_ref(),
-            )?),
+            None => in_flight.insert(this.handle.begin_read()?),
         };
         let PendingRead::Byte(read, _) = read else {
             unreachable!("a byte stream is read from its state");

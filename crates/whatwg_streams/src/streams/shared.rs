@@ -10,8 +10,9 @@ pub type StreamResult<T> = Result<T, StreamError>;
 
 /// How much more a queue can take before it reaches its high-water mark, or the nearest value to
 /// that which an `isize` can hold.
-pub fn remaining_capacity(high_water_mark: usize, queued: u64) -> isize {
-    let remaining = high_water_mark as i128 - queued as i128;
+pub fn remaining_capacity(high_water_mark: usize, queued: u128) -> isize {
+    let queued = i128::try_from(queued).unwrap_or(i128::MAX);
+    let remaining = high_water_mark as i128 - queued;
     remaining.clamp(isize::MIN as i128, isize::MAX as i128) as isize
 }
 

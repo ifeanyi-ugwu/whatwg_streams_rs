@@ -3,10 +3,9 @@ use crate::platform::MaybeSend;
 
 /// Where a byte stream's bytes come from.
 ///
-/// The source is dropped without a call to [`cancel`](Self::cancel) when the reader and every
-/// stream handle are gone, even if `start` or `pull` is still running. It is also dropped once the
-/// stream has closed or errored and no call is running. Put cleanup that must always happen in
-/// `Drop`.
+/// The source is dropped without a call to [`cancel`](Self::cancel) when the stream, or the reader it
+/// became, is dropped, even if `start` or `pull` is still running. It is also dropped once the stream
+/// has closed or errored and no call is running. Put cleanup that must always happen in `Drop`.
 pub trait ReadableByteSource: MaybeSend + 'static {
     fn start(
         &mut self,

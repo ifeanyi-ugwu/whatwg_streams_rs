@@ -40,7 +40,7 @@ async fn transforms_data_through_pipe() {
     let result_stream = source_stream
         .pipe_through(transform, None)
         .spawn(tokio::task::spawn_local);
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     let result1 = timeout(Duration::from_secs(1), reader.read())
         .await
@@ -71,7 +71,7 @@ async fn transforms_numeric_data() {
     let result_stream = source_stream.pipe_through(transform, None).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(2));
     assert_eq!(reader.read().await.unwrap(), Some(4));
@@ -90,7 +90,7 @@ async fn handles_empty_input_stream() {
     let result_stream = source_stream.pipe_through(transform, None).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), None);
 }
@@ -112,7 +112,7 @@ async fn chains_multiple_transformations() {
         .spawn(|fut| {
             tokio::task::spawn_local(fut);
         });
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(4)); // 1 * 2 * 2
     assert_eq!(reader.read().await.unwrap(), Some(8)); // 2 * 2 * 2
@@ -140,7 +140,7 @@ async fn respects_pipe_options() {
         .spawn(|fut| {
             tokio::task::spawn_local(fut);
         });
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("TEST".to_string()));
     assert_eq!(reader.read().await.unwrap(), None);
@@ -173,7 +173,7 @@ async fn handles_transformation_errors() {
     let result_stream = source_stream.pipe_through(transform, None).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = result_stream.get_reader().unwrap();
+    let reader = result_stream.get_reader();
 
     match reader.read().await {
         Ok(Some(v)) => assert_eq!(v, 1),

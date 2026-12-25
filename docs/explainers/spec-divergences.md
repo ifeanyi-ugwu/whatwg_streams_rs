@@ -113,8 +113,7 @@ then seals the bucket.
 | **WHATWG spec / WPT** | "The faucet was empty, so I never needed the bucket." | **fulfil** |
 | **This impl** | "You told me to pipe into a *sealed* bucket — an invalid target, whatever the faucet held." | **reject** |
 
-**The mechanic:** `pipe_to` grabs a writer on the destination and checks its state before doing
-anything useful. The destination is already closed, so it bails immediately with
+**The mechanic:** `pipe_to` checks the state of the destination before doing anything useful. The destination is already closed, so it bails immediately with
 `StreamError::Closed` — the same rule as `pipe_to_closed_dest_cancels_source_and_rejects`, with no
 exception carved out for "…but the source happened to be empty." The same goes for a destination that
 has been told to close and has not finished.

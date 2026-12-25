@@ -1,7 +1,7 @@
-use super::super::{CountQueuingStrategy, QueuingStrategy, Unlocked};
+use super::super::{CountQueuingStrategy, QueuingStrategy};
 use super::{
     error::StreamError,
-    readable::{DefaultStream, ReadableSource, ReadableStream, ReadableStreamDefaultController},
+    readable::{ReadableSource, ReadableStream, ReadableStreamDefaultController},
     writable::{WritableSink, WritableStream, WritableStreamDefaultController},
 };
 use crate::platform::{MaybeSend, SharedPtr};
@@ -45,27 +45,29 @@ enum TransformCommand<I> {
 ///
 /// # Dropping one side
 ///
-/// Dropping every handle to the writable side without closing it is not a clean end. The
+/// A side is dropped along with whatever holds it: its stream, its reader or writer, or a pipe.
+///
+/// Dropping the writable side without closing it is not a clean end. The
 /// transformer still gets the chunks already accepted, but neither
 /// [`flush`](Transformer::flush) nor [`cancel`](Transformer::cancel) runs. Reads return what is
 /// left on the readable side and then [`StreamError::WritableDropped`]. This is also how a
 /// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side.
 ///
-/// Dropping every handle to the readable side errors the writable side with
+/// Dropping the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
 /// [`cancel`](Transformer::cancel) does not run, unless an `abort()` of the writable side had been
 /// requested before. A call to the transformer that is in progress continues for as long as the
-/// writable side has a handle. An `abort()` requested during that time waits for the call too, but
+/// writable side is there. An `abort()` requested during that time waits for the call too, but
 /// does not reach the transformer.
 ///
-/// Dropping every handle to both sides also drops a [`start`](Transformer::start) or
+/// Dropping both sides also drops a [`start`](Transformer::start) or
 /// [`transform`](Transformer::transform) in progress, and then the transformer. A
 /// [`flush`](Transformer::flush) or [`cancel`](Transformer::cancel) in progress runs to its end
 /// first, and so does the `cancel` of an `abort()` requested before the readable side was dropped.
 /// A `pipe_through` holds the writable side until it ends, so the pipe has to end or be dropped too.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
-    readable: ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
-    writable: WritableStream<I, TransformWritableSink<I>, Unlocked>,
+    readable: ReadableStream<O>,
+    writable: WritableStream<I>,
 }
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
@@ -98,7 +100,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
 
         let shared = SharedPtr::new(Shared {
             backpressure: Backpressure::new(high_water_mark),
-            writable_controller: writable.controller.clone(),
+            writable_controller: writable.controller().clone(),
             writable_error: std::sync::Mutex::new(None),
             finished: std::sync::Mutex::new(None),
             writable_task_ended: AtomicBool::new(false),
@@ -116,9 +118,10 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             TransformReadableSource::new(cancel_tx, shared.clone(), own_controller.clone());
         let (readable, readable_fut) =
             ReadableStream::new_inner(readable_source, readable_strategy);
-        let _ = own_controller.set(readable.controller.clone());
+        let _ = own_controller.set(readable.controller().clone());
 
-        let controller = TransformStreamDefaultController::new(readable.controller.clone(), shared);
+        let controller =
+            TransformStreamDefaultController::new(readable.controller().clone(), shared);
 
         let end = TaskEnd(controller.clone());
         let transform_fut = transform_task(
@@ -138,28 +141,8 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         )
     }
 
-    /// Takes the readable side and drops the writable side, which nothing can then write to.
-    #[deprecated(note = "drops the writable side; use `split()` to get both")]
-    pub fn readable(
-        self,
-    ) -> ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked> {
-        self.readable
-    }
-
-    /// Takes the writable side and drops the readable side, which makes every write fail.
-    #[deprecated(note = "drops the readable side; use `split()` to get both")]
-    pub fn writable(self) -> WritableStream<I, TransformWritableSink<I>, Unlocked> {
-        self.writable
-    }
-
     /// Split into both sides. Keep both: dropping one errors the other.
-    #[allow(clippy::type_complexity)]
-    pub fn split(
-        self,
-    ) -> (
-        ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
-        WritableStream<I, TransformWritableSink<I>, Unlocked>,
-    ) {
+    pub fn split(self) -> (ReadableStream<O>, WritableStream<I>) {
         (self.readable, self.writable)
     }
 }
@@ -302,8 +285,8 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 /// Cancelling the readable side does not wait for a [`start`](Self::start) or
 /// [`transform`](Self::transform) in progress. The call's future is dropped at the `.await` it has
 /// reached, and [`cancel`](Self::cancel) runs next. The write in progress then fails with the cancel
-/// reason. The same calls are dropped, without a call to `cancel`, once every handle to both sides
-/// [is gone](TransformStream#dropping-one-side). State that has to stay consistent across an
+/// reason. The same calls are dropped, without a call to `cancel`, once both sides
+/// [are gone](TransformStream#dropping-one-side). State that has to stay consistent across an
 /// `.await` belongs in `self`, where `cancel` and [`Drop`] can deal with it.
 ///
 /// [`flush`](Self::flush) and [`cancel`](Self::cancel) are not interrupted, and an `abort()` of the

@@ -26,11 +26,6 @@ pub use writable::{
     WritableStreamDefaultWriter,
 };
 
-/// Type-level marker for unlocked streams
-pub struct Unlocked;
-/// Type-level marker for locked streams
-pub struct Locked;
-
 /// Generic queuing strategy trait
 pub trait QueuingStrategy<T> {
     /// Return the size of the chunk

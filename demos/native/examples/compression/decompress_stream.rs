@@ -144,11 +144,12 @@ async fn main() {
         .expect("open compressed_data.gz (run the gzip_transform example first)");
     let source = ReadableStream::builder(input).spawn(tokio::spawn);
     let inflate = TransformStream::builder(GzipDecompressor::default()).spawn(tokio::spawn);
-    let sink = WritableStream::builder(DecompressedFileWriter::new(dest_path)).spawn(tokio::spawn);
+    let mut sink =
+        WritableStream::builder(DecompressedFileWriter::new(dest_path)).spawn(tokio::spawn);
 
-    let plain = source.pipe_through(inflate, None).spawn(tokio::spawn);
+    let mut plain = source.pipe_through(inflate, None).spawn(tokio::spawn);
     plain
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 

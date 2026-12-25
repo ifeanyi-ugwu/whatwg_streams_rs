@@ -31,7 +31,7 @@ impl ReadableSource<u32> for CountingSource {
 #[tokio::test]
 async fn cancel_returns_ok() {
     let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.cancel(None).await.is_ok());
 }
 
@@ -40,7 +40,7 @@ async fn cancel_returns_ok() {
 #[tokio::test]
 async fn read_after_cancel_gives_none() {
     let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     reader.cancel(None).await.unwrap();
     assert_eq!(reader.read().await.unwrap(), None);
 }
@@ -50,7 +50,7 @@ async fn read_after_cancel_gives_none() {
 #[tokio::test]
 async fn cancel_on_closed_stream_returns_ok() {
     let stream = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
     assert!(reader.cancel(None).await.is_ok());
 }
@@ -72,7 +72,7 @@ async fn cancel_on_errored_stream_rejects_with_stored_error() {
     }
 
     let stream = ReadableStream::builder(FailPullSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     // Drive the stream into the errored state.
     assert!(reader.read().await.is_err());
 
@@ -98,7 +98,7 @@ async fn cancel_reason_passed_to_source() {
     let stream = ReadableStream::builder(source)
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(reader.read().await.unwrap(), Some(1));
     reader.cancel(Some("my reason".into())).await.unwrap();
     assert_eq!(cancel_reason.lock().unwrap().as_deref(), Some("my reason"));
@@ -116,22 +116,10 @@ async fn cancel_none_reason_passed_to_source() {
     let stream = ReadableStream::builder(source)
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await;
     reader.cancel(None).await.unwrap();
     assert_eq!(*cancel_reason.lock().unwrap(), None);
-}
-
-// "ReadableStream: stream.cancel() on a locked stream should reject" (spec §3.3.3)
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn stream_cancel_on_locked_stream_rejects() {
-    let stream = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let (_locked, _reader) = stream.get_reader().unwrap();
-    assert!(
-        stream.cancel(None).await.is_err(),
-        "cancel() on a locked stream must return an error per spec §3.3.3"
-    );
 }
 
 // "ReadableStream: cancel() while pull() is in flight calls source.cancel() with the reason"
@@ -168,7 +156,7 @@ async fn cancel_while_pull_in_flight_calls_source_cancel() {
         cancel_reason: cancel_reason.clone(),
     };
     let stream = ReadableStream::builder(source).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let cancel_fut = tokio::spawn(async move { reader.cancel(Some("in-flight".into())).await });
 
@@ -226,7 +214,7 @@ async fn cancel_before_start_finishes_prevents_pull() {
     })
     .spawn(tokio::spawn);
 
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Issue cancel() while start() is still blocked; the command queues behind start.
     let cancel_fut = tokio::spawn(async move { reader.cancel(Some("early".into())).await });

@@ -43,15 +43,15 @@ impl WritableSink<u64> for PrintSink {
 async fn main() {
     let source = ReadableStream::from_vec(vec![1u64, 2, 3, 4, 5]).spawn(tokio::spawn);
     let doubler = TransformStream::builder(Double).spawn(tokio::spawn);
-    let sink = WritableStream::builder(PrintSink).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(PrintSink).spawn(tokio::spawn);
 
     println!("piping 1..=5 through a doubler into a printing sink:");
 
     // source -> doubler -> sink. pipe_through yields the doubled readable; pipe_to
     // drives it into the sink and resolves when the whole pipeline is done.
-    let doubled = source.pipe_through(doubler, None).spawn(tokio::spawn);
+    let mut doubled = source.pipe_through(doubler, None).spawn(tokio::spawn);
     doubled
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 

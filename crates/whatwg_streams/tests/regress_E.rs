@@ -60,7 +60,7 @@ fn try_from_stream_errors_stream() {
             Ok(2),
         ]);
         let stream = ReadableStream::try_from_stream(items).spawn(spawn);
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
         let error = timeout(reader.read()).await.unwrap_err();
@@ -75,7 +75,7 @@ fn try_from_stream_closes_when_the_stream_ends() {
     run(|| async {
         let items = stream::iter([Ok::<_, StreamError>(1), Ok(2)]);
         let stream = ReadableStream::try_from_stream(items).spawn(spawn);
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
         assert_eq!(timeout(reader.read()).await, Ok(Some(2)));

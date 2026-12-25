@@ -49,7 +49,7 @@ async fn count_strategy_hwm_zero_instant_backpressure() {
     let stream = WritableStream::builder(NullSink)
         .strategy(CountQueuingStrategy::new(0))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // With HWM=0, desired_size starts at 0 (no room)
     assert_eq!(writer.desired_size(), Some(0));
 }
@@ -74,7 +74,7 @@ async fn count_strategy_backpressure_clears_after_write() {
     let stream = WritableStream::builder(NullSink)
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     assert_eq!(writer.desired_size(), Some(1));
     writer.write(1u32).await.unwrap();
@@ -89,7 +89,7 @@ async fn count_strategy_on_readable_limits_buffer() {
     let stream = ReadableStream::from_vec(vec![1u32, 2, 3, 4, 5])
         .strategy(CountQueuingStrategy::new(2))
         .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let mut result = Vec::new();
     while let Some(v) = reader.read().await.unwrap() {
@@ -138,7 +138,7 @@ async fn byte_length_strategy_on_writable() {
     let stream = WritableStream::builder(sink)
         .strategy(ByteLengthQueuingStrategy::new(8))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // desired_size starts at HWM (8)
     assert_eq!(writer.desired_size(), Some(8));
@@ -185,7 +185,7 @@ async fn byte_length_strategy_desired_size_tracks_bytes() {
     })
     .strategy(ByteLengthQueuingStrategy::new(16))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     assert_eq!(writer.desired_size(), Some(16));
 
@@ -239,7 +239,7 @@ async fn byte_length_strategy_on_readable() {
     let stream = ReadableStream::builder(source)
         .strategy(ByteLengthQueuingStrategy::new(256))
         .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let c1 = reader.read().await.unwrap().unwrap();
     let c2 = reader.read().await.unwrap().unwrap();

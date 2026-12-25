@@ -45,7 +45,7 @@ pub fn run_backpressure_demo(element_id: &str) {
         .spawn(spawn_local);
 
     spawn_local(async move {
-        let (_lock, writer) = writable.get_writer().unwrap();
+        let writer = writable.get_writer();
         for chunk in [
             "Chunk 1: hello!",
             "Chunk 2: throttled streaming.",

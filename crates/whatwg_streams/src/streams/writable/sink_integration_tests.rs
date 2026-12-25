@@ -265,7 +265,7 @@ async fn handles_abort_with_reason() {
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
 
-    let (_locked_stream, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write("item1".to_string()).await.unwrap();
     writer.write("item2".to_string()).await.unwrap();

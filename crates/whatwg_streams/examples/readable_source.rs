@@ -38,8 +38,7 @@ async fn main() {
     // `pull` is invoked on demand as the reader below consumes.
     let stream = ReadableStream::builder(Squares { next: 1, count: 8 }).spawn(tokio::spawn);
 
-    // A reader locks the stream for exclusive consumption.
-    let (_lock, reader) = stream.get_reader().expect("a fresh stream is unlocked");
+    let reader = stream.get_reader();
 
     println!("first eight squares:");
     while let Some(n) = reader.read().await.expect("read should not error") {

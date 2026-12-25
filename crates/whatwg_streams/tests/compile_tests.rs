@@ -18,27 +18,14 @@ fn assert_sync<T: Sync>() {}
 #[test]
 fn test_send_feature_streams_are_send_sync() {
     // With 'send' feature, streams should be Send + Sync
-    assert_send::<ReadableStream<i32, Vec<i32>, whatwg_streams::DefaultStream>>();
-    assert_sync::<ReadableStream<i32, Vec<i32>, whatwg_streams::DefaultStream>>();
+    assert_send::<ReadableStream<i32>>();
+    assert_sync::<ReadableStream<i32>>();
 
     // WritableStream should also be Send + Sync
-    use whatwg_streams::{WritableSink, WritableStream};
+    use whatwg_streams::WritableStream;
 
-    #[derive(Clone)]
-    struct DummySink;
-
-    impl WritableSink<String> for DummySink {
-        async fn write(
-            &mut self,
-            _chunk: String,
-            _controller: &mut whatwg_streams::WritableStreamDefaultController,
-        ) -> Result<(), whatwg_streams::StreamError> {
-            Ok(())
-        }
-    }
-
-    assert_send::<WritableStream<String, DummySink>>();
-    assert_sync::<WritableStream<String, DummySink>>();
+    assert_send::<WritableStream<String>>();
+    assert_sync::<WritableStream<String>>();
 }
 
 #[cfg(feature = "local")]
@@ -62,5 +49,5 @@ fn test_basic_stream_compilation() {
     // This test should compile under both features
     let _data = [1, 2, 3];
     // Just verify the types are available
-    let _: Option<ReadableStream<i32, Vec<i32>, whatwg_streams::DefaultStream>> = None;
+    let _: Option<ReadableStream<i32>> = None;
 }

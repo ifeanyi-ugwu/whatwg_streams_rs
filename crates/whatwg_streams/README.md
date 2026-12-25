@@ -29,7 +29,7 @@ async fn main() {
     LocalSet::new()
         .run_until(async {
             let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(spawn_local);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
 
             let mut got = Vec::new();
             while let Some(n) = reader.read().await.unwrap() {
@@ -41,8 +41,9 @@ async fn main() {
 }
 ```
 
-`get_reader` and `get_writer` lock the stream: a second call returns an error
-until the reader or writer is released or dropped.
+`get_reader` and `get_writer` take the stream, so nothing else can read from it or
+write to it in the meantime. `release_lock` gives it back. Tasks that share a reader
+or a writer hold it in an `Arc` or an `Rc`.
 
 ## Spawning
 
@@ -66,7 +67,7 @@ fn main() {
     smol::block_on(executor.run(async {
         let stream = ReadableStream::from_vec(vec![1, 2, 3])
             .spawn(|task| executor.spawn(task).detach());
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         assert_eq!(reader.read().await.unwrap(), Some(1));
     }));
@@ -89,7 +90,7 @@ fn main() {
     pool.run_until(async move {
         let stream = ReadableStream::from_vec(vec![1, 2, 3])
             .spawn(|task| spawner.spawn_local(task).unwrap());
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         assert_eq!(reader.read().await.unwrap(), Some(1));
     });
@@ -116,7 +117,7 @@ async fn main() {
 
             let letters = futures::stream::iter(["a", "b", "c"]);
             let stream = ReadableStream::from_stream(letters).spawn(spawn_local);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
 
             assert_eq!(reader.read().await.unwrap(), Some("a"));
         })
@@ -160,7 +161,7 @@ async fn main() {
     LocalSet::new()
         .run_until(async {
             let stream = ReadableStream::builder(Countdown(2)).spawn(spawn_local);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
 
             assert_eq!(reader.read().await.unwrap(), Some(1));
             assert_eq!(reader.read().await.unwrap(), Some(0));
@@ -202,7 +203,7 @@ async fn main() {
             let stream = WritableStream::builder(ConsoleSink)
                 .strategy(CountQueuingStrategy::new(10))
                 .spawn(spawn_local);
-            let (_lock, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
 
             // Wait for the sink to take this chunk.
             writer.write("first".to_string()).await.unwrap();
@@ -253,7 +254,7 @@ async fn main() {
                 ReadableStream::from_vec(vec!["hello", "world"]).spawn(spawn_local);
             let transform = TransformStream::builder(Uppercase).spawn(spawn_local);
             let output = source.pipe_through(transform, None).spawn(spawn_local);
-            let (_lock, reader) = output.get_reader().unwrap();
+            let reader = output.get_reader();
 
             assert_eq!(reader.read().await.unwrap(), Some("HELLO".to_string()));
             assert_eq!(reader.read().await.unwrap(), Some("WORLD".to_string()));
@@ -311,14 +312,14 @@ async fn main() {
                 ..Default::default()
             };
 
-            let source = ReadableStream::from_iterator(0..).spawn(spawn_local);
-            let destination = WritableStream::builder(StopAfter {
+            let mut source = ReadableStream::from_iterator(0..).spawn(spawn_local);
+            let mut destination = WritableStream::builder(StopAfter {
                 remaining: 3,
                 controller,
             })
             .spawn(spawn_local);
 
-            let result = source.pipe_to(&destination, Some(options)).await;
+            let result = source.pipe_to(&mut destination, Some(options)).await;
 
             assert_eq!(result.unwrap_err().to_string(), "enough");
         })
@@ -326,6 +327,7 @@ async fn main() {
 }
 ```
 
+`pipe_to` borrows both ends, and the caller has them back when it returns.
 `prevent_close`, `prevent_abort` and `prevent_cancel` leave the corresponding end
 open when the other one finishes or fails. In a `pipe_through`, the pipe owns the
 writable side of the transform and drops it when it ends. With `prevent_close` or
@@ -344,10 +346,10 @@ async fn main() {
     LocalSet::new()
         .run_until(async {
             let source = ReadableStream::from_vec(vec![1, 2]).spawn(spawn_local);
-            let (left, right) = source.tee().spawn(spawn_local).unwrap();
+            let (left, right) = source.tee().spawn(spawn_local);
 
             for branch in [left, right] {
-                let (_lock, reader) = branch.get_reader().unwrap();
+                let reader = branch.get_reader();
                 assert_eq!(reader.read().await.unwrap(), Some(1));
                 assert_eq!(reader.read().await.unwrap(), Some(2));
                 assert_eq!(reader.read().await.unwrap(), None);
@@ -403,7 +405,7 @@ async fn main() {
         .run_until(async {
             let source = ReaderSource(Cursor::new(b"some bytes".to_vec()));
             let stream = ReadableStream::builder_bytes(source).spawn(spawn_local);
-            let (_lock, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
 
             let mut buffer = [0; 4];
             let mut got = Vec::new();
@@ -452,7 +454,7 @@ async fn main() {
             let stream = ReadableStream::from_vec(vec!["hello".to_string()])
                 .strategy(Characters { limit: 1024 })
                 .spawn(spawn_local);
-            let (_lock, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
 
             assert_eq!(reader.read().await.unwrap(), Some("hello".to_string()));
         })
@@ -463,7 +465,7 @@ async fn main() {
 ## Errors
 
 Operations return `StreamError`. Its `Other` variant wraps an error from your
-code, or a message from this crate, such as for a stream that is already locked.
+code.
 The remaining variants name what happened to the stream, such as `Aborted`,
 `Closed` or `TaskDropped`, or a value that a call cannot take.
 
@@ -515,7 +517,7 @@ async fn main() {
                 .spawn(spawn_local)
                 .pipe_through(transform, None)
                 .spawn(spawn_local);
-            let (_lock, reader) = output.get_reader().unwrap();
+            let reader = output.get_reader();
 
             let error = reader.read().await.unwrap_err();
             assert_eq!(error.downcast_ref(), Some(&BadRecord(2)));

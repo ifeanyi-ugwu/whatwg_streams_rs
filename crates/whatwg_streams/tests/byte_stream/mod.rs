@@ -65,7 +65,7 @@ async fn default_reader_reads_all_chunks() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let mut all = Vec::new();
     while let Some(chunk) = reader.read().await.unwrap() {
         all.extend_from_slice(&chunk);
@@ -83,7 +83,7 @@ async fn empty_source_gives_none() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
@@ -97,7 +97,7 @@ async fn default_reader_closes_at_eof() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(
         reader.read().await.unwrap(),
         Some(Bytes::from_static(b"data"))
@@ -110,7 +110,7 @@ async fn default_reader_closes_at_eof() {
 #[tokio::test]
 async fn start_rejection_errors_reads() {
     let stream = ReadableStream::builder_bytes(FailingByteStart).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
 }
 
@@ -119,38 +119,8 @@ async fn start_rejection_errors_reads() {
 #[tokio::test]
 async fn pull_rejection_errors_reads() {
     let stream = ReadableStream::builder_bytes(FailingBytePull).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(reader.read().await.is_err());
-}
-
-// ── Locking ────────────────────────────────────────────────────────────────────
-
-// "ReadableByteStream: get_byob_reader() fails if already locked"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn get_byob_reader_fails_when_locked() {
-    let source = ChunkedByteSource {
-        chunks: vec![b"x".to_vec()],
-        index: Default::default(),
-        cancel_reason: Default::default(),
-    };
-    let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, _reader) = stream.get_reader().unwrap();
-    assert!(stream.get_byob_reader().is_err());
-}
-
-// "ReadableByteStream: get_reader() fails if BYOB reader already holds the lock"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn get_default_reader_fails_when_byob_locked() {
-    let source = ChunkedByteSource {
-        chunks: vec![b"x".to_vec()],
-        index: Default::default(),
-        cancel_reason: Default::default(),
-    };
-    let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, _byob) = stream.get_byob_reader().unwrap();
-    assert!(stream.get_reader().is_err());
 }
 
 // ── BYOB reader ────────────────────────────────────────────────────────────────
@@ -165,7 +135,7 @@ async fn byob_reads_into_buffer() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
     let mut buf = [0u8; 16];
     let n = byob.read(&mut buf).await.unwrap();
     assert!(n > 0);
@@ -182,7 +152,7 @@ async fn byob_returns_zero_at_eof() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
     let mut buf = [0u8; 16];
     let _ = byob.read(&mut buf).await.unwrap();
     assert_eq!(byob.read(&mut buf).await.unwrap(), 0);
@@ -198,7 +168,7 @@ async fn byob_closed_resolves_at_eof() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
     let mut buf = [0u8; 16];
     byob.read(&mut buf).await.unwrap();
     byob.closed().await.unwrap();
@@ -214,9 +184,9 @@ async fn byob_release_lock_allows_new_reader() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
     let stream = byob.release_lock();
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert_eq!(
         reader.read().await.unwrap(),
         Some(Bytes::from_static(b"abc"))
@@ -234,7 +204,7 @@ async fn byob_cancel_calls_source_cancel() {
         cancel_reason: cancel_reason.clone(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
     byob.cancel(Some("done".into())).await.unwrap();
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -253,7 +223,7 @@ async fn cancel_closes_byte_stream_default_reader() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     reader.cancel(Some("stop".into())).await.unwrap();
     // A read after cancel must return EOF, not a dropped-task error.
@@ -275,7 +245,7 @@ async fn cancel_closes_byte_stream_byob_reader() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     byob.cancel(None).await.unwrap();
     // A BYOB read after cancel must return EOF (0 bytes), not hang.
@@ -301,7 +271,7 @@ async fn cancel_on_errored_byte_stream_rejects() {
     }
 
     let stream = ReadableStream::builder_bytes(ErroringByteSource).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     assert!(
         reader.read().await.is_err(),
         "read must surface the pull error"
@@ -349,7 +319,7 @@ async fn byob_partial_read_serves_remainder() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let mut buf = [0u8; 3];
     let n1 = byob.read(&mut buf).await.unwrap();
@@ -396,7 +366,7 @@ async fn byte_controller_guards_after_close() {
         close_again_err: close_again_err.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), None, "stream closes");
     assert_eq!(
@@ -430,9 +400,9 @@ async fn byte_tee_both_branches_receive_all_bytes() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = branch1.get_reader().unwrap();
-    let (_l2, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let mut b1 = Vec::new();
     while let Some(c) = r1.read().await.unwrap() {
@@ -477,9 +447,9 @@ async fn byte_tee_cancelling_both_branches_cancels_source() {
         cancels: cancels.clone(),
     })
     .spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = branch1.get_reader().unwrap();
-    let (_l2, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     r1.cancel(None).await.unwrap();
     r2.cancel(None).await.unwrap();
@@ -504,17 +474,17 @@ async fn byte_tee_branch_supports_byob_reader() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
 
     // Branch 1: BYOB read into a caller-owned buffer (only possible if the branch is
     // a byte stream — this would not compile on a default-stream branch).
-    let (_l1, byob) = branch1.get_byob_reader().unwrap();
+    let byob = branch1.get_byob_reader();
     let mut buf = [0u8; 16];
     let n = byob.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"hello");
 
     // Branch 2 independently drains the same content via a default reader.
-    let (_l2, r2) = branch2.get_reader().unwrap();
+    let r2 = branch2.get_reader();
     let mut b2 = Vec::new();
     while let Some(c) = r2.read().await.unwrap() {
         b2.extend_from_slice(&c);
@@ -572,7 +542,7 @@ async fn read_owned_direct_fill_uses_byob_request() {
         used_byob: used.clone(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let (buf, n) = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
     assert_eq!(&buf[..n], b"hello byob");
@@ -595,7 +565,7 @@ async fn read_owned_fallback_via_enqueue() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let (buf, n) = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
     assert_eq!(&buf[..n], b"abc");
@@ -611,7 +581,7 @@ async fn read_owned_queue_first_serves_remainder() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     // First read draws the front of a 6-byte chunk; the rest stays queued.
     let (buf, n) = byob.read_owned(BytesMut::zeroed(3)).await.unwrap();
@@ -631,7 +601,7 @@ async fn read_owned_eof_when_source_closes_empty() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let (_buf, n) = byob.read_owned(BytesMut::zeroed(8)).await.unwrap();
     assert_eq!(n, 0);
@@ -642,7 +612,7 @@ async fn read_owned_eof_when_source_closes_empty() {
 #[tokio::test]
 async fn read_owned_rejects_when_source_errors() {
     let stream = ReadableStream::builder_bytes(FailingBytePull).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let result = byob.read_owned(BytesMut::zeroed(8)).await;
     assert!(
@@ -661,7 +631,7 @@ async fn read_owned_pipelined_reads_served_in_order() {
         cancel_reason: Default::default(),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     // Both reads are issued before either resolves: they queue and fill in order,
     // rather than the second silently dropping the first.
@@ -713,7 +683,7 @@ async fn byte_controller_desired_size_is_zero_when_closed() {
     })
     .strategy(ByteLengthQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task so start() runs to completion
 
     assert_eq!(
@@ -765,7 +735,7 @@ async fn byte_controller_desired_size_is_none_when_errored() {
     })
     .strategy(ByteLengthQueuingStrategy::new(10))
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task so start() runs
 
     assert!(*captured.lock().unwrap(), "start() must have run");
@@ -800,7 +770,7 @@ async fn byte_parked_read_then_error_rejects() {
     let fire = Arc::new(tokio::sync::Notify::new());
     let stream =
         ReadableStream::builder_bytes(ParkThenError { fire: fire.clone() }).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let read_fut = tokio::spawn(async move { reader.read().await });
 
@@ -852,7 +822,7 @@ async fn byte_pull_gate_does_not_spin_on_progressless_pull() {
         pulls: pulls.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Drains the seed; the buffer is now empty (below HWM) but the source produces nothing
     // more. This is the read whose completion a busy loop would strand.
@@ -902,7 +872,7 @@ async fn push_model_default_reader_is_served() {
 
     let go = Arc::new(Notify::new());
     let stream = ReadableStream::builder_bytes(PushSource { go: go.clone() }).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     // Read first so it parks (buffer empty), THEN push — the ordering that used to strand.
     let read = tokio::spawn(async move { reader.read().await });
@@ -946,7 +916,7 @@ async fn push_model_default_reader_gets_eof_on_out_of_band_close() {
 
     let go = Arc::new(Notify::new());
     let stream = ReadableStream::builder_bytes(CloseLater { go: go.clone() }).spawn(tokio::spawn);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let read = tokio::spawn(async move { reader.read().await });
     tokio::time::sleep(Duration::from_millis(50)).await;

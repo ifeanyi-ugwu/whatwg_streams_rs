@@ -59,11 +59,11 @@ async fn pipe_to_transfers_all_chunks() {
         aborted: Default::default(),
     };
     let data = vec![1u32, 2, 3];
-    let source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink)
+    let mut source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
-    source.pipe_to(&dest, None).await.unwrap();
+    source.pipe_to(&mut dest, None).await.unwrap();
     assert_eq!(*collected.lock().unwrap(), data);
 }
 
@@ -77,9 +77,9 @@ async fn pipe_to_from_empty_stream_closes_dest() {
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
-    source.pipe_to(&dest, None).await.unwrap();
+    let mut source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    source.pipe_to(&mut dest, None).await.unwrap();
     assert!(*closed.lock().unwrap());
 }
 
@@ -95,11 +95,11 @@ async fn pipe_to_large_stream_preserves_order() {
         closed: Default::default(),
         aborted: Default::default(),
     };
-    let source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink)
+    let mut source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(50))
         .spawn(tokio::spawn);
-    source.pipe_to(&dest, None).await.unwrap();
+    source.pipe_to(&mut dest, None).await.unwrap();
     assert_eq!(*collected.lock().unwrap(), data);
 }
 
@@ -115,10 +115,10 @@ async fn pipe_to_close_propagates_forward() {
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
     source
-        .pipe_to(&dest, Some(StreamPipeOptions::default()))
+        .pipe_to(&mut dest, Some(StreamPipeOptions::default()))
         .await
         .unwrap();
     assert!(*closed.lock().unwrap());
@@ -134,11 +134,11 @@ async fn pipe_to_prevent_close_option() {
         closed: closed.clone(),
         aborted: Default::default(),
     };
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
     source
         .pipe_to(
-            &dest,
+            &mut dest,
             Some(StreamPipeOptions {
                 prevent_close: true,
                 ..Default::default()
@@ -161,13 +161,13 @@ async fn pipe_to_source_error_aborts_dest() {
         closed: Default::default(),
         aborted: aborted.clone(),
     };
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
-    assert!(source.pipe_to(&dest, None).await.is_err());
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    assert!(source.pipe_to(&mut dest, None).await.is_err());
     let abort_reason = aborted.lock().unwrap().clone();
     assert!(
         abort_reason.is_some(),
@@ -189,15 +189,15 @@ async fn pipe_to_prevent_abort_option() {
         closed: Default::default(),
         aborted: aborted.clone(),
     };
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
     let _ = source
         .pipe_to(
-            &dest,
+            &mut dest,
             Some(StreamPipeOptions {
                 prevent_abort: true,
                 ..Default::default()
@@ -215,12 +215,12 @@ async fn pipe_to_prevent_cancel_option() {
         fail_after: 0,
         count: Default::default(),
     };
-    let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
     assert!(
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     prevent_cancel: true,
                     ..Default::default()
@@ -240,7 +240,7 @@ async fn pipe_through_transforms_chunks() {
     let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
     let transform = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let output = source.pipe_through(transform, None).spawn(tokio::spawn);
-    let (_locked, reader) = output.get_reader().unwrap();
+    let reader = output.get_reader();
     assert_eq!(reader.read().await.unwrap(), Some(2));
     assert_eq!(reader.read().await.unwrap(), Some(4));
     assert_eq!(reader.read().await.unwrap(), Some(6));
@@ -264,7 +264,7 @@ async fn pipe_through_close_propagates() {
     let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
     let transform = TransformStream::builder(IdentityT).spawn(tokio::spawn);
     let output = source.pipe_through(transform, None).spawn(tokio::spawn);
-    let (_locked, reader) = output.get_reader().unwrap();
+    let reader = output.get_reader();
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
@@ -277,7 +277,7 @@ async fn pipe_through_chain() {
     let t2 = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let mid = source.pipe_through(t1, None).spawn(tokio::spawn);
     let out = mid.pipe_through(t2, None).spawn(tokio::spawn);
-    let (_locked, reader) = out.get_reader().unwrap();
+    let reader = out.get_reader();
     assert_eq!(reader.read().await.unwrap(), Some(4));
     assert_eq!(reader.read().await.unwrap(), Some(8));
     assert_eq!(reader.read().await.unwrap(), Some(12));
@@ -308,18 +308,18 @@ async fn pipe_to_signal_aborts_pipe() {
 
     let controller = AbortController::new();
     let signal = controller.signal();
-    let source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
+    let mut source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
     let sink = CollectSink::<u32> {
         collected: Default::default(),
         closed: Default::default(),
         aborted: Default::default(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     ..Default::default()
@@ -356,17 +356,17 @@ async fn pipe_to_pre_aborted_signal_errors_immediately() {
     // Fire the signal before piping even starts
     controller.abort(None);
 
-    let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
     let sink = CollectSink::<u32> {
         collected: Default::default(),
         closed: Default::default(),
         aborted: Default::default(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let result = source
         .pipe_to(
-            &dest,
+            &mut dest,
             Some(StreamPipeOptions {
                 signal: Some(signal),
                 ..Default::default()
@@ -407,13 +407,13 @@ async fn pipe_to_signal_with_prevent_abort_skips_sink_abort() {
         aborted: aborted.clone(),
     };
 
-    let source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     prevent_abort: true,
@@ -477,7 +477,7 @@ impl ReadableSource<u32> for CancelTrackingSource {
 async fn pipe_to_dest_error_cancels_source() {
     let cancel_reason = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
 
-    let source = ReadableStream::builder(CancelTrackingSource {
+    let mut source = ReadableStream::builder(CancelTrackingSource {
         data: vec![1u32],
         index: 0,
         cancel_reason: cancel_reason.clone(),
@@ -489,9 +489,9 @@ async fn pipe_to_dest_error_cancels_source() {
         fail_after: 0,
         count: Default::default(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(
         result.is_err(),
         "pipe should return an error when dest errors"
@@ -508,7 +508,7 @@ async fn pipe_to_dest_error_cancels_source() {
 async fn pipe_to_dest_error_reason_passed_to_source_cancel() {
     let cancel_reason = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
 
-    let source = ReadableStream::builder(CancelTrackingSource {
+    let mut source = ReadableStream::builder(CancelTrackingSource {
         data: vec![1u32],
         index: 0,
         cancel_reason: cancel_reason.clone(),
@@ -519,9 +519,9 @@ async fn pipe_to_dest_error_reason_passed_to_source_cancel() {
         fail_after: 0,
         count: Default::default(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
-    let _ = source.pipe_to(&dest, None).await;
+    let _ = source.pipe_to(&mut dest, None).await;
 
     // Cancel reason must equal the sink write error forwarded by the pipe
     let reason = cancel_reason
@@ -542,7 +542,7 @@ async fn pipe_to_dest_error_reason_passed_to_source_cancel() {
 async fn pipe_to_dest_error_with_prevent_cancel_skips_source_cancel() {
     let cancel_reason = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
 
-    let source = ReadableStream::builder(CancelTrackingSource {
+    let mut source = ReadableStream::builder(CancelTrackingSource {
         data: vec![1u32],
         index: 0,
         cancel_reason: cancel_reason.clone(),
@@ -553,11 +553,11 @@ async fn pipe_to_dest_error_with_prevent_cancel_skips_source_cancel() {
         fail_after: 0,
         count: Default::default(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let _ = source
         .pipe_to(
-            &dest,
+            &mut dest,
             Some(StreamPipeOptions {
                 prevent_cancel: true,
                 ..Default::default()
@@ -622,13 +622,13 @@ async fn pipe_to_last_write_error_does_not_cancel_already_closed_source() {
     }
 
     let cancel_called = Arc::new(Mutex::new(false));
-    let source = ReadableStream::builder(ClosedSourceCancelTracking {
+    let mut source = ReadableStream::builder(ClosedSourceCancelTracking {
         cancel_called: cancel_called.clone(),
     })
     .spawn(tokio::spawn);
 
     let writes = Arc::new(Mutex::new(Vec::new()));
-    let dest = WritableStream::builder(FailOnValueSink {
+    let mut dest = WritableStream::builder(FailOnValueSink {
         fail_on: 3,
         writes: writes.clone(),
     })
@@ -636,7 +636,7 @@ async fn pipe_to_last_write_error_does_not_cancel_already_closed_source() {
     .spawn(tokio::spawn);
 
     let err = source
-        .pipe_to(&dest, None)
+        .pipe_to(&mut dest, None)
         .await
         .expect_err("pipeTo must reject with the last write's error");
     assert!(err.to_string().contains("error1"), "got: {err}");
@@ -702,7 +702,7 @@ async fn pipe_to_in_flight_write_error_during_close_flush_errors_pipe() {
     }
 
     let cancel_called = Arc::new(Mutex::new(false));
-    let source = ReadableStream::builder(ClosedSource {
+    let mut source = ReadableStream::builder(ClosedSource {
         cancel_called: cancel_called.clone(),
     })
     .spawn(tokio::spawn);
@@ -712,7 +712,7 @@ async fn pipe_to_in_flight_write_error_during_close_flush_errors_pipe() {
     let reject = Arc::new(tokio::sync::Notify::new());
     // HWM 3 so both chunks are accepted into the destination without backpressure blocking the
     // pipe's reads; the source is then observed as closed while write(1) is still in flight.
-    let dest = WritableStream::builder(BlockThenRejectSink {
+    let mut dest = WritableStream::builder(BlockThenRejectSink {
         writes: writes.clone(),
         write_started: write_started.clone(),
         reject: reject.clone(),
@@ -720,7 +720,7 @@ async fn pipe_to_in_flight_write_error_during_close_flush_errors_pipe() {
     .strategy(CountQueuingStrategy::new(3))
     .spawn(tokio::spawn);
 
-    let pipe = tokio::spawn(async move { source.pipe_to(&dest, None).await });
+    let pipe = tokio::spawn(async move { source.pipe_to(&mut dest, None).await });
 
     // Wait until the first write is in flight, then reject it mid-flush.
     write_started.notified().await;
@@ -765,10 +765,10 @@ async fn pipe_to_writable_that_errors_on_close_cancels_source() {
     }
 
     // Source produces one chunk then closes
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(ErrorOnCloseSink).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(ErrorOnCloseSink).spawn(tokio::spawn);
 
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     // The sink's close() fails → pipe returns an error
     assert!(
         result.is_err(),
@@ -812,8 +812,8 @@ async fn pipe_to_respects_writable_backpressure() {
     }
 
     let data = vec![1u32, 2, 3, 4, 5];
-    let source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(SlowOrderSink {
+    let mut source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(SlowOrderSink {
         order: write_order2,
         unblock: unblock2,
         first: true,
@@ -821,7 +821,7 @@ async fn pipe_to_respects_writable_backpressure() {
     .strategy(CountQueuingStrategy::new(1)) // HWM=1: backpressure after 1 queued chunk
     .spawn(tokio::spawn);
 
-    let pipe = tokio::spawn(async move { source.pipe_to(&dest, None).await });
+    let pipe = tokio::spawn(async move { source.pipe_to(&mut dest, None).await });
 
     // Let pipe start and first write block
     tokio::task::yield_now().await;
@@ -850,12 +850,12 @@ async fn pipe_to_hwm1_preserves_order() {
         aborted: Default::default(),
     };
     let data: Vec<u32> = (1..=10).collect();
-    let source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink)
+    let mut source = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
 
-    source.pipe_to(&dest, None).await.unwrap();
+    source.pipe_to(&mut dest, None).await.unwrap();
     assert_eq!(*collected.lock().unwrap(), data);
 }
 
@@ -909,19 +909,19 @@ async fn pipe_to_reads_ahead_into_hwm_gt_1_destination() {
         }
     }
 
-    let source = ReadableStream::builder(CountingSource {
+    let mut source = ReadableStream::builder(CountingSource {
         next: 0,
         produced: produced.clone(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(BlockFirstSink {
+    let mut dest = WritableStream::builder(BlockFirstSink {
         unblock: unblock.clone(),
         first: true,
     })
     .strategy(CountQueuingStrategy::new(3))
     .spawn(tokio::spawn);
 
-    let pipe = tokio::spawn(async move { source.pipe_to(&dest, None).await });
+    let pipe = tokio::spawn(async move { source.pipe_to(&mut dest, None).await });
 
     // While the first write is blocked, the pipe fills the HWM-3 writable queue
     // ahead: more than the single in-flight chunk is read from the source.
@@ -964,9 +964,9 @@ async fn pipe_to_close_rejection_propagates_forward() {
         }
     }
 
-    let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
-    let dest = WritableStream::builder(FailCloseSink).spawn(tokio::spawn);
-    let result = source.pipe_to(&dest, None).await;
+    let mut source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(FailCloseSink).spawn(tokio::spawn);
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(
         result.is_err(),
         "pipe_to() must reject when sink.close() rejects"
@@ -999,12 +999,12 @@ async fn pipe_to_close_rejection_after_chunks_propagates() {
     }
 
     let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = ReadableStream::from_vec(vec![1u32, 2]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(FailCloseSink {
+    let mut source = ReadableStream::from_vec(vec![1u32, 2]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(FailCloseSink {
         received: received.clone(),
     })
     .spawn(tokio::spawn);
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(
         result.is_err(),
         "pipe_to() must reject when sink.close() rejects after chunks"
@@ -1045,18 +1045,16 @@ async fn pipe_to_cancel_rejection_on_dest_close_propagates_backward() {
         }
     }
 
-    let source = ReadableStream::builder(ThrowingCancelSource).spawn(tokio::spawn);
+    let mut source = ReadableStream::builder(ThrowingCancelSource).spawn(tokio::spawn);
     // The dest is already closed before piping starts
     let dest = WritableStream::builder(ImmediateCloseSink).spawn(tokio::spawn);
-    let (_locked, writer) = dest.get_writer().unwrap();
+    let writer = dest.get_writer();
     writer.close().await.unwrap();
-    // Release the lock so pipe_to can acquire its own writer; the lock guard lives on
-    // the writer, so the writer (not the Locked handle) must be dropped.
-    drop(writer);
+    let mut dest = writer.release_lock();
     // Piping into an already-closed dest propagates the close backward by cancelling
     // the source. The source's cancel() rejects, and per spec shutdown-with-action the
     // action's failure is what pipe_to rejects with — not the generic closed-dest error.
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     let err = result.expect_err("piping into a closed destination must reject");
     assert!(
         err.to_string().contains("cancel failed"),
@@ -1085,13 +1083,13 @@ async fn pipe_to_abort_rejection_on_source_error_propagates_forward() {
         }
     }
 
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(FailAbortSink).spawn(tokio::spawn);
-    let result = source.pipe_to(&dest, None).await;
+    let mut dest = WritableStream::builder(FailAbortSink).spawn(tokio::spawn);
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(
         result.is_err(),
         "pipe_to() must reject when both source errors and sink.abort() rejects"
@@ -1120,16 +1118,16 @@ async fn pipe_to_abort_rejection_after_chunks_propagates_forward() {
     }
 
     let count = std::sync::Arc::new(std::sync::Mutex::new(0u32));
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![1u32],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(FailAbortSink {
+    let mut dest = WritableStream::builder(FailAbortSink {
         count: count.clone(),
     })
     .spawn(tokio::spawn);
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(result.is_err());
     assert_eq!(
         *count.lock().unwrap(),
@@ -1167,13 +1165,13 @@ async fn pipe_to_cancel_rejection_on_dest_error_propagates_backward() {
         fail_after: 0,
         count: Default::default(),
     };
-    let source = ReadableStream::builder(ThrowingCancelSrc {
+    let mut source = ReadableStream::builder(ThrowingCancelSrc {
         data: vec![1u32],
         idx: 0,
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
-    let result = source.pipe_to(&dest, None).await;
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let result = source.pipe_to(&mut dest, None).await;
     // Spec shutdown-with-action: the dest errors, the source is cancelled, and the
     // source's cancel() rejection — not the sink write error — is what pipe_to rejects
     // with (WPT: "pipeTo must reject with the cancel error").
@@ -1209,14 +1207,14 @@ async fn pipe_to_signal_cancel_rejection_returned() {
 
     let controller = AbortController::new();
     let signal = controller.signal();
-    let source = ReadableStream::builder(BlockThenErrorCancel).spawn(tokio::spawn);
-    let dest =
+    let mut source = ReadableStream::builder(BlockThenErrorCancel).spawn(tokio::spawn);
+    let mut dest =
         WritableStream::builder(crate::helpers::LifecycleSink::default()).spawn(tokio::spawn);
 
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     prevent_abort: true, // skip sink abort so we get the cancel error
@@ -1250,18 +1248,15 @@ async fn pipe_to_signal_priority_over_closed_writable() {
     let signal = controller.signal();
     controller.abort(None);
 
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let dest =
+    let mut source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
+    let mut dest =
         WritableStream::builder(crate::helpers::LifecycleSink::default()).spawn(tokio::spawn);
     // Close the destination first
-    {
-        let (_locked, writer) = dest.get_writer().unwrap();
-        writer.close().await.unwrap();
-    }
+    dest.close().await.unwrap();
 
     let result = source
         .pipe_to(
-            &dest,
+            &mut dest,
             Some(StreamPipeOptions {
                 signal: Some(signal),
                 ..Default::default()
@@ -1292,18 +1287,18 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored() {
     };
 
     // Source errors immediately
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     // Pipe starts, source errors, pipe rejects
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     ..Default::default()
@@ -1338,7 +1333,7 @@ async fn pipe_to_signal_reason_propagates_to_cancel_abort_and_rejection() {
     // Source has no data, so it hangs in pull() until cancelled, keeping the
     // pipe live when the signal fires.
     let cancel_reason = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let source = ReadableStream::builder(CancelTrackingSource {
+    let mut source = ReadableStream::builder(CancelTrackingSource {
         data: vec![],
         index: 0,
         cancel_reason: cancel_reason.clone(),
@@ -1351,12 +1346,12 @@ async fn pipe_to_signal_reason_propagates_to_cancel_abort_and_rejection() {
         closed: Default::default(),
         aborted: abort_reason.clone(),
     };
-    let dest = WritableStream::builder(sink).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     ..Default::default()
@@ -1391,89 +1386,6 @@ async fn pipe_to_signal_reason_propagates_to_cancel_abort_and_rejection() {
 
 // ── WPT: piping/general.any.js ───────────────────────────────────────────────
 
-// "Piping must lock both the ReadableStream and WritableStream" +
-// "Piping finishing must unlock both"
-// pipe_to() acquires a writer on the destination for the pipe's duration and
-// drops it on completion. The readable side is locked by *move* — pipe_to takes
-// the readable by value — so only the writable's runtime lock is observable here.
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn pipe_to_locks_destination_during_and_unlocks_after() {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    let unblock = Arc::new(tokio::sync::Notify::new());
-    let unblock2 = unblock.clone();
-
-    struct BlockFirstWriteSink {
-        unblock: Arc<tokio::sync::Notify>,
-        first: bool,
-    }
-    impl WritableSink<u32> for BlockFirstWriteSink {
-        async fn write(
-            &mut self,
-            _chunk: u32,
-            _controller: &mut WritableStreamDefaultController,
-        ) -> StreamResult<()> {
-            if self.first {
-                self.first = false;
-                self.unblock.notified().await; // hold the pipe in-flight
-            }
-            Ok(())
-        }
-    }
-
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(BlockFirstWriteSink {
-        unblock: unblock2,
-        first: true,
-    })
-    .spawn(tokio::spawn);
-
-    assert!(
-        !dest.locked(),
-        "destination is unlocked before the pipe starts"
-    );
-
-    let mut pipe = Box::pin(source.pipe_to(&dest, None));
-    // Drive the pipe until it blocks in the first write: it has acquired the
-    // writer (locking dest) and the fire-and-forget write is parked in the sink.
-    let _ = tokio::time::timeout(Duration::from_millis(100), &mut pipe).await;
-    assert!(dest.locked(), "destination is locked while the pipe runs");
-
-    unblock.notify_one();
-    pipe.await.unwrap();
-    assert!(
-        !dest.locked(),
-        "destination is unlocked once the pipe finishes"
-    );
-}
-
-// "pipeTo must fail if the WritableStream is locked"
-// The destination already has a writer, so pipe_to's internal get_writer() fails.
-// (The readable-locked case — "pipeTo must fail if the RS is locked" — is enforced
-// at compile time: pipe_to consumes an Unlocked readable by value, so a locked one
-// cannot be passed.)
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn pipe_to_fails_if_destination_already_locked() {
-    let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(CollectSink::<u32> {
-        collected: Default::default(),
-        closed: Default::default(),
-        aborted: Default::default(),
-    })
-    .spawn(tokio::spawn);
-
-    // Hold a writer so the destination is locked.
-    let (_held, _writer) = dest.get_writer().expect("first get_writer succeeds");
-
-    assert!(
-        source.pipe_to(&dest, None).await.is_err(),
-        "pipe_to must fail when the destination is already locked"
-    );
-}
-
 // ── WPT: piping/flow-control.any.js ──────────────────────────────────────────
 
 // "Piping from a non-empty ReadableStream into a WritableStream that does not
@@ -1488,19 +1400,42 @@ async fn pipe_to_into_zero_hwm_writable_reads_nothing_then_error_rejects() {
     use std::sync::Arc;
     use std::time::Duration;
 
+    struct HandsOutController {
+        collected: Arc<std::sync::Mutex<Vec<u32>>>,
+        controller: Arc<std::sync::Mutex<Option<WritableStreamDefaultController>>>,
+    }
+    impl WritableSink<u32> for HandsOutController {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            self.collected.lock().unwrap().push(chunk);
+            Ok(())
+        }
+    }
+
     let collected = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
-    let sink = CollectSink {
+    let controller = Arc::new(std::sync::Mutex::new(None));
+    let sink = HandsOutController {
         collected: collected.clone(),
-        closed: Default::default(),
-        aborted: Default::default(),
+        controller: controller.clone(),
     };
-    let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
-    let dest = WritableStream::builder(sink)
+    let mut source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(0)) // HWM=0: never desires chunks
         .spawn(tokio::spawn);
 
     let mut pipe = Box::pin(source.pipe_to(
-        &dest,
+        &mut dest,
         Some(StreamPipeOptions {
             prevent_cancel: true,
             ..Default::default()
@@ -1515,7 +1450,8 @@ async fn pipe_to_into_zero_hwm_writable_reads_nothing_then_error_rejects() {
     );
 
     // Error the destination; the blocked ready() now rejects, ending the pipe.
-    dest.abort(Some("boom".into())).await.unwrap();
+    let controller = controller.lock().unwrap().clone().unwrap();
+    controller.error("boom".into());
     assert!(
         pipe.await.is_err(),
         "pipe must reject once the destination errors"
@@ -1532,11 +1468,11 @@ async fn pipe_to_into_zero_hwm_writable_reads_nothing_then_error_rejects() {
 //   WritableStream argument": brand checks guard against passing a non-stream
 //   object. Rust generics fix the types at compile time; there is no wrong-type
 //   value to pass.
-// - "pipeTo must fail if the ReadableStream is locked": pipe_to consumes an
-//   Unlocked readable by value, so a locked one cannot be passed — enforced by the
-//   type-state at compile time rather than a runtime check. (The WritableStream
-//   side is a runtime check and is covered by
-//   pipe_to_fails_if_destination_already_locked.)
+// - "pipeTo must fail if the ReadableStream is locked" / "...if the WritableStream
+//   is locked": get_reader() and get_writer() consume the stream, so there is no
+//   locked stream to pass. The doctests of the two getters hold that.
+// - "Piping finishing must unlock both": the borrows end with the pipe. The doctest
+//   of pipe_to() holds that neither end can be used before.
 // - "pipeTo() should reject if an option getter grabs a writer": exercises a side
 //   effect of evaluating the options object's accessor properties. StreamPipeOptions
 //   is a plain struct of booleans — no getters, no side effects.
@@ -1598,8 +1534,8 @@ async fn pipe_to_close_waits_for_in_flight_write() {
     let unblock = Arc::new(tokio::sync::Notify::new());
     let done = Arc::new(AtomicBool::new(false));
 
-    let source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn); // enqueues 1, then closes
-    let dest = WritableStream::builder(OrderRecordingSink {
+    let mut source = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn); // enqueues 1, then closes
+    let mut dest = WritableStream::builder(OrderRecordingSink {
         events: events.clone(),
         write_started: write_started.clone(),
         unblock: unblock.clone(),
@@ -1608,7 +1544,7 @@ async fn pipe_to_close_waits_for_in_flight_write() {
 
     let done2 = done.clone();
     let pipe = tokio::spawn(async move {
-        let r = source.pipe_to(&dest, None).await;
+        let r = source.pipe_to(&mut dest, None).await;
         done2.store(true, Ordering::Release);
         r
     });
@@ -1654,12 +1590,12 @@ async fn pipe_to_abort_waits_for_in_flight_write() {
     let done = Arc::new(AtomicBool::new(false));
 
     // Source enqueues 1, then errors on the next pull.
-    let source = ReadableStream::builder(ErrorAfterSource {
+    let mut source = ReadableStream::builder(ErrorAfterSource {
         data: vec![1u32],
         index: Default::default(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(OrderRecordingSink {
+    let mut dest = WritableStream::builder(OrderRecordingSink {
         events: events.clone(),
         write_started: write_started.clone(),
         unblock: unblock.clone(),
@@ -1668,7 +1604,7 @@ async fn pipe_to_abort_waits_for_in_flight_write() {
 
     let done2 = done.clone();
     let pipe = tokio::spawn(async move {
-        let r = source.pipe_to(&dest, None).await;
+        let r = source.pipe_to(&mut dest, None).await;
         done2.store(true, Ordering::Release);
         r
     });
@@ -1738,13 +1674,13 @@ async fn pipe_to_signal_abort_returns_sink_abort_rejection() {
 
     let controller = AbortController::new();
     let signal = controller.signal();
-    let source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
-    let dest = WritableStream::builder(FailingAbortSink).spawn(tokio::spawn);
+    let mut source = ReadableStream::builder(BlockingSource).spawn(tokio::spawn);
+    let mut dest = WritableStream::builder(FailingAbortSink).spawn(tokio::spawn);
 
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     ..Default::default()
@@ -1804,17 +1740,17 @@ async fn pipe_to_closed_dest_cancels_source_and_rejects() {
         }
     }
 
-    let source = ReadableStream::builder(RecordingSource {
+    let mut source = ReadableStream::builder(RecordingSource {
         cancelled: cancelled.clone(),
     })
     .spawn(tokio::spawn);
 
     let dest = WritableStream::builder(PlainSink).spawn(tokio::spawn);
-    let (_l, writer) = dest.get_writer().unwrap();
+    let writer = dest.get_writer();
     writer.close().await.unwrap();
-    drop(writer);
+    let mut dest = writer.release_lock();
 
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
 
     // The pipe awaits the source cancel before returning, so `cancelled` is set by now.
     assert!(
@@ -1880,11 +1816,11 @@ async fn pipe_to_late_abort_no_effect_after_writable_errored() {
     let cancel_called = Arc::new(Mutex::new(false));
     let ctrl_slot: Arc<Mutex<Option<WritableStreamDefaultController>>> = Arc::new(Mutex::new(None));
 
-    let source = ReadableStream::builder(BlockingCancelSource {
+    let mut source = ReadableStream::builder(BlockingCancelSource {
         cancel_called: cancel_called.clone(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(CapturingSink {
+    let mut dest = WritableStream::builder(CapturingSink {
         ctrl: ctrl_slot.clone(),
     })
     .spawn(tokio::spawn);
@@ -1895,7 +1831,7 @@ async fn pipe_to_late_abort_no_effect_after_writable_errored() {
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     prevent_cancel: true,
@@ -1988,11 +1924,11 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored_with_pending_write(
     let release = Arc::new(tokio::sync::Notify::new());
     let write_started = Arc::new(tokio::sync::Notify::new());
 
-    let source = ReadableStream::builder(CapturingSource {
+    let mut source = ReadableStream::builder(CapturingSource {
         ctrl: ctrl_slot.clone(),
     })
     .spawn(tokio::spawn);
-    let dest = WritableStream::builder(ErrorReadableThenBlockSink {
+    let mut dest = WritableStream::builder(ErrorReadableThenBlockSink {
         read_ctrl: ctrl_slot.clone(),
         release: release.clone(),
         write_started: write_started.clone(),
@@ -2006,7 +1942,7 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored_with_pending_write(
     let pipe = tokio::spawn(async move {
         source
             .pipe_to(
-                &dest,
+                &mut dest,
                 Some(StreamPipeOptions {
                     signal: Some(signal),
                     prevent_abort: true,
@@ -2048,15 +1984,15 @@ async fn pipe_to_empty_source_into_closed_dest_rejects() {
         }
     }
 
-    let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
+    let mut source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(tokio::spawn);
     let dest = WritableStream::builder(PlainSink).spawn(tokio::spawn);
-    let (_locked, writer) = dest.get_writer().unwrap();
+    let writer = dest.get_writer();
     writer.close().await.unwrap();
-    drop(writer);
+    let mut dest = writer.release_lock();
 
     // Deterministic: piping into an already-closed destination rejects (consistent with
     // pipe_to_closed_dest_cancels_source_and_rejects), regardless of the source being empty.
-    let result = source.pipe_to(&dest, None).await;
+    let result = source.pipe_to(&mut dest, None).await;
     assert!(
         result.is_err(),
         "piping into a closed destination rejects even when the source is empty, got: {result:?}"

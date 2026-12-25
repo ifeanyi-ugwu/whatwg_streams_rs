@@ -116,11 +116,11 @@ async fn main() {
     let output_path = "filtered_errors.log";
     let source = ReadableStream::builder(LogFileSource::new(log_data)).spawn(tokio::spawn);
     let filter = TransformStream::builder(ErrorFilter).spawn(tokio::spawn);
-    let sink = WritableStream::builder(FileWriterSink::new(output_path)).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(FileWriterSink::new(output_path)).spawn(tokio::spawn);
 
-    let errors = source.pipe_through(filter, None).spawn(tokio::spawn);
+    let mut errors = source.pipe_through(filter, None).spawn(tokio::spawn);
     errors
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 
