@@ -10,7 +10,11 @@ use bytes::Bytes;
 use futures::stream::{Stream, TryStream};
 use std::{future::Future, marker::PhantomData};
 
-// ----------- Builder Pattern Implementation -----------
+/// Sets up a [`ReadableStream`], which [`spawn`](Self::spawn) or [`prepare`](Self::prepare) makes.
+///
+/// [`ReadableStream::builder`], [`ReadableStream::builder_bytes`] and the `from_*` constructors return
+/// it.
+#[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct ReadableStreamBuilder<T, Source, StreamType = DefaultStream>
 where
     T: MaybeSend + 'static,

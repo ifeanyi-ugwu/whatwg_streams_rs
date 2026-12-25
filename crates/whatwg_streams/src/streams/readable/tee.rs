@@ -542,6 +542,9 @@ fn tee_sources<T: MaybeSend + 'static>(
     (source(0), source(1))
 }
 
+/// Sets up the two branches of a [`tee`](ReadableStream::tee), which `spawn`, `spawn_parts` or
+/// `prepare` makes.
+#[must_use = "nothing reads the stream until `spawn` or `prepare` makes the branches"]
 pub struct TeeBuilder<T, K = DefaultStream>
 where
     T: MaybeSend + Clone + 'static,

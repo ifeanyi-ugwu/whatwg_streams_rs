@@ -491,3 +491,40 @@ mod async_write {
         assert_eq!(*Rc::<[u8]>::from_byte_slice(b"ab"), *b"ab");
     }
 }
+
+/// Each `expect` fails to compile if the line below it gives no warning.
+#[test]
+#[deny(unfulfilled_lint_expectations)]
+fn a_builder_dropped_unused_is_a_warning() {
+    use whatwg_streams::{IdentityTransformer, StreamPipeOptions, TransformStream, WritableStream};
+
+    struct Discard;
+
+    impl whatwg_streams::WritableSink<u32> for Discard {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    run(|| async {
+        let stream = || ReadableStream::from_vec(vec![1]).spawn(spawn);
+        let transform = TransformStream::builder(IdentityTransformer::new()).spawn(spawn);
+
+        #[expect(unused_must_use)]
+        ReadableStream::from_vec(vec![1]);
+        #[expect(unused_must_use)]
+        WritableStream::builder(Discard);
+        #[expect(unused_must_use)]
+        TransformStream::builder(IdentityTransformer::<u32>::new());
+        #[expect(unused_must_use)]
+        stream().pipe_through(transform, None);
+        #[expect(unused_must_use)]
+        stream().tee();
+        #[expect(unused_must_use)]
+        StreamPipeOptions::new().prevent_close(true);
+    });
+}

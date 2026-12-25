@@ -374,6 +374,9 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     }
 }
 
+/// A [`pipe_through`](ReadableStream::pipe_through) that has not started yet. `spawn` and `prepare`
+/// return its output.
+#[must_use = "nothing flows until `spawn` or `prepare` starts the pipe"]
 pub struct PipeBuilder<T, O, K = DefaultStream>
 where
     T: MaybeSend + 'static,
@@ -462,6 +465,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 /// let options = StreamPipeOptions { prevent_close: true, ..Default::default() };
 /// ```
 #[derive(Debug, Default)]
+#[must_use = "the options do nothing until a pipe is given them"]
 #[non_exhaustive]
 pub struct StreamPipeOptions {
     /// Leaves the destination open when the source closes.

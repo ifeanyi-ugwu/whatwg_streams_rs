@@ -5,6 +5,9 @@ use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
 
+/// Sets up a [`WritableStream`], which [`spawn`](Self::spawn) or [`prepare`](Self::prepare) makes.
+/// [`WritableStream::builder`] returns it.
+#[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct WritableStreamBuilder<T, Sink>
 where
     T: MaybeSend + 'static,

@@ -1083,6 +1083,9 @@ impl<T: MaybeSend + 'static> Transformer<T, T> for IdentityTransformer<T> {
     }
 }
 
+/// Sets up a [`TransformStream`], which `spawn`, `spawn_parts` or `prepare` makes.
+/// [`TransformStream::builder`] returns it.
+#[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct TransformStreamBuilder<I, O, T> {
     transformer: T,
     writable_strategy: crate::platform::BoxedStrategy<I>,

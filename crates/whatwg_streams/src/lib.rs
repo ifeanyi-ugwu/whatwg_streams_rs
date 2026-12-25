@@ -120,6 +120,22 @@ struct ModulesArePrivate;
 #[cfg(doctest)]
 struct BackpressureModeCanGrow;
 
+/// A builder that is dropped makes no stream, and gives a warning:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// # use whatwg_streams::ReadableStream;
+/// ReadableStream::from_vec(vec![1]).spawn(drop);
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use whatwg_streams::ReadableStream;
+/// ReadableStream::from_vec(vec![1]);
+/// ```
+#[cfg(doctest)]
+struct BuildersMustBeUsed;
+
 /// Two threads can measure at the same time, so a strategy that counts does it with an atomic:
 ///
 /// ```
