@@ -78,8 +78,9 @@ each end and lets go of the handles, and the transform drops the stuck call. A p
 cannot do that, because the destination is the caller's. It waits for the call to return.
 
 **A pipe passes an abort on, even when it is late.** The pipe waits for its last write also when the
-destination has failed, and that write may end only when the sink is told to abort. A signal that
-fires during the wait reaches the sink, and the pipe still returns the error that it had stopped for.
+destination has failed, and before its close it waits for chunks that were queued there earlier. Such a
+write may end only when the sink is told to abort. If the destination has failed, a signal that fires
+during the wait reaches the sink, and the pipe still returns the error that it had stopped for.
 Section 6 of [the divergences](../explainers/spec-divergences.md) compares this with the standard.
 
 **`desired_size()` of a writer is an `Option<isize>`.** It goes below zero when more is queued than
@@ -178,4 +179,5 @@ The documentation of `get_reader`, `get_writer`, `pipe_to` and `WritableStreamDe
 - `dropped_pipe_returns_its_held_chunk`, `dropped_pipe_returns_its_held_bytes` and
   `a_refused_write_returns_the_chunk_to_the_source`
 - `dropped_output_ends_a_pipe_with_a_stuck_transform` and `a_plain_pipe_waits_for_a_stuck_transform`
-- `late_signal_ends_a_stuck_write` and `late_signal_with_prevent_abort_leaves_the_sink_alone`
+- `late_signal_ends_a_stuck_write`, `late_signal_ends_a_write_that_the_pipe_did_not_make` and
+  `late_signal_with_prevent_abort_leaves_the_sink_alone`

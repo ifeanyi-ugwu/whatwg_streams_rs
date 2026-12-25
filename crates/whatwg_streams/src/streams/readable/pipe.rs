@@ -4,7 +4,7 @@ use super::{
 };
 use crate::platform::MaybeSend;
 use crate::streams::shared::{AbortSignal, StreamResult};
-use crate::streams::writable::WritableHandle;
+use crate::streams::writable::{WritableHandle, WritableObserver};
 use futures::{
     FutureExt, StreamExt,
     future::{Either, join, join3, maybe_done, pending, poll_fn, select},
@@ -39,6 +39,27 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> Drop for HeldChunk<'_, T, K> {
         if let Some(chunk) = self.chunk.take() {
             self.source.unread(chunk);
         }
+    }
+}
+
+/// Waits for something that the destination has still to finish. The write in its sink may end only
+/// when the sink is told to abort. If the destination has failed, nothing but the signal is left to
+/// say so.
+async fn pass_on_abort_during<T, F: Future>(
+    signal: Option<&AbortSignal>,
+    destination: &WritableObserver<T>,
+    waiting: F,
+) -> F::Output {
+    let pass_on_abort = async {
+        if let Some(signal) = signal {
+            join(signal.aborted_future(), destination.failed()).await;
+            destination.pass_on_abort(signal.reason());
+        }
+        pending::<Infallible>().await
+    };
+    match select(pin!(waiting), pin!(pass_on_abort)).await {
+        Either::Left((output, _)) => output,
+        Either::Right((never, _)) => match never {},
     }
 }
 
@@ -163,28 +184,13 @@ where
         let aborts_by_itself = matches!(end, End::Signalled(_)) && !failed_first;
         !options.prevent_abort && !aborts_by_itself
     });
-    // The write in the sink may end only when the sink is told to abort. If the destination has
-    // failed, nothing but the signal is left to say so.
-    let pass_on_abort = async {
-        if let Some(signal) = passed_on_signal {
-            join(signal.aborted_future(), observer.failed()).await;
-            observer.pass_on_abort(signal.reason());
+    let writes_settled = pass_on_abort_during(passed_on_signal, &observer, async {
+        let mut outcome = Ok(());
+        while let Some(result) = writes.next().await {
+            outcome = outcome.and(result);
         }
-        pending::<Infallible>().await
-    };
-    let writes_settled = async {
-        let settled = async {
-            let mut outcome = Ok(());
-            while let Some(result) = writes.next().await {
-                outcome = outcome.and(result);
-            }
-            outcome
-        };
-        match select(pin!(settled), pin!(pass_on_abort)).await {
-            Either::Left((outcome, _)) => outcome,
-            Either::Right((never, _)) => match never {},
-        }
-    };
+        outcome
+    });
     let cancel_source = |reason| async {
         if options.prevent_cancel {
             return Ok(());
@@ -202,7 +208,8 @@ where
                 Either::Left(_) => {
                     let closed = writer.start_close();
                     drop(destination);
-                    closed?.await
+                    // The sink may still be writing a chunk that was queued before this pipe began.
+                    pass_on_abort_during(passed_on_signal, &observer, closed?).await
                 }
                 Either::Right((error, writes_settled)) => {
                     drop(destination);
@@ -466,8 +473,8 @@ pub struct StreamPipeOptions {
     /// sees the signal. If the `cancel()` or `abort()` fails, it returns that error instead.
     ///
     /// Once the pipe has begun to shut down because one of its ends closed or failed, the signal does
-    /// not change what it returns. If the destination has failed while a chunk is still being written,
-    /// the sink is told of the abort, unless `prevent_abort` is set, because it may end that write only
-    /// then.
+    /// not change what it returns. If the destination has failed and the pipe waits for its sink to
+    /// finish a chunk, whoever wrote that chunk, the sink is told of the abort, because it may finish
+    /// only then. It is not told if `prevent_abort` is set, or if the destination has not failed.
     pub signal: Option<AbortSignal>,
 }

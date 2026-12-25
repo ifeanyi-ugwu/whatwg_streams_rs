@@ -396,6 +396,21 @@ where
     }
 }
 
+/// Fails with the error if there is one, and closes if not, without a chunk.
+struct Ends(Option<StreamError>);
+
+impl ReadableSource<u32> for Ends {
+    async fn pull(
+        &mut self,
+        controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        match self.0.take() {
+            Some(error) => controller.error(error),
+            None => controller.close(),
+        }
+    }
+}
+
 mod stuck_transform {
     use super::*;
     use futures::poll;
@@ -569,6 +584,55 @@ mod late_signal {
 
             let failed = fire_late(|controller| controller.error("no disk".into())).await;
             assert_eq!(failed, expected("no disk"));
+        });
+    }
+
+    /// The pipe has written nothing of its own here, so all it waits for is its close.
+    #[test]
+    fn late_signal_ends_a_write_that_the_pipe_did_not_make() {
+        run(|| async {
+            for by_a_pipe in [false, true] {
+                let sink = UntilAborted::default();
+                let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
+                if by_a_pipe {
+                    let mut first = ReadableStream::builder(OneThen(
+                        false,
+                        |_: &ReadableStreamDefaultController<u32>| Ok(()),
+                    ))
+                    .spawn(spawn);
+                    let mut pipe = Box::pin(first.pipe_to(&mut destination, None));
+                    for _ in 0..4 {
+                        assert!(poll!(&mut pipe).is_pending());
+                        settle().await;
+                    }
+                } else {
+                    let writer = destination.get_writer();
+                    writer.enqueue(1).unwrap();
+                    destination = writer.release_lock();
+                    settle().await;
+                }
+
+                let mut source = ReadableStream::builder(Ends(None)).spawn(spawn);
+                let controller = AbortController::new();
+                let options = StreamPipeOptions {
+                    signal: Some(controller.signal()),
+                    ..Default::default()
+                };
+                let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
+                for _ in 0..4 {
+                    assert!(poll!(&mut pipe).is_pending());
+                    settle().await;
+                }
+                sink.controller().error("disk full".into());
+                settle().await;
+                assert!(poll!(&mut pipe).is_pending());
+
+                controller.abort(Some("enough".into()));
+                let error = timeout(pipe).await.unwrap_err();
+                assert_eq!(error.to_string(), "disk full");
+                let reason = sink.controller().abort_reason().unwrap();
+                assert_eq!(reason.to_string(), "enough");
+            }
         });
     }
 
