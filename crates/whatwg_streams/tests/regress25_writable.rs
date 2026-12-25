@@ -430,4 +430,28 @@ mod order {
             assert_eq!(probe.calls(), ["abort"]);
         });
     }
+
+    // Writes and aborts reach the task through different channels, so it can see them in either
+    // order.
+    #[cfg(feature = "send")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_racing_an_abort_settles_as_the_sink_saw_it() {
+        for round in 0..5_000 {
+            let probe = Probe::default();
+            let (_locked, writer) = WritableStream::builder(HeldSink(probe.clone()))
+                .spawn(spawn)
+                .get_writer()
+                .unwrap();
+            let aborter = writer.clone();
+            let abort = spawn(async move { aborter.abort(Some("stop".into())).await });
+
+            let write = outcome(timeout(writer.write(1)).await);
+
+            assert_eq!(timeout(abort).await.unwrap(), Ok(()), "round {round}");
+            assert_eq!(outcome(timeout(writer.closed()).await), aborted());
+            let seen = probe.calls().contains(&"write 1".to_string());
+            let expected = if seen { Ok(()) } else { aborted() };
+            assert_eq!(write, expected, "round {round}");
+        }
+    }
 }
