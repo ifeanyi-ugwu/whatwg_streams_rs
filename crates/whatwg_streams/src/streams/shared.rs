@@ -152,7 +152,7 @@ impl AbortSignal {
 
     /// A future that resolves once the signal is aborted (immediately if it
     /// already has been).
-    pub fn aborted_future(&self) -> impl Future<Output = ()> + 'static {
+    pub fn aborted_future(&self) -> impl Future<Output = ()> + use<> {
         let inner = self.inner.clone();
         let waiter = inner.wakers.slot();
         poll_fn(move |cx| {
