@@ -492,3 +492,30 @@ fn tee_forwards_a_single_reason_unchanged() {
         assert_eq!(source.only_reason(), Some(reason));
     });
 }
+
+#[test]
+fn tee_forwards_a_reason_shared_by_both_branches_unchanged() {
+    run(|| async {
+        let source = Recorder::default();
+        let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+        let (first, second) = stream.tee().spawn(spawn).unwrap();
+        let sinks = [Discard, Discard].map(|sink| WritableStream::builder(sink).spawn(spawn));
+        let controller = AbortController::new();
+        let options = || StreamPipeOptions {
+            signal: Some(controller.signal()),
+            ..Default::default()
+        };
+        let mut pipes = Box::pin(futures::future::join(
+            first.pipe_to(&sinks[0], Some(options())),
+            second.pipe_to(&sinks[1], Some(options())),
+        ));
+        assert!(futures::poll!(&mut pipes).is_pending());
+        let reason = StreamError::from(BadRecord(8));
+
+        controller.abort(Some(reason.clone()));
+
+        let failed = Err(reason.clone());
+        assert_eq!(timeout(pipes).await, (failed.clone(), failed));
+        assert_eq!(source.only_reason(), Some(reason));
+    });
+}

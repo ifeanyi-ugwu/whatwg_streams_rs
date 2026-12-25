@@ -140,7 +140,7 @@ impl TeeState {
             if let Some(Departure::Cancelled(reason)) = &branch.left {
                 cancelled = true;
                 reasons = match (reasons, reason.clone()) {
-                    (Some(first), Some(second)) => {
+                    (Some(first), Some(second)) if first != second => {
                         Some(StreamError::other(BothReasons { first, second }))
                     }
                     (first, second) => first.or(second),
@@ -925,11 +925,11 @@ where
     /// Splits the stream into two branches that each receive every chunk.
     ///
     /// Cancelling or dropping one branch only detaches it, and the other goes on. Once both have
-    /// left, the source is cancelled if either branch was. A reason from one branch is passed on as
-    /// it is. Two become one error, which displays both, the first branch's first, joined by `"; "`,
-    /// and has the first branch's as its [`source`](std::error::Error::source). The branch that
-    /// leaves last reports how the cancel went. If both were dropped, the source is dropped too,
-    /// without a call to its `cancel()`.
+    /// left, the source is cancelled if either branch was. A reason from one branch, or the same one
+    /// from both, is passed on as it is. Two different ones become one error, which displays both,
+    /// the first branch's first, joined by `"; "`, and has the first branch's as its
+    /// [`source`](std::error::Error::source). The branch that leaves last reports how the cancel
+    /// went. If both were dropped, the source is dropped too, without a call to its `cancel()`.
     ///
     /// If the source fails, both branches fail at once and drop the chunks they still hold.
     ///
