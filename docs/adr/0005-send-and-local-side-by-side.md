@@ -60,9 +60,9 @@ could keep only the text.
 and cannot tell which kind its caller means.
 
 **The integration tests are written once and run on both kinds.** They import from the root of the crate.
-The package `crates/local_tests` has a library with the name `whatwg_streams` that exports
-`whatwg_streams::local::*`. It runs the same test files, and the examples of the README, against that. CI
-runs `whatwg_streams` with both features on, and the local tests with `local` alone.
+The package `crates/local_facade` exports `whatwg_streams::local::*` at its root, and `crates/local_tests`
+depends on it under the name `whatwg_streams`. It runs the same test files, and the examples of the
+README, against that. Neither package is published. CI runs `whatwg_streams` with both features on, and the local tests with `local` alone.
 
 ## Consequences
 
@@ -70,11 +70,18 @@ Wins:
 
 - Two libraries that use different kinds of stream work in one program, and a program can use both kinds.
 - `--all-features` builds, tests and documents the whole crate, and docs.rs shows both kinds.
-- Turning on a feature does not change a type that was there without it.
+- Turning on a feature does not change a type that was there without it. The one way it can still break a
+  build is a pair of glob imports, listed below.
 
 Costs:
 
 - **A user of `local` changes every import path**, and each call of the error macro.
+- **That break can arrive through `cargo update`.** A requirement such as `"0.1.0-alpha.11"` also accepts
+  later alphas. A crate that uses `local` alone stops compiling when it moves to a version with this
+  layout, until it changes its imports. `"=0.1.0-alpha.11"` holds it back.
+- **Two glob imports can conflict.** A file with `use whatwg_streams::*` and `use whatwg_streams::local::*`
+  compiles with `local` alone. Once another crate in the graph turns on `send`, each name that both have is
+  ambiguous (E0659). The macro has to be imported by name, and the two never by glob together.
 - **Compiling the crate with both on takes about half as long again.** On an Apple laptop, a check of the
   crate alone went from 0.3 to 0.5 seconds, and a release build from 0.8 to 1.2. The compiled library
   grew from 2.4 to 4.6 MB.
@@ -92,8 +99,6 @@ Costs:
   `clippy::duplicate_mod`.
 - The examples in the documentation name the types at the root. The documentation of `local` says so.
 - A new test file has to be named in the `Cargo.toml` of `crates/local_tests`. A test there fails if it is not.
-- `cargo build --workspace` warns that two libraries have the name `whatwg_streams`. `cargo test`,
-  `cargo check` and `cargo clippy` do not.
 
 ## Alternatives rejected
 
@@ -116,6 +121,8 @@ Costs:
   every user instead of those of `local` users.
 - **Run each test file twice inside one package.** Each would name the types through a path of the test's
   own, and tests that only `Send` streams can run would need a macro around them.
+- **Give the library of `local_tests` the name `whatwg_streams`.** It saves the second package. Two libraries
+  in the workspace then write the same output file, and Cargo warns that this may become an error.
 
 ## Migration
 
