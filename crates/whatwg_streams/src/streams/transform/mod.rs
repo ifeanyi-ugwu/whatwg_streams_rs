@@ -93,10 +93,15 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
             finished: std::sync::Mutex::new(None),
-            sink_dropped: AtomicBool::new(false),
+            writable_task_ended: AtomicBool::new(false),
             writable_gone_waker: futures::task::AtomicWaker::new(),
         });
         let _ = shared_with_sink.set(shared.clone());
+        let writable_end = WritableTaskEnd(shared.clone());
+        let writable_fut = async move {
+            let _end = writable_end;
+            writable_fut.await
+        };
 
         let own_controller = SharedPtr::new(OnceLock::new());
         let readable_source =
@@ -348,8 +353,9 @@ struct Shared {
     /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
     /// overlapped with either has the same outcome.
     finished: std::sync::Mutex<Option<StreamResult<()>>>,
-    /// The writable side's task let go of its sink, so nothing more will be asked through it.
-    sink_dropped: AtomicBool,
+    /// The writable side's task lets go of its sink when the stream fails, but runs until the last
+    /// handle drops. Its end tells of that drop when there is no sink call left to notice it.
+    writable_task_ended: AtomicBool,
     /// Where a call to the transformer waits for [`writable_gone`](Self::writable_gone).
     writable_gone_waker: futures::task::AtomicWaker,
 }
@@ -385,11 +391,12 @@ impl Shared {
 
     /// Whether nobody is left to use the writable side.
     fn writable_gone(&self) -> bool {
-        self.sink_dropped.load(Ordering::Acquire)
+        self.writable_task_ended.load(Ordering::Acquire)
             || SharedPtr::strong_count(&self.writable_controller) == 1
     }
 
-    /// Called whenever the writable side's task runs, which it does when the last handle drops.
+    /// Called whenever the writable side's task runs a sink call, and when that task ends. It does
+    /// one or the other when the last handle drops.
     fn check_writable_gone(&self) {
         // Waking on every run would make the two tasks wake each other for ever when they are
         // spawned as one.
@@ -652,12 +659,13 @@ impl<I: MaybeSend + 'static> TransformWritableSink<I> {
     }
 }
 
-impl<I: MaybeSend + 'static> Drop for TransformWritableSink<I> {
+/// Records the end of the writable side's task, also if it panics or its runtime drops it.
+struct WritableTaskEnd(SharedPtr<Shared>);
+
+impl Drop for WritableTaskEnd {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.get() {
-            shared.sink_dropped.store(true, Ordering::Release);
-            shared.check_writable_gone();
-        }
+        self.0.writable_task_ended.store(true, Ordering::Release);
+        self.0.check_writable_gone();
     }
 }
 

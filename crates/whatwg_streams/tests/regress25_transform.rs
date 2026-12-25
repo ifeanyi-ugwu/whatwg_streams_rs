@@ -210,11 +210,15 @@ mod stuck_call {
     #[test]
     fn dropping_one_side_leaves_a_stuck_call_alone() {
         run(|| async {
-            for call in [Call::Start, Call::Transform] {
+            for (call, with_a_write) in [
+                (Call::Start, false),
+                (Call::Start, true),
+                (Call::Transform, true),
+            ] {
                 for keep_readable in [true, false] {
                     let (stream, events) = stuck_in(call);
                     let (readable, writable) = stream.split();
-                    {
+                    if with_a_write {
                         let (_locked, writer) = writable.get_writer().unwrap();
                         writer.enqueue(1).unwrap();
                     }
@@ -227,9 +231,10 @@ mod stuck_call {
                         (None, Some(writable))
                     };
                     settle().await;
-                    assert!(
-                        events.seen().is_empty(),
-                        "{call:?}, readable kept: {keep_readable}"
+                    assert_eq!(
+                        events.seen(),
+                        [] as [&str; 0],
+                        "{call:?}, write: {with_a_write}, readable kept: {keep_readable}"
                     );
                 }
             }
