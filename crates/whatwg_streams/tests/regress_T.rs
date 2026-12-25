@@ -240,6 +240,50 @@ mod flush {
             assert_eq!(message(timeout(reader.closed()).await), expected);
         });
     }
+
+    /// Enqueues what it is given, terminates, then errors, and returns `Ok`.
+    struct TerminatesThenErrors(Option<u32>);
+    impl Transformer<u32, u32> for TerminatesThenErrors {
+        async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn flush(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            if let Some(chunk) = self.0 {
+                controller.enqueue(chunk)?;
+            }
+            controller.terminate()?;
+            controller.error("too late".into())
+        }
+    }
+
+    #[test]
+    fn error_after_terminate_closed_the_readable_does_nothing() {
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(TerminatesThenErrors(None))
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            assert_eq!(timeout(writer.close()).await, Ok(()));
+            assert_eq!(timeout(writer.closed()).await, Ok(()));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    /// `terminate()` leaves a readable that still has chunks open until they are read.
+    #[test]
+    fn error_after_terminate_applies_while_chunks_are_queued() {
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(TerminatesThenErrors(Some(1)))
+                .spawn(spawn)
+                .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            assert_eq!(message(timeout(writer.close()).await), "too late");
+            assert_eq!(message(timeout(reader.read()).await), "too late");
+        });
+    }
 }
 
 mod parked_write {

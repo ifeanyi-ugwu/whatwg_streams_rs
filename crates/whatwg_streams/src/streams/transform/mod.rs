@@ -84,6 +84,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             writable_error: std::sync::Mutex::new(None),
             unclosed: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
+            terminated_empty: AtomicBool::new(false),
             finished: std::sync::Mutex::new(None),
         });
 
@@ -175,10 +176,21 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         Ok(())
     }
 
-    /// Errors both the readable and writable side of the transform stream
+    /// Errors both the readable and writable side of the transform stream.
+    ///
+    /// Does nothing once [`terminate`](Self::terminate) has closed the readable side, which takes
+    /// effect when the chunks queued before it have been read.
     pub fn error(&self, error: StreamError) -> StreamResult<()> {
-        self.record_error(&error);
+        if self.shared.terminated_empty.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let result = self.readable_controller.error(error.clone());
+        // An errored stream has no desired size. After a cancel the readable side stays closed, but
+        // the error still counts as the cancel's outcome.
+        let closed = self.readable_controller.desired_size().is_some();
+        if !(closed && self.shared.terminated.load(Ordering::Acquire)) {
+            self.record_error(&error);
+        }
         self.error_writable(error);
         result
     }
@@ -232,7 +244,11 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 
     /// Closes the readable side and errors the writable side of the stream
     pub fn terminate(&self) -> StreamResult<()> {
+        let is_empty = self.shared.is_empty(&self.readable_controller);
         self.readable_controller.close()?;
+        self.shared
+            .terminated_empty
+            .store(is_empty, Ordering::Release);
         self.shared.terminated.store(true, Ordering::Release);
         self.error_writable("Terminated".into());
         Ok(())
@@ -327,6 +343,9 @@ struct Shared {
     unclosed: AtomicBool,
     /// `terminate()` closed the readable side.
     terminated: AtomicBool,
+    /// It did so with nothing queued, which leaves no chunk to wait for: the readable side is
+    /// closed although its task may not know yet.
+    terminated_empty: AtomicBool,
     /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
     /// overlapped with either has the same outcome.
     finished: std::sync::Mutex<Option<StreamResult<()>>>,
@@ -361,14 +380,21 @@ impl Shared {
         self.finished.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
+    /// Whether an open readable side has nothing queued.
+    fn is_empty<O: MaybeSend + 'static>(
+        &self,
+        readable: &ReadableStreamDefaultController<O>,
+    ) -> bool {
+        readable.desired_size() == Some(self.backpressure.high_water_mark)
+    }
+
     /// What the readable side fails with if the writable side went away without closing and
     /// everything it wrote has been read.
     fn unclosed_error<O: MaybeSend + 'static>(
         &self,
         readable: &ReadableStreamDefaultController<O>,
     ) -> Option<StreamError> {
-        let drained = readable.desired_size() == Some(self.backpressure.high_water_mark);
-        (self.unclosed.load(Ordering::Acquire) && drained).then(|| {
+        (self.unclosed.load(Ordering::Acquire) && self.is_empty(readable)).then(|| {
             "The writable side of the TransformStream was dropped without being closed".into()
         })
     }
