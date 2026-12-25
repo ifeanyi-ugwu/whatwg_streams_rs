@@ -222,7 +222,6 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         let shared = SharedPtr::new(SharedState::new(
             strategy,
             SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&queue_total_size),
             SharedPtr::clone(&closed),
             SharedPtr::clone(&errored),
             SharedPtr::clone(&stored_error),

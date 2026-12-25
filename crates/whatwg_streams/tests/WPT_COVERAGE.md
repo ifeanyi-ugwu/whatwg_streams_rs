@@ -123,8 +123,9 @@ collapsed closed to `None`, the same divergence fixed for byte streams.
 `regress_R.rs`. One difference remains: a chunk meant for a `read()` that is already waiting
 is measured with `size()` and counted until the stream task delivers it, where the spec hands it
 over inside `enqueue()` and never measures it. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
-reason: the queue total is a `usize` and `QueuingStrategy::size(&T) -> usize`, so the f64
-precision drift and clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
+reason: `QueuingStrategy::size(&T)` returns a `usize` and the queue total is wide enough to stay exact
+(`the_queue_total_does_not_wrap` in `regress25_readable.rs`), so the f64 precision drift and
+clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
 constructor-ordering (§6); `read-task-handling` / `templated` are microtask-scheduling and
 harness meta with no binding.
 

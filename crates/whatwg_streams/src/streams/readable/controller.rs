@@ -31,6 +31,9 @@ pub(super) enum StreamEnd {
 /// Controller calls on their way to the stream task, in the order they took effect.
 struct Inbox<T> {
     messages: VecDeque<ControllerMsg<T>>,
+    /// Total size of the chunks in the queue and of those in `messages`. Wider than one size, so
+    /// the sum stays exact.
+    queued_size: u128,
     /// The task takes no more messages.
     task_gone: bool,
 }
@@ -44,10 +47,8 @@ pub(super) struct SharedState<T> {
     /// enqueue on it.
     strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
     high_water_mark: SharedPtr<AtomicUsize>,
-    /// Includes chunks `enqueue()` has accepted that the task has not processed yet.
-    queue_total_size: SharedPtr<AtomicUsize>,
-    /// Chunks a `read()` would get at once. Unlike `queue_total_size`, this leaves out chunks the
-    /// task has yet to process, since an earlier read may be waiting for those.
+    /// Chunks a `read()` would get at once. Unlike the inbox's `queued_size`, this leaves out
+    /// chunks the task has yet to process, since an earlier read may be waiting for those.
     readable_chunks: AtomicUsize,
     closed: SharedPtr<AtomicBool>,
     errored: SharedPtr<AtomicBool>,
@@ -73,7 +74,6 @@ impl<T> SharedState<T> {
     pub(super) fn new(
         strategy: BoxedStrategyStatic<T>,
         high_water_mark: SharedPtr<AtomicUsize>,
-        queue_total_size: SharedPtr<AtomicUsize>,
         closed: SharedPtr<AtomicBool>,
         errored: SharedPtr<AtomicBool>,
         stored_error: SharedPtr<RwLock<Option<StreamError>>>,
@@ -81,13 +81,13 @@ impl<T> SharedState<T> {
         Self {
             strategy: ReentrantMutex::new(strategy),
             high_water_mark,
-            queue_total_size,
             readable_chunks: AtomicUsize::new(0),
             closed,
             errored,
             stored_error,
             inbox: Mutex::new(Inbox {
                 messages: VecDeque::new(),
+                queued_size: 0,
                 task_gone: false,
             }),
             task_waker: AtomicWaker::new(),
@@ -103,10 +103,10 @@ impl<T> SharedState<T> {
     fn post(
         &self,
         msg: ControllerMsg<T>,
-        admit: impl FnOnce() -> bool,
+        admit: impl FnOnce(&mut Inbox<T>) -> bool,
     ) -> Result<(), ControllerMsg<T>> {
         let mut inbox = self.inbox.lock();
-        if inbox.task_gone || !admit() {
+        if inbox.task_gone || !admit(&mut inbox) {
             return Err(msg);
         }
         inbox.messages.push_back(msg);
@@ -133,11 +133,11 @@ impl<T> SharedState<T> {
     }
 
     pub(super) fn count(&self, size: usize) {
-        self.queue_total_size.fetch_add(size, Ordering::AcqRel);
+        self.inbox.lock().queued_size += size as u128;
     }
 
     pub(super) fn uncount(&self, size: usize) {
-        self.queue_total_size.fetch_sub(size, Ordering::AcqRel);
+        self.inbox.lock().queued_size -= size as u128;
     }
 
     pub(super) fn set_readable_chunks(&self, count: usize) {
@@ -233,14 +233,19 @@ impl<T> SharedState<T> {
         if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
             return None;
         }
-        let queued = self.queue_total_size.load(Ordering::Acquire);
+        let queued = self.inbox.lock().queued_size;
         if self.closed.load(Ordering::Acquire)
             || (self.close_requested.load(Ordering::Acquire) && queued == 0)
         {
             return Some(0);
         }
         let high_water_mark = self.high_water_mark.load(Ordering::Acquire);
-        Some(remaining_capacity(high_water_mark, queued as u64))
+        // What the queue holds up to the mark comes off both, because the total can exceed a `u64`.
+        let within_mark = queued.min(high_water_mark as u128);
+        Some(remaining_capacity(
+            high_water_mark - within_mark as usize,
+            u64::try_from(queued - within_mark).unwrap_or(u64::MAX),
+        ))
     }
 }
 
@@ -295,7 +300,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
 
     /// Queues the message that ends the stream, unless it is ending or has ended.
     fn request_end(&self, msg: ControllerMsg<T>) -> Result<(), ControllerMsg<T>> {
-        self.shared.post(msg, || {
+        self.shared.post(msg, |_| {
             let open = !self.is_stream_unusable();
             if open {
                 self.shared.close_requested.store(true, Ordering::Release);
@@ -317,11 +322,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         self.check_can_enqueue()?;
         let size = self.shared.measure(&chunk);
         self.shared
-            .post(ControllerMsg::Enqueue { chunk, size }, || {
+            .post(ControllerMsg::Enqueue { chunk, size }, |inbox| {
                 // Checked again because the stream may have ended meanwhile, even from `size()`.
                 let open = !self.is_stream_unusable();
                 if open {
-                    self.shared.count(size);
+                    inbox.queued_size += size as u128;
                 }
                 open
             })
@@ -358,7 +363,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         // this does NOT gate on `close_requested` (unlike enqueue/close). Only a closed, errored,
         // or already-erroring stream is a no-op. A close of an *empty* queue is "closed" at once;
         // the message still sends, but the task's Error handler skips it once state is Closed.
-        let _ignored = self.shared.post(ControllerMsg::Error(error), || {
+        let _ignored = self.shared.post(ControllerMsg::Error(error), |_| {
             let applies = !self.shared.closed.load(Ordering::Acquire)
                 && !self.shared.errored.load(Ordering::Acquire)
                 && !self.shared.error_requested.load(Ordering::Acquire);
@@ -383,7 +388,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     async fn end(&self) -> Option<StreamEnd> {
         let (tx, rx) = oneshot::channel();
         self.shared
-            .post(ControllerMsg::ReportEnd(tx), || true)
+            .post(ControllerMsg::ReportEnd(tx), |_| true)
             .ok()?;
         rx.await.ok().flatten()
     }

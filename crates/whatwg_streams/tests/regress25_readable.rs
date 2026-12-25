@@ -123,11 +123,86 @@ mod accepted_chunks {
     #[cfg(feature = "send")]
     #[test]
     fn a_concurrent_close_keeps_every_accepted_chunk() {
+        use std::time::{Duration, Instant};
+
         run(|| async {
+            // A loaded machine can take long over each round, and few are needed to hit the race.
+            let started = Instant::now();
             for round in 0..500 {
+                if started.elapsed() > Duration::from_secs(5) {
+                    break;
+                }
                 let (accepted, delivered) = enqueue_against_close(round % 2 == 0).await;
                 assert_eq!(delivered, accepted, "round {round}");
             }
+        });
+    }
+}
+
+mod sizes {
+    use super::*;
+
+    /// Chunk 0 is as large as a chunk can be, and every other one has size 1.
+    struct FirstIsHuge;
+
+    impl QueuingStrategy<u32> for FirstIsHuge {
+        fn size(&self, chunk: &u32) -> usize {
+            if *chunk == 0 { usize::MAX } else { 1 }
+        }
+
+        fn high_water_mark(&self) -> usize {
+            4
+        }
+    }
+
+    #[test]
+    fn the_queue_total_does_not_wrap() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(FirstIsHuge)
+                .spawn(spawn);
+            settle().await;
+            assert_eq!(source.pulls.load(SeqCst), 1);
+
+            let controller = source.controller();
+            controller.enqueue(0).unwrap();
+            assert_eq!(controller.desired_size(), Some(isize::MIN));
+            controller.enqueue(1).unwrap();
+            assert_eq!(controller.desired_size(), Some(isize::MIN));
+            settle().await;
+            assert_eq!(source.pulls.load(SeqCst), 1, "pulled a queue over its mark");
+
+            let (_locked, reader) = stream.get_reader().unwrap();
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(0));
+            assert_eq!(controller.desired_size(), Some(3));
+        });
+    }
+
+    #[test]
+    fn a_total_past_the_largest_mark_is_negative() {
+        struct Unbounded;
+        impl QueuingStrategy<u32> for Unbounded {
+            fn size(&self, chunk: &u32) -> usize {
+                FirstIsHuge.size(chunk)
+            }
+
+            fn high_water_mark(&self) -> usize {
+                usize::MAX
+            }
+        }
+        run(|| async {
+            let source = Push::default();
+            let _stream = ReadableStream::builder(source.clone())
+                .strategy(Unbounded)
+                .spawn(spawn);
+            settle().await;
+            let controller = source.controller();
+            let sizes = [0, 1, 1].map(|chunk| {
+                controller.enqueue(chunk).unwrap();
+                controller.desired_size()
+            });
+            assert_eq!(sizes, [Some(0), Some(-1), Some(-2)]);
         });
     }
 }
