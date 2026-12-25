@@ -317,10 +317,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///     source: &mut ReadableStream<u32>,
     ///     log: &mut WritableStream<u32>,
     /// ) -> StreamResult<()> {
-    ///     let options = StreamPipeOptions {
-    ///         prevent_close: true,
-    ///         ..Default::default()
-    ///     };
+    ///     let options = StreamPipeOptions::new().prevent_close(true);
     ///     let pipe = source.pipe_to(log, Some(options));
     ///     pipe.await?;
     ///     log.close().await
@@ -337,10 +334,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///     source: &mut ReadableStream<u32>,
     ///     log: &mut WritableStream<u32>,
     /// ) -> StreamResult<()> {
-    ///     let options = StreamPipeOptions {
-    ///         prevent_close: true,
-    ///         ..Default::default()
-    ///     };
+    ///     let options = StreamPipeOptions::new().prevent_close(true);
     ///     let pipe = source.pipe_to(log, Some(options));
     ///     log.close().await?;
     ///     pipe.await?;
@@ -357,10 +351,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///     source: &mut ReadableStream<u32>,
     ///     log: &mut WritableStream<u32>,
     /// ) -> StreamResult<()> {
-    ///     let options = StreamPipeOptions {
-    ///         prevent_close: true,
-    ///         ..Default::default()
-    ///     };
+    ///     let options = StreamPipeOptions::new().prevent_close(true);
     ///     let pipe = source.pipe_to(log, Some(options));
     ///     source.next().await;
     ///     pipe.await?;
@@ -450,10 +441,32 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     }
 }
 
+/// What a pipe does to one end when the other one finishes or fails, and what can stop it.
+///
+/// By default, the pipe closes the destination when the source closes, aborts it when the source fails,
+/// and cancels the source when the destination fails.
+///
+/// ```
+/// use whatwg_streams::StreamPipeOptions;
+///
+/// let options = StreamPipeOptions::new().prevent_close(true);
+/// ```
+///
+/// More options may be added, so a struct literal does not compile outside this crate:
+///
+/// ```compile_fail,E0639
+/// use whatwg_streams::StreamPipeOptions;
+///
+/// let options = StreamPipeOptions { prevent_close: true, ..Default::default() };
+/// ```
 #[derive(Default)]
+#[non_exhaustive]
 pub struct StreamPipeOptions {
+    /// Leaves the destination open when the source closes.
     pub prevent_close: bool,
+    /// Does not abort the destination when the source fails or the signal fires.
     pub prevent_abort: bool,
+    /// Does not cancel the source when the destination fails or closes, or the signal fires.
     pub prevent_cancel: bool,
     /// Stops the pipe: the source is cancelled and the destination aborted, both with the signal's
     /// reason, and chunks still queued in the destination are rejected. The pipe then returns that
@@ -465,4 +478,35 @@ pub struct StreamPipeOptions {
     /// finish a chunk, whoever wrote that chunk, the sink is told of the abort, because it may finish
     /// only then. It is not told if `prevent_abort` is set, or if the destination has not failed.
     pub signal: Option<AbortSignal>,
+}
+
+impl StreamPipeOptions {
+    /// The same as [`default`](Self::default): nothing is prevented, and there is no signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the [`prevent_close`](Self#structfield.prevent_close) field.
+    pub fn prevent_close(mut self, prevent: bool) -> Self {
+        self.prevent_close = prevent;
+        self
+    }
+
+    /// Sets the [`prevent_abort`](Self#structfield.prevent_abort) field.
+    pub fn prevent_abort(mut self, prevent: bool) -> Self {
+        self.prevent_abort = prevent;
+        self
+    }
+
+    /// Sets the [`prevent_cancel`](Self#structfield.prevent_cancel) field.
+    pub fn prevent_cancel(mut self, prevent: bool) -> Self {
+        self.prevent_cancel = prevent;
+        self
+    }
+
+    /// Sets the [`signal`](Self#structfield.signal) field.
+    pub fn signal(mut self, signal: AbortSignal) -> Self {
+        self.signal = Some(signal);
+        self
+    }
 }

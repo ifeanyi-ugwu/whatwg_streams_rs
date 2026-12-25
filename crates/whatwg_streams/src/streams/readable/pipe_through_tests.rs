@@ -128,12 +128,10 @@ async fn respects_pipe_options() {
 
     let transform = TransformStream::builder(UppercaseTransformer).spawn(tokio::task::spawn_local);
 
-    let options = StreamPipeOptions {
-        prevent_close: false,
-        prevent_abort: false,
-        prevent_cancel: false,
-        signal: None,
-    };
+    let options = StreamPipeOptions::new()
+        .prevent_close(false)
+        .prevent_abort(false)
+        .prevent_cancel(false);
 
     let result_stream = source_stream
         .pipe_through(transform, Some(options))

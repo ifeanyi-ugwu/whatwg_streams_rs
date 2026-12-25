@@ -464,10 +464,7 @@ impl WritableSink<u32> for Writing {
 }
 
 fn with_signal(controller: &AbortController) -> Option<StreamPipeOptions> {
-    Some(StreamPipeOptions {
-        signal: Some(controller.signal()),
-        ..Default::default()
-    })
+    Some(StreamPipeOptions::new().signal(controller.signal()))
 }
 
 /// What a pipe returns once this controller has stopped it.
@@ -715,10 +712,7 @@ fn a_destination_that_is_still_failing_reports_its_own_error() {
             let result = pipe_between_failed_ends(settle_first, false, Default::default()).await;
             assert_eq!(result, Err("destination".into()), "{settle_first}");
 
-            let options = StreamPipeOptions {
-                prevent_abort: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_abort(true);
             let result = pipe_between_failed_ends(settle_first, false, options).await;
             assert_eq!(result, Err("source".into()), "{settle_first}");
         }

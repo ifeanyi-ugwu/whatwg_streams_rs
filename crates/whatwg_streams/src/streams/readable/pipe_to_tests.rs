@@ -459,10 +459,7 @@ async fn respects_prevent_options() {
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
 
-    let options = StreamPipeOptions {
-        prevent_close: true,
-        ..Default::default()
-    };
+    let options = StreamPipeOptions::new().prevent_close(true);
 
     let result = readable.pipe_to(&mut writable, Some(options)).await;
     assert!(result.is_ok(), "Pipe with prevent_close should succeed");

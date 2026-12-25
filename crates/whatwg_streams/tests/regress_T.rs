@@ -507,10 +507,7 @@ mod dropped_side {
                 let transform = TransformStream::builder(Identity::default())
                     .readable_strategy(CountQueuingStrategy::new(high_water_mark))
                     .spawn(spawn);
-                let options = StreamPipeOptions {
-                    prevent_close: true,
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().prevent_close(true);
                 let output = ReadableStream::from_vec(vec![1, 2])
                     .spawn(spawn)
                     .pipe_through(transform, Some(options))

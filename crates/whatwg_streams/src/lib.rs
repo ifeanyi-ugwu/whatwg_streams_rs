@@ -92,3 +92,28 @@ struct ReadmeDoctests;
 /// ```
 #[cfg(doctest)]
 struct ModulesArePrivate;
+
+/// A `match` on a mode needs an arm for the modes that may be added:
+///
+/// ```
+/// fn is_bounded(mode: whatwg_streams::BackpressureMode) -> bool {
+///     use whatwg_streams::BackpressureMode::*;
+///     match mode {
+///         SpecCompliant | Unbounded => false,
+///         SlowestConsumer | Aggregate => true,
+///         _ => unimplemented!(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0004
+/// fn is_bounded(mode: whatwg_streams::BackpressureMode) -> bool {
+///     use whatwg_streams::BackpressureMode::*;
+///     match mode {
+///         SpecCompliant | Unbounded => false,
+///         SlowestConsumer | Aggregate => true,
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+struct BackpressureModeCanGrow;

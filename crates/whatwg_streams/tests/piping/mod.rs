@@ -139,10 +139,7 @@ async fn pipe_to_prevent_close_option() {
     source
         .pipe_to(
             &mut dest,
-            Some(StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            }),
+            Some(StreamPipeOptions::new().prevent_close(true)),
         )
         .await
         .unwrap();
@@ -198,10 +195,7 @@ async fn pipe_to_prevent_abort_option() {
     let _ = source
         .pipe_to(
             &mut dest,
-            Some(StreamPipeOptions {
-                prevent_abort: true,
-                ..Default::default()
-            }),
+            Some(StreamPipeOptions::new().prevent_abort(true)),
         )
         .await;
     assert!(aborted.lock().unwrap().is_none());
@@ -221,10 +215,7 @@ async fn pipe_to_prevent_cancel_option() {
         source
             .pipe_to(
                 &mut dest,
-                Some(StreamPipeOptions {
-                    prevent_cancel: true,
-                    ..Default::default()
-                }),
+                Some(StreamPipeOptions::new().prevent_cancel(true)),
             )
             .await
             .is_err()
@@ -318,13 +309,7 @@ async fn pipe_to_signal_aborts_pipe() {
 
     let pipe = tokio::spawn(async move {
         source
-            .pipe_to(
-                &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    ..Default::default()
-                }),
-            )
+            .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
             .await
     });
 
@@ -365,13 +350,7 @@ async fn pipe_to_pre_aborted_signal_errors_immediately() {
     let mut dest = WritableStream::builder(sink).spawn(tokio::spawn);
 
     let result = source
-        .pipe_to(
-            &mut dest,
-            Some(StreamPipeOptions {
-                signal: Some(signal),
-                ..Default::default()
-            }),
-        )
+        .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
         .await;
 
     assert!(
@@ -414,11 +393,7 @@ async fn pipe_to_signal_with_prevent_abort_skips_sink_abort() {
         source
             .pipe_to(
                 &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    prevent_abort: true,
-                    ..Default::default()
-                }),
+                Some(StreamPipeOptions::new().signal(signal).prevent_abort(true)),
             )
             .await
     });
@@ -558,10 +533,7 @@ async fn pipe_to_dest_error_with_prevent_cancel_skips_source_cancel() {
     let _ = source
         .pipe_to(
             &mut dest,
-            Some(StreamPipeOptions {
-                prevent_cancel: true,
-                ..Default::default()
-            }),
+            Some(StreamPipeOptions::new().prevent_cancel(true)),
         )
         .await;
 
@@ -1215,11 +1187,8 @@ async fn pipe_to_signal_cancel_rejection_returned() {
         source
             .pipe_to(
                 &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    prevent_abort: true, // skip sink abort so we get the cancel error
-                    ..Default::default()
-                }),
+                // Without the sink's abort, the cancel error is what the pipe reports.
+                Some(StreamPipeOptions::new().signal(signal).prevent_abort(true)),
             )
             .await
     });
@@ -1255,13 +1224,7 @@ async fn pipe_to_signal_priority_over_closed_writable() {
     dest.close().await.unwrap();
 
     let result = source
-        .pipe_to(
-            &mut dest,
-            Some(StreamPipeOptions {
-                signal: Some(signal),
-                ..Default::default()
-            }),
-        )
+        .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
         .await;
     // Abort signal should win — pipe_to errors
     assert!(
@@ -1297,13 +1260,7 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored() {
     // Pipe starts, source errors, pipe rejects
     let pipe = tokio::spawn(async move {
         source
-            .pipe_to(
-                &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    ..Default::default()
-                }),
-            )
+            .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
             .await
     });
 
@@ -1350,13 +1307,7 @@ async fn pipe_to_signal_reason_propagates_to_cancel_abort_and_rejection() {
 
     let pipe = tokio::spawn(async move {
         source
-            .pipe_to(
-                &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    ..Default::default()
-                }),
-            )
+            .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
             .await
     });
 
@@ -1436,10 +1387,7 @@ async fn pipe_to_into_zero_hwm_writable_reads_nothing_then_error_rejects() {
 
     let mut pipe = Box::pin(source.pipe_to(
         &mut dest,
-        Some(StreamPipeOptions {
-            prevent_cancel: true,
-            ..Default::default()
-        }),
+        Some(StreamPipeOptions::new().prevent_cancel(true)),
     ));
 
     // Give the pipe time to block on backpressure. It must not write anything.
@@ -1679,13 +1627,7 @@ async fn pipe_to_signal_abort_returns_sink_abort_rejection() {
 
     let pipe = tokio::spawn(async move {
         source
-            .pipe_to(
-                &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    ..Default::default()
-                }),
-            )
+            .pipe_to(&mut dest, Some(StreamPipeOptions::new().signal(signal)))
             .await
     });
 
@@ -1832,11 +1774,7 @@ async fn pipe_to_late_abort_no_effect_after_writable_errored() {
         source
             .pipe_to(
                 &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    prevent_cancel: true,
-                    ..Default::default()
-                }),
+                Some(StreamPipeOptions::new().signal(signal).prevent_cancel(true)),
             )
             .await
     });
@@ -1943,11 +1881,7 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored_with_pending_write(
         source
             .pipe_to(
                 &mut dest,
-                Some(StreamPipeOptions {
-                    signal: Some(signal),
-                    prevent_abort: true,
-                    ..Default::default()
-                }),
+                Some(StreamPipeOptions::new().signal(signal).prevent_abort(true)),
             )
             .await
     });

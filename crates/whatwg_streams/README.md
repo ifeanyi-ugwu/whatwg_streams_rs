@@ -307,10 +307,7 @@ async fn main() {
     LocalSet::new()
         .run_until(async {
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
 
             let mut source = ReadableStream::from_iterator(0..).spawn(spawn_local);
             let mut destination = WritableStream::builder(StopAfter {

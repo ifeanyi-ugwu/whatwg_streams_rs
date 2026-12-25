@@ -126,10 +126,7 @@ fn prevent_cancel_returns_a_usable_source() {
             ..Default::default()
         })
         .spawn(spawn);
-        let options = StreamPipeOptions {
-            prevent_cancel: true,
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().prevent_cancel(true);
         let error = timeout(source.pipe_to(&mut full, Some(options)))
             .await
             .unwrap_err();
@@ -255,10 +252,7 @@ mod held_chunk {
                 let mut source = reader.release_lock();
                 let sink = Full::default();
                 let mut destination = sink.stream();
-                let options = StreamPipeOptions {
-                    prevent_cancel: true,
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().prevent_cancel(true);
                 let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
                 for _ in 0..8 {
                     assert!(poll!(&mut pipe).is_pending());
@@ -366,10 +360,7 @@ mod held_chunk {
         .await;
 
         let mut source = ReadableStream::from_vec(vec![1, 2]).spawn(spawn);
-        let options = StreamPipeOptions {
-            prevent_cancel: true,
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().prevent_cancel(true);
         let error = timeout(source.pipe_to(&mut destination, Some(options)))
             .await
             .unwrap_err();
@@ -445,10 +436,7 @@ mod stuck_transform {
     ) -> StreamResult<()> {
         let (alive, transform) = stuck();
         let controller = AbortController::new();
-        let options = StreamPipeOptions {
-            signal: Some(controller.signal()),
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().signal(controller.signal());
         let (output, pipe) = ReadableStream::builder(OneThen(false, then))
             .spawn(spawn)
             .pipe_through(transform, Some(options))
@@ -536,10 +524,7 @@ mod stuck_transform {
         for round in 0..500 {
             let (alive, transform) = stuck();
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let source = ReadableStream::builder(OneThen(
                 false,
                 move |controller: &ReadableStreamDefaultController<u32>| match round % 4 {
@@ -637,10 +622,7 @@ mod late_signal {
         let sink = UntilAborted::default();
         let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
         let controller = AbortController::new();
-        let options = StreamPipeOptions {
-            signal: Some(controller.signal()),
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().signal(controller.signal());
         let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
         for _ in 0..4 {
             assert!(poll!(&mut pipe).is_pending());
@@ -700,10 +682,7 @@ mod late_signal {
 
                 let mut source = ReadableStream::builder(Ends(None)).spawn(spawn);
                 let controller = AbortController::new();
-                let options = StreamPipeOptions {
-                    signal: Some(controller.signal()),
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().signal(controller.signal());
                 let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
                 for _ in 0..4 {
                     assert!(poll!(&mut pipe).is_pending());
@@ -729,11 +708,9 @@ mod late_signal {
             let sink = UntilAborted::default();
             let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                prevent_abort: true,
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new()
+                .prevent_abort(true)
+                .signal(controller.signal());
             let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
             for _ in 0..4 {
                 assert!(poll!(&mut pipe).is_pending());
@@ -768,10 +745,7 @@ mod late_signal {
             ))
             .spawn(spawn);
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let pipe = spawn(async move { source.pipe_to(&mut destination, Some(options)).await });
             timeout(async {
                 while sink.0.lock().unwrap().is_none() {

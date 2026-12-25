@@ -46,6 +46,7 @@ use std::{
 /// chunk ends even if the other one is full. A source that closes only when it is pulled again
 /// after its last chunk has not closed yet, and that pull waits for space like any other.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
     ///
