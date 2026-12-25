@@ -174,6 +174,28 @@ fn aggregate_without_queues_needs_only_the_unread_chunk_taken() {
     });
 }
 
+async fn check_that_every_chunk_arrives<T, S>(tee: Tee<T, S>, last: u32)
+where
+    T: Send + PartialEq + Debug + 'static,
+    S: StreamTypeMarker,
+{
+    for n in 1..=last {
+        let expected = Ok(Some((tee.chunk)(n)));
+        assert_eq!(timeout(tee.fast.read()).await, expected);
+        assert_eq!(timeout(tee.slow.read()).await, expected);
+    }
+}
+
+// The room in both branches together is more than an `isize` holds.
+#[test]
+fn aggregate_adds_up_unlimited_high_water_marks() {
+    run(|| async {
+        let mode = BackpressureMode::Aggregate;
+        check_that_every_chunk_arrives(tee_numbers(mode.clone(), usize::MAX, 3), 3).await;
+        check_that_every_chunk_arrives(tee_bytes(mode, usize::MAX, 3), 3).await;
+    });
+}
+
 async fn check_that_a_full_branch_does_not_withhold_the_end<T, S>(tee: Tee<T, S>, last: u32)
 where
     T: Send + PartialEq + Debug + 'static,

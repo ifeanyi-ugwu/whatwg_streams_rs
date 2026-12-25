@@ -362,7 +362,7 @@ where
             BackpressureMode::Unbounded => true,
             BackpressureMode::SpecCompliant => active.any(|room| room > 0),
             BackpressureMode::SlowestConsumer => active.all(|room| room > 0),
-            BackpressureMode::Aggregate => active.sum::<isize>() > 0,
+            BackpressureMode::Aggregate => active.map(|room| room as i128).sum::<i128>() > 0,
         }
     }
 
