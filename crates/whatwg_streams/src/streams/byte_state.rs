@@ -66,6 +66,7 @@ struct WaitingRead {
 
 /// The buffer that a waiting `read_owned()` brought with it.
 enum ReadBuffer {
+    /// Another kind of read, or the source never gave the buffer back.
     None,
     Held(BytesMut),
     /// The source is filling it, through a `ByobRequest`.
@@ -480,15 +481,16 @@ impl ByteStreamState {
         })
     }
 
-    /// Ends the reads whose buffers the source still has, with an empty buffer in place of theirs.
+    /// Lets the reads whose buffers the source still has go on without them.
     pub(crate) fn give_up_lent_buffers(&self) {
         self.update(|inner, effects| {
             for read in inner.waiting.values_mut() {
                 if matches!(read.buffer, ReadBuffer::Lent) {
-                    read.buffer = ReadBuffer::Held(BytesMut::new());
+                    read.buffer = ReadBuffer::None;
                     effects.wakers.extend(read.waker.take());
                 }
             }
+            inner.serve(effects);
         });
     }
 
@@ -670,9 +672,15 @@ impl ByteRead {
         Poll::Ready(Ok(match ready!(arrival)? {
             Arrival::Taken(filled) => filled,
             Arrival::Delivered(Delivery::Queued { bytes, buffer }) => {
-                let mut buffer = buffer.unwrap_or_default();
-                buffer[..bytes.len()].copy_from_slice(&bytes);
-                (buffer, bytes.len())
+                let len = bytes.len();
+                let buffer = match buffer {
+                    Some(mut buffer) => {
+                        buffer[..len].copy_from_slice(&bytes);
+                        buffer
+                    }
+                    None => BytesMut::from(bytes),
+                };
+                (buffer, len)
             }
             Arrival::Delivered(Delivery::Filled { buffer, len }) => (buffer, len),
             Arrival::Eof(buffer) => (buffer.unwrap_or_default(), 0),

@@ -932,6 +932,46 @@ mod outstanding_request {
             }
         });
     }
+
+    #[test]
+    fn task_death_serves_queued_bytes_to_the_read_that_lent_its_buffer() {
+        run(|| async {
+            let source = Push::default();
+            let mut task = None;
+            let stream = ReadableStream::builder_bytes(source.clone()).spawn(|future| {
+                task = Some(spawn(future));
+            });
+            settle().await;
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let (delivered, lent, _request) = close_behind_a_lent_buffer(&reader, &source).await;
+            drop(delivered);
+
+            task.unwrap().abort();
+            let (buf, n) = timeout(lent).await.unwrap();
+            assert_eq!(&buf[..n], b"a");
+            assert_eq!(timeout(read_owned(&reader, b"....")).await.unwrap().1, 0);
+        });
+    }
+
+    #[test]
+    fn bytes_put_back_after_task_death_reach_the_read_that_lent_its_buffer() {
+        run(|| async {
+            let source = Push::default();
+            let mut task = None;
+            let stream = ReadableStream::builder_bytes(source.clone()).spawn(|future| {
+                task = Some(spawn(future));
+            });
+            settle().await;
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let (delivered, lent, _request) = close_behind_a_lent_buffer(&reader, &source).await;
+
+            task.unwrap().abort();
+            settle().await;
+            drop(delivered);
+            let (buf, n) = timeout(lent).await.unwrap();
+            assert_eq!(&buf[..n], b"a");
+        });
+    }
 }
 
 mod waiters {
