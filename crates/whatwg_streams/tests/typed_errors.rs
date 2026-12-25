@@ -9,10 +9,11 @@ use std::{
 };
 use support::{run, spawn, timeout};
 use whatwg_streams::{
-    AbortController, ReadableByteSource, ReadableByteStreamController, ReadableSource,
-    ReadableStream, ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult,
-    TransformStream, TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
-    WritableStreamDefaultController, impl_stream_error_from,
+    AbortController, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
+    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError,
+    StreamPipeOptions, StreamResult, TransformStream, TransformStreamDefaultController,
+    Transformer, WritableSink, WritableStream, WritableStreamDefaultController,
+    impl_stream_error_from,
 };
 
 #[derive(Debug)]
@@ -191,6 +192,37 @@ fn a_controller_call_names_the_state_that_refused_it() {
 #[test]
 fn a_byte_controller_call_names_the_state_that_refused_it() {
     assert_refusals_name_the_state!(ReadableStream::builder_bytes, "2");
+}
+
+#[test]
+fn a_closing_stream_with_only_weightless_chunks_is_not_closed() {
+    struct Weightless;
+    impl QueuingStrategy<u32> for Weightless {
+        fn size(&self, _chunk: &u32) -> usize {
+            0
+        }
+
+        fn high_water_mark(&self) -> usize {
+            3
+        }
+    }
+
+    run(|| async {
+        let source = Push::new();
+        let stream = ReadableStream::builder(source.clone())
+            .strategy(Weightless)
+            .spawn(spawn);
+        let (_lock, reader) = stream.get_reader().unwrap();
+        timeout(reader.ready()).await.unwrap();
+        let controller = source.controller();
+        controller.close().unwrap();
+        assert_eq!(controller.enqueue(2), Err(StreamError::Closing));
+        assert_eq!(controller.desired_size(), Some(3));
+
+        assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+        assert_eq!(controller.enqueue(2), Err(StreamError::Closed));
+        assert_eq!(controller.desired_size(), Some(0));
+    });
 }
 
 struct Discard;

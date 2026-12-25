@@ -39,8 +39,23 @@ struct Inbox<T> {
     /// Total size of the chunks in the queue and of those in `messages`. Wider than one size, so
     /// the sum stays exact.
     queued_size: u128,
+    /// How many chunks `queued_size` covers. A strategy may give a chunk the size 0, so only this
+    /// tells whether anything is queued.
+    queued_chunks: usize,
     /// The task takes no more messages.
     task_gone: bool,
+}
+
+impl<T> Inbox<T> {
+    fn count(&mut self, size: usize) {
+        self.queued_size += size as u128;
+        self.queued_chunks += 1;
+    }
+
+    fn uncount(&mut self, size: usize) {
+        self.queued_size -= size as u128;
+        self.queued_chunks -= 1;
+    }
 }
 
 /// What the stream task, the controllers and the readers of one default stream all see.
@@ -97,6 +112,7 @@ impl<T> SharedState<T> {
             inbox: Mutex::new(Inbox {
                 messages: VecDeque::new(),
                 queued_size: 0,
+                queued_chunks: 0,
                 task_gone: false,
             }),
             task_waker: AtomicWaker::new(),
@@ -144,11 +160,11 @@ impl<T> SharedState<T> {
     }
 
     pub(super) fn count(&self, size: usize) {
-        self.inbox.lock().queued_size += size as u128;
+        self.inbox.lock().count(size);
     }
 
     pub(super) fn uncount(&self, size: usize) {
-        self.inbox.lock().queued_size -= size as u128;
+        self.inbox.lock().uncount(size);
         self.shrink_waker.wake();
     }
 
@@ -265,7 +281,7 @@ impl<T> SharedState<T> {
             Some(StreamError::Closed)
         } else if self.close_requested.load(Ordering::Acquire) {
             // With nothing queued the stream is closed at once, even if its task has yet to run.
-            Some(if self.inbox.lock().queued_size == 0 {
+            Some(if self.inbox.lock().queued_chunks == 0 {
                 StreamError::Closed
             } else {
                 StreamError::Closing
@@ -284,9 +300,12 @@ impl<T> SharedState<T> {
         if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
             return None;
         }
-        let queued = self.inbox.lock().queued_size;
+        let (queued, queued_chunks) = {
+            let inbox = self.inbox.lock();
+            (inbox.queued_size, inbox.queued_chunks)
+        };
         if self.closed.load(Ordering::Acquire)
-            || (self.close_requested.load(Ordering::Acquire) && queued == 0)
+            || (self.close_requested.load(Ordering::Acquire) && queued_chunks == 0)
         {
             return Some(0);
         }
@@ -383,7 +402,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
                 // Checked again because the stream may have ended meanwhile, even from `size()`.
                 let open = !self.is_stream_unusable();
                 if open {
-                    inbox.queued_size += size as u128;
+                    inbox.count(size);
                 }
                 open
             })
