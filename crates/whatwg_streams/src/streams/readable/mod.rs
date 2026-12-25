@@ -211,7 +211,6 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         strategy: crate::platform::BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let (ctrl_tx, ctrl_rx) = unbounded();
         let queue_total_size = SharedPtr::new(AtomicUsize::new(0));
         let closed = SharedPtr::new(AtomicBool::new(false));
         let errored = SharedPtr::new(AtomicBool::new(false));
@@ -228,8 +227,8 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
             SharedPtr::clone(&errored),
             SharedPtr::clone(&stored_error),
         ));
-        let controller = ReadableStreamDefaultController::new(ctrl_tx, shared);
-        let task = ReadableStreamTask::new(source, command_rx, ctrl_rx, controller.clone());
+        let controller = ReadableStreamDefaultController::new(shared);
+        let task = ReadableStreamTask::new(source, command_rx, controller.clone());
 
         let stream = Self {
             command_tx,
