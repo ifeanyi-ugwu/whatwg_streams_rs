@@ -7,23 +7,20 @@ license = "MIT"
 publish = false
 autotests = false
 
-# The tests import from `whatwg_streams`, so the library that re-exports the `local` types has that name.
 [lib]
-name = "whatwg_streams"
 doc = false
 
 # The tests ask for the feature `send` where the two kinds of stream differ. This package does not have it.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("send"))'] }
 
-[dependencies]
-streams = { package = "whatwg_streams", path = "../whatwg_streams", default-features = false, features = ["local"] }
-
 [dev-dependencies]
 bytes = "1"
 futures = "0.3.31"
 smol = "2"
 tokio = { version = "1.44.2", features = ["full"] }
+# The tests import from `whatwg_streams`, so the package that exports the `local` types gets that name.
+whatwg_streams = { package = "whatwg_streams_local_facade", path = "../local_facade" }
 
 [[test]]
 name = "every_file_is_listed"

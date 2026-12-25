@@ -1315,6 +1315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "whatwg_streams_local_facade"
+version = "0.0.0"
+dependencies = [
+ "whatwg_streams",
+]
+
+[[package]]
 name = "whatwg_streams_local_tests"
 version = "0.0.0"
 dependencies = [
@@ -1322,7 +1329,7 @@ dependencies = [
  "futures",
  "smol",
  "tokio",
- "whatwg_streams",
+ "whatwg_streams_local_facade",
 ]
 
 [[package]]

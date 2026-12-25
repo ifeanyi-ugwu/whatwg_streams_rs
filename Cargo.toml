@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/local_facade",
     "crates/local_tests",
     "crates/whatwg_streams",
     "demos/native",

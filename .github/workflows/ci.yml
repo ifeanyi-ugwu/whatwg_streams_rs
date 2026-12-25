@@ -78,11 +78,12 @@ jobs:
         if: steps.changes.outputs.untested == 'true'
         run: cargo clippy --locked -p whatwg_streams --all-targets -- -D warnings
 
+      # The dependency of whatwg_streams_local_tests turns on `local`, here and in the tests below.
       - name: Clippy (local)
         if: steps.changes.outputs.untested == 'true'
         run: >-
-          cargo clippy --locked -p whatwg_streams -p whatwg_streams_local_tests --all-targets
-          --no-default-features --features whatwg_streams/local -- -D warnings
+          cargo clippy --locked -p whatwg_streams -p whatwg_streams_local_facade
+          -p whatwg_streams_local_tests --all-targets --no-default-features -- -D warnings
 
       - name: Clippy (both)
         if: steps.changes.outputs.untested == 'true'
@@ -100,9 +101,7 @@ jobs:
       # whatwg_streams_local_tests holds the integration tests and the README examples.
       - name: Test (local)
         if: steps.changes.outputs.untested == 'true'
-        run: >-
-          cargo test --locked -p whatwg_streams -p whatwg_streams_local_tests
-          --no-default-features --features whatwg_streams/local
+        run: cargo test --locked -p whatwg_streams -p whatwg_streams_local_tests --no-default-features
 
       - name: Check the native demos
         if: steps.changes.outputs.untested == 'true'
