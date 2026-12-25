@@ -323,7 +323,9 @@ where
                     0 => {
                         let _ = completion.send(Ok(()));
                     }
-                    writes => self.flushes.push((completion, writes)),
+                    writes => push_waiter(&mut self.flushes, (completion, writes), |(flush, _)| {
+                        flush.is_canceled()
+                    }),
                 }
             }
             StreamCommand::Close(close) => match self.shared.state() {
@@ -386,7 +388,11 @@ where
 
         self.controller.request_abort(reason.clone());
         if let Some(request) = &mut self.pending_abort {
-            request.completions.push(completion);
+            push_waiter(
+                &mut request.completions,
+                completion,
+                Completion::is_canceled,
+            );
             return;
         }
         self.pending_abort = Some(AbortRequest {
@@ -396,6 +402,17 @@ where
         });
         self.fail(StreamError::Aborted(reason));
     }
+}
+
+/// Adds a waiter to a list that is emptied only when the sink makes progress. Callers can give up
+/// on their calls and repeat them without limit until then, so the abandoned ones are dropped each
+/// time the list has doubled.
+fn push_waiter<W>(waiters: &mut Vec<W>, waiter: W, is_abandoned: impl Fn(&W) -> bool) {
+    if waiters.len() == waiters.capacity() {
+        waiters.retain(|waiter| !is_abandoned(waiter));
+        waiters.reserve(waiters.len() + 1);
+    }
+    waiters.push(waiter);
 }
 
 fn sink_call<Sink>(
@@ -408,5 +425,87 @@ fn sink_call<Sink>(
 fn settle(completions: impl IntoIterator<Item = Completion>, result: StreamResult<()>) {
     for completion in completions {
         let _ = completion.send(result.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Requests;
+    use super::*;
+    use crate::streams::CountQueuingStrategy;
+    use futures::channel::{mpsc::unbounded, oneshot};
+    use futures::future::pending;
+
+    const ABANDONED: usize = 10_000;
+
+    struct StuckSink;
+
+    impl WritableSink<u32> for StuckSink {
+        async fn start(
+            &mut self,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            pending().await
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    fn stuck_task() -> StreamTask<u32, StuckSink> {
+        let (_, command_rx) = unbounded();
+        let (ctrl_tx, ctrl_rx) = unbounded();
+        let requests = Requests::default();
+        let controller = WritableStreamDefaultController::new(ctrl_tx, requests.clone());
+        let strategy = Box::new(CountQueuingStrategy::new(1));
+        let shared = SharedPtr::new(Shared::new(strategy, requests));
+        StreamTask::new(StuckSink, shared, controller, command_rx, ctrl_rx)
+    }
+
+    /// Makes one call that is still waited for among many that are not, and returns its result.
+    fn call_repeatedly(mut call: impl FnMut(Completion)) -> oneshot::Receiver<StreamResult<()>> {
+        let (completion, waiting) = oneshot::channel();
+        call(completion);
+        for _ in 0..ABANDONED {
+            call(oneshot::channel().0);
+        }
+        waiting
+    }
+
+    #[test]
+    fn abandoned_flushes_are_let_go() {
+        let mut task = stuck_task();
+        task.queue.push_back(PendingWrite {
+            chunk: 1,
+            size: 1,
+            request: 1,
+            completion: None,
+        });
+
+        let mut waiting =
+            call_repeatedly(|completion| task.handle_command(StreamCommand::Flush { completion }));
+
+        let kept = task.flushes.len();
+        assert!(kept < 10, "{kept} of {ABANDONED} abandoned flushes kept");
+        task.count_write_for_flushes();
+        assert!(matches!(waiting.try_recv(), Ok(Some(Ok(())))));
+    }
+
+    #[test]
+    fn abandoned_aborts_are_let_go() {
+        let mut task = stuck_task();
+
+        let mut waiting = call_repeatedly(|completion| task.abort(None, completion));
+
+        let request = task.pending_abort.take().unwrap();
+        let kept = request.completions.len();
+        assert!(kept < 10, "{kept} of {ABANDONED} abandoned aborts kept");
+        settle(request.completions, Ok(()));
+        assert!(matches!(waiting.try_recv(), Ok(Some(Ok(())))));
     }
 }
