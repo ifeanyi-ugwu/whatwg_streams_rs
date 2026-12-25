@@ -4,12 +4,13 @@ use super::{
 };
 use crate::platform::MaybeSend;
 use crate::streams::shared::{AbortSignal, StreamResult};
+use crate::streams::writable::WritableHandle;
 use futures::{
     FutureExt, StreamExt,
     future::{Either, join, join3, maybe_done, poll_fn, select},
     stream::FuturesUnordered,
 };
-use std::{future::Future, pin::pin, task::Poll};
+use std::{borrow::Borrow, future::Future, pin::pin, task::Poll};
 
 /// Why a pipe stopped moving chunks.
 enum End {
@@ -41,196 +42,229 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> Drop for HeldChunk<'_, T, K> {
     }
 }
 
-impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
-    async fn pipe_to_inner(
-        &mut self,
-        destination: &mut WritableStream<T>,
-        options: Option<StreamPipeOptions>,
-    ) -> StreamResult<()> {
-        let options = options.unwrap_or_default();
-        // The read that a dropped `next()` left behind would take a chunk from the pipe.
-        self.poll_read.in_flight = None;
-        let (reader, writer) = (&self.handle, &destination.handle);
+/// Moves the chunks and then shuts both ends down.
+///
+/// The destination is a handle or a reference to one. A pipe that owns it drops it as soon as it has
+/// asked for everything it is going to ask for, or cannot write any more. A transform that is stuck
+/// on a chunk drops that call once its other side is gone too. Without that, the pipe would wait for
+/// the call, and the call for the pipe.
+async fn pipe<T, K, D>(
+    source: &ReadableHandle<T, K>,
+    destination: D,
+    options: StreamPipeOptions,
+) -> StreamResult<()>
+where
+    T: MaybeSend + 'static,
+    K: StreamTypeMarker,
+    D: Borrow<WritableHandle<T>>,
+{
+    let writer: &WritableHandle<T> = destination.borrow();
+    let mut writes = FuturesUnordered::new();
+    let transfer = async {
+        // Keeps its result, because the loop comes back to it after a chunk is written.
+        let mut source_closed = pin!(maybe_done(source.closed()));
+        let mut destination_closing = pin!(writer.closing().fuse());
+        let mut left_over = HeldChunk {
+            source,
+            chunk: None,
+        };
+        loop {
+            // A write fails only if the destination has failed or is closing, and that is
+            // checked next.
+            while let Some(Some(_)) = writes.next().now_or_never() {}
 
-        let mut writes = FuturesUnordered::new();
-        let transfer = async {
-            // Keeps its result, because the loop comes back to it after a chunk is written.
-            let mut source_closed = pin!(maybe_done(reader.closed()));
-            let mut destination_closing = pin!(writer.closing().fuse());
-            let mut left_over = HeldChunk {
-                source: reader,
-                chunk: None,
+            // A destination may never have room, so both ends are watched while waiting for
+            // it. The order of the checks decides which end is reported when both are over.
+            let holds_chunk = left_over.chunk.is_some();
+            let mut ready = pin!(writer.ready());
+            let end = poll_fn(|cx| {
+                let _ = source_closed.as_mut().poll(cx);
+                let closed = source_closed.as_mut().output_mut();
+                if let Some(Err(err)) = closed {
+                    return Poll::Ready(Some(End::SourceErrored(err.clone())));
+                }
+                if let Poll::Ready(closing) = destination_closing.as_mut().poll(cx) {
+                    return Poll::Ready(Some(End::of_destination(closing)));
+                }
+                if closed.is_some() && !holds_chunk {
+                    return Poll::Ready(Some(End::SourceClosed));
+                }
+                ready
+                    .as_mut()
+                    .poll(cx)
+                    .map(|ready| ready.err().map(End::DestinationErrored))
+            })
+            .await;
+            match end {
+                None => {}
+                // A closed source can still hold a chunk that an abandoned read gave back.
+                // Such a chunk waits here for room like any other.
+                Some(End::SourceClosed) => match source.read().await {
+                    Ok(Some(chunk)) => {
+                        left_over.chunk = Some(chunk);
+                        continue;
+                    }
+                    Ok(None) => return End::SourceClosed,
+                    Err(err) => return End::SourceErrored(err),
+                },
+                Some(end) => return end,
+            }
+
+            let chunk = match left_over.chunk.take() {
+                Some(chunk) => chunk,
+                None => {
+                    let mut read = pin!(source.read());
+                    let read = poll_fn(|cx| {
+                        let _ = source_closed.as_mut().poll(cx);
+                        let source_failed =
+                            matches!(source_closed.as_mut().output_mut(), Some(Err(_)));
+                        // Once the source has failed, the read settles by itself: with that
+                        // error, or with a chunk it was given earlier, which is still written.
+                        let closing = destination_closing.as_mut().poll(cx);
+                        if let (false, Poll::Ready(closing)) = (source_failed, closing) {
+                            return Poll::Ready(Err(End::of_destination(closing)));
+                        }
+                        read.as_mut().poll(cx).map(Ok)
+                    })
+                    .await;
+                    match read {
+                        Err(end) => return end,
+                        Ok(Ok(Some(chunk))) => chunk,
+                        Ok(Ok(None)) => return End::SourceClosed,
+                        Ok(Err(err)) => return End::SourceErrored(err),
+                    }
+                }
             };
-            loop {
-                // A write fails only if the destination has failed or is closing, and that is
-                // checked next.
-                while let Some(Some(_)) = writes.next().now_or_never() {}
-
-                // A destination may never have room, so both ends are watched while waiting for
-                // it. The order of the checks decides which end is reported when both are over.
-                let holds_chunk = left_over.chunk.is_some();
-                let mut ready = pin!(writer.ready());
-                let end = poll_fn(|cx| {
-                    let _ = source_closed.as_mut().poll(cx);
-                    let closed = source_closed.as_mut().output_mut();
-                    if let Some(Err(err)) = closed {
-                        return Poll::Ready(Some(End::SourceErrored(err.clone())));
-                    }
-                    if let Poll::Ready(closing) = destination_closing.as_mut().poll(cx) {
-                        return Poll::Ready(Some(End::of_destination(closing)));
-                    }
-                    if closed.is_some() && !holds_chunk {
-                        return Poll::Ready(Some(End::SourceClosed));
-                    }
-                    ready
-                        .as_mut()
-                        .poll(cx)
-                        .map(|ready| ready.err().map(End::DestinationErrored))
-                })
-                .await;
-                match end {
-                    None => {}
-                    // A closed source can still hold a chunk that an abandoned read gave back.
-                    // Such a chunk waits here for room like any other.
-                    Some(End::SourceClosed) => match reader.read().await {
-                        Ok(Some(chunk)) => {
-                            left_over.chunk = Some(chunk);
-                            continue;
-                        }
-                        Ok(None) => return End::SourceClosed,
-                        Err(err) => return End::SourceErrored(err),
-                    },
-                    Some(end) => return end,
-                }
-
-                let chunk = match left_over.chunk.take() {
-                    Some(chunk) => chunk,
-                    None => {
-                        let mut read = pin!(reader.read());
-                        let read = poll_fn(|cx| {
-                            let _ = source_closed.as_mut().poll(cx);
-                            let source_failed =
-                                matches!(source_closed.as_mut().output_mut(), Some(Err(_)));
-                            // Once the source has failed, the read settles by itself: with that
-                            // error, or with a chunk it was given earlier, which is still written.
-                            let closing = destination_closing.as_mut().poll(cx);
-                            if let (false, Poll::Ready(closing)) = (source_failed, closing) {
-                                return Poll::Ready(Err(End::of_destination(closing)));
-                            }
-                            read.as_mut().poll(cx).map(Ok)
-                        })
-                        .await;
-                        match read {
-                            Err(end) => return end,
-                            Ok(Ok(Some(chunk))) => chunk,
-                            Ok(Ok(None)) => return End::SourceClosed,
-                            Ok(Err(err)) => return End::SourceErrored(err),
-                        }
-                    }
-                };
-                // Not awaited yet: the spec fills the destination's queue ahead of the sink.
-                match writer.write(chunk) {
-                    Ok(write) => writes.push(write),
-                    // The destination has failed or is closing, and that is checked next.
-                    Err(refused) => reader.unread(refused.chunk),
-                }
-            }
-        };
-
-        let end = match &options.signal {
-            // The signal is polled first, so one that has already fired stops the pipe before it
-            // does any work. From here on it is not watched: a shutdown that has started runs to
-            // its end.
-            Some(signal) => match select(pin!(signal.aborted_future()), pin!(transfer)).await {
-                Either::Left(_) => End::Signalled(signal.reason()),
-                // It fired after it was polled here, and whatever ended the transfer in the same
-                // poll may have been a reaction to it.
-                Either::Right(_) if signal.aborted() => End::Signalled(signal.reason()),
-                Either::Right((end, _)) => end,
-            },
-            None => transfer.await,
-        };
-
-        let has_writes = !writes.is_empty();
-        let writes_settled = async {
-            let mut outcome = Ok(());
-            while let Some(result) = writes.next().await {
-                outcome = outcome.and(result);
-            }
-            outcome
-        };
-        let cancel_source = |reason| async {
-            if options.prevent_cancel {
-                return Ok(());
-            }
-            reader.cancel(reason).await
-        };
-        let abort_destination = |reason| async {
-            if options.prevent_abort {
-                return Ok(());
-            }
-            writer.abort(reason).await
-        };
-
-        // Each arm is the spec's "shutdown with an action": if the action fails, that failure is
-        // what the pipe reports.
-        match end {
-            End::SourceClosed => {
-                let written = writes_settled.await;
-                if options.prevent_close {
-                    return written;
-                }
-                writer.close().await
-            }
-            End::SourceErrored(err) => {
-                let _ = writes_settled.await;
-                abort_destination(Some(err.clone())).await?;
-                Err(err)
-            }
-            End::DestinationClosed => {
-                let cancel = cancel_source(Some(StreamError::Closed));
-                join(cancel, writes_settled).await.0?;
-                Err(StreamError::Closed)
-            }
-            End::DestinationErrored(err) => {
-                let cancel = cancel_source(Some(err.clone()));
-                join(cancel, writes_settled).await.0?;
-                Err(err)
-            }
-            End::Signalled(reason) => {
-                // The signal acts only on an end that is still open. One that failed first, even
-                // while the request was on its way to it, has nothing to add to the result.
-                let aborted_with = reason.clone().unwrap_or(StreamError::Aborted);
-                let abort = async {
-                    if let Some(Err(_)) = writer.closing().now_or_never() {
-                        // The pipe still waits for its writes, and one of them may end only on the
-                        // sink's abort signal. The first poll sends the abort.
-                        if has_writes {
-                            let _ = abort_destination(reason.clone()).now_or_never();
-                        }
-                        return Ok(());
-                    }
-                    let result = abort_destination(reason.clone()).await;
-                    match writer.closing().now_or_never() {
-                        Some(Err(err)) if err != aborted_with => Ok(()),
-                        _ => result,
-                    }
-                };
-                let cancel = async {
-                    let result = cancel_source(reason.clone()).await;
-                    // A cancel that got there first has closed the source, whatever it returned.
-                    match reader.closed().now_or_never() {
-                        Some(Err(_)) => Ok(()),
-                        _ => result,
-                    }
-                };
-                let (aborted, cancelled, _) = join3(abort, cancel, writes_settled).await;
-                aborted.and(cancelled)?;
-                Err(aborted_with)
+            // Not awaited yet: the spec fills the destination's queue ahead of the sink.
+            match writer.write(chunk) {
+                Ok(write) => writes.push(write),
+                // The destination has failed or is closing, and that is checked next.
+                Err(refused) => source.unread(refused.chunk),
             }
         }
-    }
+    };
 
+    let end = match &options.signal {
+        // The signal is polled first, so one that has already fired stops the pipe before it
+        // does any work. From here on it is not watched: a shutdown that has started runs to
+        // its end.
+        Some(signal) => match select(pin!(signal.aborted_future()), pin!(transfer)).await {
+            Either::Left(_) => End::Signalled(signal.reason()),
+            // It fired after it was polled here, and whatever ended the transfer in the same
+            // poll may have been a reaction to it.
+            Either::Right(_) if signal.aborted() => End::Signalled(signal.reason()),
+            Either::Right((end, _)) => end,
+        },
+        None => transfer.await,
+    };
+
+    let observer = writer.observe();
+    let has_writes = !writes.is_empty();
+    let writes_settled = async {
+        let mut outcome = Ok(());
+        while let Some(result) = writes.next().await {
+            outcome = outcome.and(result);
+        }
+        outcome
+    };
+    let cancel_source = |reason| async {
+        if options.prevent_cancel {
+            return Ok(());
+        }
+        source.cancel(reason).await
+    };
+
+    // Each arm is the spec's "shutdown with an action": if the action fails, that failure is
+    // what the pipe reports.
+    match end {
+        End::SourceClosed => {
+            let failed = pin!(observer.failed());
+            match select(pin!(writes_settled), failed).await {
+                Either::Left((written, _)) if options.prevent_close => written,
+                Either::Left(_) => {
+                    let closed = writer.start_close();
+                    drop(destination);
+                    closed?.await
+                }
+                Either::Right((error, writes_settled)) => {
+                    drop(destination);
+                    let written = writes_settled.await;
+                    if options.prevent_close {
+                        return written;
+                    }
+                    Err(error)
+                }
+            }
+        }
+        End::SourceErrored(err) => {
+            let failed = pin!(observer.failed());
+            match select(pin!(writes_settled), failed).await {
+                Either::Left(_) if options.prevent_abort => {}
+                Either::Left(_) => {
+                    let aborted = writer.start_abort(Some(err.clone()));
+                    drop(destination);
+                    aborted?.await?;
+                }
+                // By the time these writes settle the destination has finished failing, and an abort
+                // would do nothing.
+                Either::Right((_, writes_settled)) => {
+                    drop(destination);
+                    let _ = writes_settled.await;
+                }
+            }
+            Err(err)
+        }
+        End::DestinationClosed => {
+            drop(destination);
+            let cancel = cancel_source(Some(StreamError::Closed));
+            join(cancel, writes_settled).await.0?;
+            Err(StreamError::Closed)
+        }
+        End::DestinationErrored(err) => {
+            drop(destination);
+            let cancel = cancel_source(Some(err.clone()));
+            join(cancel, writes_settled).await.0?;
+            Err(err)
+        }
+        End::Signalled(reason) => {
+            // The signal acts only on an end that is still open. One that failed first, even
+            // while the request was on its way to it, has nothing to add to the result.
+            let aborted_with = reason.clone().unwrap_or(StreamError::Aborted);
+            let failed_first = observer.failure().is_some();
+            // The pipe still waits for its writes, and one of them may end only on the sink's
+            // abort signal.
+            let abort = (!options.prevent_abort && (!failed_first || has_writes))
+                .then(|| writer.start_abort(reason.clone()));
+            drop(destination);
+            let abort = async {
+                let Some(aborted) = abort.filter(|_| !failed_first) else {
+                    return Ok(());
+                };
+                let result = match aborted {
+                    Ok(aborted) => aborted.await,
+                    Err(err) => Err(err),
+                };
+                match observer.failure() {
+                    Some(err) if err != aborted_with => Ok(()),
+                    _ => result,
+                }
+            };
+            let cancel = async {
+                let result = cancel_source(reason.clone()).await;
+                // A cancel that got there first has closed the source, whatever it returned.
+                match source.closed().now_or_never() {
+                    Some(Err(_)) => Ok(()),
+                    _ => result,
+                }
+            };
+            let (aborted, cancelled, _) = join3(abort, cancel, writes_settled).await;
+            aborted.and(cancelled)?;
+            Err(aborted_with)
+        }
+    }
+}
+
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// Moves every chunk into `destination`, then closes it.
     ///
     /// If the source fails, the destination is aborted with the source's error. If the destination
@@ -241,6 +275,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// The pipe returns only when the destination has settled every chunk it was given. With
     /// `prevent_close`, a chunk that could not be written is still reported as an error.
+    ///
+    /// It therefore waits for a sink that never finishes a chunk, or for a transform that never does.
+    /// Dropping the other side of that transform does not help, because `destination` is still there.
+    /// Drop the pipe and the destination, or use [`pipe_through`](Self::pipe_through), which
+    /// [lets go](TransformStream#dropping-one-side) of the transform by itself.
     ///
     /// # Using the ends afterwards
     ///
@@ -310,7 +349,14 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
         destination: &mut WritableStream<T>,
         options: Option<StreamPipeOptions>,
     ) -> StreamResult<()> {
-        self.pipe_to_inner(destination, options).await
+        // The read that a dropped `next()` left behind would take a chunk from the pipe.
+        self.poll_read.in_flight = None;
+        pipe(
+            &self.handle,
+            &destination.handle,
+            options.unwrap_or_default(),
+        )
+        .await
     }
 }
 
@@ -344,14 +390,11 @@ where
     }
 
     /// Prepare without spawning: returns the readable and the unspawned pipe future
-    pub fn prepare(mut self) -> (ReadableStream<O>, impl Future<Output = StreamResult<()>>) {
-        let (readable, mut writable) = self.transform.split();
-
-        let pipe_future = async move {
-            self.source_stream
-                .pipe_to(&mut writable, self.options)
-                .await
-        };
+    pub fn prepare(self) -> (ReadableStream<O>, impl Future<Output = StreamResult<()>>) {
+        let (readable, writable) = self.transform.split();
+        let (source, destination) = (self.source_stream.into_handle(), writable.handle);
+        let options = self.options.unwrap_or_default();
+        let pipe_future = async move { pipe(&source, destination, options).await };
 
         (readable, pipe_future)
     }

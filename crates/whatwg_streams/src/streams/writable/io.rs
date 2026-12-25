@@ -62,7 +62,7 @@ impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
         }
         let mut result = match self.as_mut().project().close_receiver.take() {
             Some(result) => result,
-            None => self.handle.start_close()?,
+            None => self.handle.request_close()?,
         };
         let closed = poll_completion(&mut result, cx);
         if closed.is_pending() {

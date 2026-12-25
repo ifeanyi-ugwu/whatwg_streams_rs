@@ -64,7 +64,10 @@ enum TransformCommand<I> {
 /// [`transform`](Transformer::transform) in progress, and then the transformer. A
 /// [`flush`](Transformer::flush) or [`cancel`](Transformer::cancel) in progress runs to its end
 /// first, and so does the `cancel` of an `abort()` requested before the readable side was dropped.
-/// A `pipe_through` holds the writable side until it ends, so the pipe has to end or be dropped too.
+///
+/// A `pipe_through` lets go of the writable side once it has no more use for it. Dropping its output
+/// is therefore enough to end it, even if the transformer never finishes a chunk. A `pipe_to` into the
+/// writable side has only borrowed it, and has to be dropped along with it.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O>,
     writable: WritableStream<I>,

@@ -180,18 +180,19 @@ fn writer_desired_size_goes_negative() {
     });
 }
 
+/// Lets every task that can make progress do so, on the single thread `run` provides.
+async fn settle() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
 mod held_chunk {
     use super::*;
     use futures::poll;
     #[cfg(feature = "send")]
     use whatwg_streams::QueuingStrategy;
     use whatwg_streams::{ReadableByteSource, ReadableByteStreamController};
-
-    async fn settle() {
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
-    }
 
     impl ReadableByteSource for Once {
         async fn pull(
@@ -374,5 +375,126 @@ mod held_chunk {
             .unwrap_err();
         assert_eq!(error.to_string(), "disk full");
         assert_eq!(read_all(source).await, [1, 2]);
+    }
+}
+
+mod stuck_transform {
+    use super::*;
+    use futures::poll;
+    use whatwg_streams::AbortController;
+
+    /// Never finishes a chunk. The pointer tells whether it is still there.
+    struct Stuck(#[allow(dead_code)] Arc<()>);
+
+    impl Transformer<u32, u32> for Stuck {
+        async fn transform(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    fn stuck() -> (Arc<()>, TransformStream<u32, u32>) {
+        let alive = Arc::new(());
+        let transform = TransformStream::builder(Stuck(alive.clone()))
+            .readable_strategy(CountQueuingStrategy::new(1))
+            .spawn(spawn);
+        (alive, transform)
+    }
+
+    /// Gives one chunk, and then does what `then` does.
+    struct OneThen<F>(bool, F);
+
+    impl<F> ReadableSource<u32> for OneThen<F>
+    where
+        F: Fn(&ReadableStreamDefaultController<u32>) -> StreamResult<()> + Send + 'static,
+    {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            if !std::mem::replace(&mut self.0, true) {
+                return controller.enqueue(1);
+            }
+            (self.1)(controller)
+        }
+    }
+
+    /// Drops the output of a `pipe_through` while its transform is stuck, and returns what the pipe
+    /// returned. The source does what `then` does after its first chunk.
+    async fn drop_output(
+        then: impl Fn(&ReadableStreamDefaultController<u32>) -> StreamResult<()> + Send + 'static,
+        signal_first: bool,
+    ) -> StreamResult<()> {
+        let (alive, transform) = stuck();
+        let controller = AbortController::new();
+        let options = StreamPipeOptions {
+            signal: Some(controller.signal()),
+            ..Default::default()
+        };
+        let (output, pipe) = ReadableStream::builder(OneThen(false, then))
+            .spawn(spawn)
+            .pipe_through(transform, Some(options))
+            .prepare();
+        let pipe = spawn(pipe);
+        settle().await;
+        if signal_first {
+            controller.abort(Some("enough".into()));
+            settle().await;
+        }
+        assert!(!pipe.is_finished());
+
+        drop(output);
+        let result = timeout(pipe).await.unwrap();
+        settle().await;
+        assert_eq!(Arc::strong_count(&alive), 1, "the transformer is dropped");
+        result
+    }
+
+    #[test]
+    fn dropped_output_ends_a_pipe_with_a_stuck_transform() {
+        run(|| async {
+            let message = |result: StreamResult<()>| result.unwrap_err().to_string();
+
+            let open = drop_output(|_| Ok(()), false).await;
+            assert_eq!(open, Err(StreamError::Canceled));
+
+            let closed = drop_output(|controller| controller.close(), false).await;
+            assert_eq!(closed, Err(StreamError::Canceled));
+
+            let failed = drop_output(|controller| controller.error("no disk".into()), false);
+            assert_eq!(message(failed.await), "no disk");
+
+            let signalled = drop_output(|_| Ok(()), true).await;
+            assert_eq!(message(signalled), "enough");
+        });
+    }
+
+    /// The caller of `pipe_to` holds the destination, so the transform is still in use.
+    #[test]
+    fn a_plain_pipe_waits_for_a_stuck_transform() {
+        run(|| async {
+            let (alive, transform) = stuck();
+            let (output, mut destination) = transform.split();
+            let mut source = ReadableStream::from_vec(vec![1]).spawn(spawn);
+            let mut pipe = Box::pin(source.pipe_to(&mut destination, None));
+            for _ in 0..4 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            drop(output);
+            for _ in 0..4 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            assert_eq!(Arc::strong_count(&alive), 2);
+
+            drop(pipe);
+            drop(destination);
+            settle().await;
+            assert_eq!(Arc::strong_count(&alive), 1);
+        });
     }
 }

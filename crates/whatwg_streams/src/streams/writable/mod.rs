@@ -283,6 +283,10 @@ enum StreamCommand<T> {
     Close(PendingClose),
 }
 
+async fn settled(result: oneshot::Receiver<StreamResult<()>>) -> StreamResult<()> {
+    result.await.unwrap_or(Err(StreamError::TaskDropped))
+}
+
 /// A chunk that the stream did not take, and why.
 pub(crate) struct Refused<T> {
     pub(crate) chunk: T,
@@ -306,18 +310,33 @@ pub(crate) struct WritableHandle<T> {
 }
 
 impl<T> WritableHandle<T> {
-    pub(crate) async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
+    async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.start_abort(reason)?.await
+    }
+
+    async fn close(&self) -> StreamResult<()> {
+        self.start_close()?.await
+    }
+
+    /// Requests the abort before it returns. The future waits for the outcome, and does not count as
+    /// a handle.
+    pub(crate) fn start_abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
         let (completion, result) = oneshot::channel();
         self.controller.send_abort(reason, completion)?;
-        result.await.unwrap_or(Err(StreamError::TaskDropped))
+        Ok(settled(result))
     }
 
-    pub(crate) async fn close(&self) -> StreamResult<()> {
-        let result = self.start_close()?;
-        result.await.unwrap_or(Err(StreamError::TaskDropped))
+    /// Requests the close as [`start_abort`](Self::start_abort) does the abort.
+    pub(crate) fn start_close(
+        &self,
+    ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
+        Ok(settled(self.request_close()?))
     }
 
-    fn start_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
+    fn request_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
         let request = self.shared.start_closing()?;
         let (completion, result) = oneshot::channel();
         self.send_command(StreamCommand::Close(PendingClose {
@@ -334,7 +353,7 @@ impl<T> WritableHandle<T> {
     ) -> Result<impl Future<Output = StreamResult<()>> + use<T>, Refused<T>> {
         let (completion, result) = oneshot::channel();
         self.submit_write(chunk, Some(completion))?;
-        Ok(async move { result.await.unwrap_or(Err(StreamError::TaskDropped)) })
+        Ok(settled(result))
     }
 
     /// Hands a chunk to the task, however full the queue is.
@@ -391,6 +410,31 @@ impl<T> WritableHandle<T> {
                 }
             })
         })
+    }
+
+    pub(crate) fn observe(&self) -> WritableObserver<T> {
+        WritableObserver {
+            shared: SharedPtr::clone(&self.shared),
+        }
+    }
+}
+
+/// Tells a pipe what becomes of its destination after the pipe has given up its handle. It does not
+/// count as a handle itself.
+pub(crate) struct WritableObserver<T> {
+    shared: SharedPtr<Shared<T>>,
+}
+
+impl<T> WritableObserver<T> {
+    /// The error that ended the stream, even if the sink is still running.
+    pub(crate) fn failure(&self) -> Option<StreamError> {
+        self.shared.state().error().cloned()
+    }
+
+    /// Resolves with the [`failure`](Self::failure), and stays pending if there never is one.
+    pub(crate) async fn failed(&self) -> StreamError {
+        let waiter = self.shared.ready_wakers.slot();
+        poll_fn(|cx| waiter.poll_until(cx, || self.failure())).await
     }
 }
 
