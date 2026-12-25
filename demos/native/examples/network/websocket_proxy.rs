@@ -42,24 +42,26 @@ where
         + 'static,
 {
     async fn pull(&mut self, controller: &mut ReadableByteStreamController) -> StreamResult<()> {
-        match self.ws_stream.next().await {
-            // The whole frame transfers into the queue; a BYOB consumer drains it
-            // across reads.
-            Some(Ok(Message::Binary(data))) => {
-                let bytes: Vec<u8> = data.into();
-                controller.enqueue(bytes)?;
+        // A pull that enqueues nothing is not repeated for the read that is waiting, so frames without
+        // bytes for the reader are skipped here.
+        loop {
+            match self.ws_stream.next().await {
+                // The whole frame transfers into the queue; a BYOB consumer drains it
+                // across reads.
+                Some(Ok(Message::Binary(data))) if !data.is_empty() => {
+                    let bytes: Vec<u8> = data.into();
+                    return controller.enqueue(bytes);
+                }
+                Some(Ok(Message::Close(_))) | None => return controller.close(),
+                // A peer hanging up without a close handshake is a normal end-of-stream here.
+                Some(Err(e)) if e.to_string().contains("Connection reset without closing") => {
+                    return controller.close();
+                }
+                Some(Err(e)) => return Err(format!("WebSocket read error: {e}").into()),
+                // Text, ping, pong and empty binary frames.
+                Some(Ok(_)) => {}
             }
-            Some(Ok(Message::Close(_))) | None => {
-                controller.close()?;
-            }
-            // A peer hanging up without a close handshake is a normal end-of-stream here.
-            Some(Err(e)) if e.to_string().contains("Connection reset without closing") => {
-                controller.close()?;
-            }
-            Some(Err(e)) => return Err(format!("WebSocket read error: {e}").into()),
-            Some(Ok(_)) => {} // text / ping / pong — ignored in this binary proxy
         }
-        Ok(())
     }
 }
 

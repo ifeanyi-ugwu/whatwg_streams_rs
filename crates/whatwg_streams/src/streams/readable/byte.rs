@@ -73,11 +73,14 @@ impl ReadableByteStreamController {
         self.byte_state.close()
     }
 
-    /// Adds bytes to the stream, for a waiting read or for the queue. An empty chunk is ignored.
+    /// Adds bytes to the stream, for a waiting read or for the queue.
     ///
     /// `Bytes`, `Vec<u8>` and `&'static [u8]` move in without a copy. Fails once the stream is
     /// closing, closed or errored. Dropping the stream, or the reader it became, closes it too, which
     /// is how a source that pushes from outside `pull()` finds out that nobody is left to read.
+    ///
+    /// An empty chunk fails with [`StreamError::InvalidArgument`] and changes nothing. After reading
+    /// 0 bytes from a file or a socket, call [`close`](Self::close).
     pub fn enqueue(&self, chunk: impl Into<Bytes>) -> StreamResult<()> {
         self.byte_state.enqueue(chunk.into())
     }

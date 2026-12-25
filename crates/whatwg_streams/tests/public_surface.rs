@@ -281,8 +281,8 @@ fn error_and_terminate_return_nothing() {
 
 mod bytes {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
     use whatwg_streams::{BackpressureMode, BytesMut, ReadableByteSource};
 
     /// Enqueues three bytes for each pull.
@@ -325,6 +325,39 @@ mod bytes {
                 assert_eq!(&buffer[..n], if closed { "" } else { "abc" }.as_bytes());
                 assert_eq!(timeout(reader.read(&mut [])).await, Ok(0));
             }
+        });
+    }
+
+    /// Passes on what a file or a socket gave it, which is nothing at the end.
+    #[derive(Clone, Default)]
+    struct ForgetsToClose {
+        enqueued: Arc<Mutex<Option<StreamResult<()>>>>,
+    }
+
+    impl ReadableByteSource for ForgetsToClose {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            let enqueued = controller.enqueue(Vec::new());
+            *self.enqueued.lock().unwrap() = Some(enqueued.clone());
+            enqueued
+        }
+    }
+
+    #[test]
+    fn empty_enqueue_is_an_error() {
+        run(|| async {
+            let source = ForgetsToClose::default();
+            let stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
+
+            let read = timeout(stream.get_reader().read()).await;
+
+            assert!(
+                matches!(read, Err(StreamError::InvalidArgument(_))),
+                "{read:?}"
+            );
+            assert_eq!(source.enqueued.lock().unwrap().take(), Some(read.map(drop)));
         });
     }
 
