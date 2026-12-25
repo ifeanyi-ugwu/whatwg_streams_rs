@@ -8,17 +8,19 @@ use futures::poll;
 use std::{
     fmt::Debug,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     task::Poll,
 };
 use support::{run, spawn, timeout};
-use tokio::task::yield_now;
+use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    BackpressureMode, ByteStream, CountQueuingStrategy, DefaultStream, Locked, ReadableByteSource,
-    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
-    ReadableStreamDefaultReader, StreamResult, StreamTypeMarker, streams::readable::TeeSource,
+    AbortController, AbortSignal, BackpressureMode, ByteStream, CountQueuingStrategy,
+    DefaultStream, Locked, ReadableByteSource, ReadableByteStreamController, ReadableSource,
+    ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError,
+    StreamPipeOptions, StreamResult, StreamTypeMarker, WritableSink, WritableStream,
+    WritableStreamDefaultController, streams::readable::TeeSource,
 };
 
 /// Lets every task that can make progress do so, on the single thread `run` provides.
@@ -275,6 +277,161 @@ fn chunks_left_in_a_closed_source_still_wait_for_room() {
     });
 }
 
+struct Accepting;
+
+impl<T: Send + 'static> WritableSink<T> for Accepting {
+    async fn write(
+        &mut self,
+        _chunk: T,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
+}
+
+/// Never produces a chunk, and fails when the signal fires.
+struct FailsOnSignal(AbortSignal);
+
+impl ReadableSource<u32> for FailsOnSignal {
+    async fn pull(
+        &mut self,
+        _controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        self.0.aborted_future().await;
+        Err("request failed".into())
+    }
+}
+
+impl ReadableByteSource for FailsOnSignal {
+    async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
+        self.0.aborted_future().await;
+        Err("request failed".into())
+    }
+}
+
+/// Its write goes on until it is let through. The test fails the stream through the controller it
+/// captures.
+#[derive(Clone, Default)]
+struct Writing {
+    finish: Arc<Notify>,
+    controller: Arc<Mutex<Option<WritableStreamDefaultController>>>,
+}
+
+impl Writing {
+    fn controller(&self) -> WritableStreamDefaultController {
+        let controller = self.controller.lock().unwrap().clone();
+        controller.expect("the write has started")
+    }
+}
+
+impl WritableSink<u32> for Writing {
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        *self.controller.lock().unwrap() = Some(controller.clone());
+        self.finish.notified().await;
+        Ok(())
+    }
+}
+
+fn with_signal(controller: &AbortController) -> Option<StreamPipeOptions> {
+    Some(StreamPipeOptions {
+        signal: Some(controller.signal()),
+        ..Default::default()
+    })
+}
+
+fn stopped() -> StreamResult<()> {
+    Err(StreamError::Aborted(Some("stop".into())))
+}
+
+#[test]
+fn a_fired_signal_outranks_a_source_that_has_failed() {
+    run(|| async {
+        let controller = AbortController::new();
+        controller.abort(Some("stop".into()));
+        let source = ReadableStream::builder(FailsOnSignal(controller.signal())).spawn(spawn);
+        settle().await;
+        let dest = WritableStream::builder(Accepting).spawn(spawn);
+        let pipe = source.pipe_to(&dest, with_signal(&controller));
+        assert_eq!(timeout(pipe).await, stopped());
+
+        let source = ReadableStream::builder_bytes(FailsOnSignal(controller.signal())).spawn(spawn);
+        let (_locked, reader) = source.get_reader().unwrap();
+        // A byte stream does not pull before it is read.
+        assert!(timeout(reader.read()).await.is_err());
+        let dest = WritableStream::builder(Accepting).spawn(spawn);
+        let pipe = reader
+            .release_lock()
+            .pipe_to(&dest, with_signal(&controller));
+        assert_eq!(timeout(pipe).await, stopped());
+    });
+}
+
+#[test]
+fn a_fired_signal_outranks_a_source_that_fails_on_it() {
+    run(|| async {
+        let controller = AbortController::new();
+        let source = ReadableStream::builder(FailsOnSignal(controller.signal())).spawn(spawn);
+        let dest = WritableStream::builder(Accepting).spawn(spawn);
+        let stop = async {
+            settle().await;
+            controller.abort(Some("stop".into()));
+        };
+        let pipe = source.pipe_to(&dest, with_signal(&controller));
+        let (result, ()) = timeout(async { futures::join!(pipe, stop) }).await;
+        assert_eq!(result, stopped());
+    });
+}
+
+// The write in the sink is still running, so the destination has not finished failing.
+#[test]
+fn a_fired_signal_leaves_a_failing_destination_alone() {
+    run(|| async {
+        let sink = Writing::default();
+        let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+        let (_locked, writer) = dest.get_writer().unwrap();
+        writer.enqueue(1).unwrap();
+        settle().await;
+        sink.controller().error("disk full".into());
+        settle().await;
+        writer.release_lock().unwrap();
+
+        let controller = AbortController::new();
+        controller.abort(Some("stop".into()));
+        let source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+        let pipe = source.pipe_to(&dest, with_signal(&controller));
+        assert_eq!(timeout(pipe).await, stopped());
+        assert!(!sink.controller().is_aborted());
+        sink.finish.notify_one();
+    });
+}
+
+#[test]
+fn a_fired_signal_outranks_a_destination_error_ahead_of_its_abort() {
+    run(|| async {
+        let sink = Writing::default();
+        let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+        let controller = AbortController::new();
+        let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
+        let mut pipe = Box::pin(source.pipe_to(&dest, with_signal(&controller)));
+        for _ in 0..4 {
+            assert!(poll!(&mut pipe).is_pending());
+            settle().await;
+        }
+
+        // The destination's task takes the error only after the pipe has asked for the abort.
+        sink.controller().error("disk full".into());
+        controller.abort(Some("stop".into()));
+        assert!(poll!(&mut pipe).is_pending());
+        settle().await;
+        sink.finish.notify_one();
+        assert_eq!(timeout(pipe).await, stopped());
+    });
+}
+
 /// Interleavings that one thread cannot produce.
 #[cfg(feature = "send")]
 mod on_several_threads {
@@ -307,6 +464,22 @@ mod on_several_threads {
             // The slow branch takes this one chunk and no more.
             assert_eq!(timeout(slow.read()).await, Ok(Some(1)), "{round}");
             assert_eq!(read.await.unwrap(), Ok(Some(limit + 1)), "{round}");
+        }
+    }
+
+    // Whether the failure or the cancel reaches the source first differs from round to round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fired_signal_outranks_a_source_that_fails_on_it() {
+        for round in 0..ROUNDS * 4 {
+            let controller = AbortController::new();
+            let options = with_signal(&controller);
+            let source =
+                ReadableStream::builder(FailsOnSignal(controller.signal())).spawn(tokio::spawn);
+            let dest = WritableStream::builder(Accepting).spawn(tokio::spawn);
+            let pipe = tokio::spawn(async move { source.pipe_to(&dest, options).await });
+            yield_now().await;
+            controller.abort(Some("stop".into()));
+            assert_eq!(timeout(pipe).await.unwrap(), stopped(), "{round}");
         }
     }
 }

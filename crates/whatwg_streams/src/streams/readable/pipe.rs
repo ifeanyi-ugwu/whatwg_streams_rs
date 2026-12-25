@@ -179,11 +179,30 @@ where
                 Err(err)
             }
             End::Signalled(reason) => {
-                let abort = abort_destination(reason.clone());
-                let cancel = cancel_source(reason.clone());
+                // The signal acts only on an end that is still open. One that failed first, even
+                // while the request was on its way to it, has nothing to add to the result.
+                let aborted_with = StreamError::Aborted(reason.clone());
+                let abort = async {
+                    if let Some(Err(_)) = writer.closing().now_or_never() {
+                        return Ok(());
+                    }
+                    let result = abort_destination(reason.clone()).await;
+                    match writer.closing().now_or_never() {
+                        Some(Err(err)) if err != aborted_with => Ok(()),
+                        _ => result,
+                    }
+                };
+                let cancel = async {
+                    let result = cancel_source(reason.clone()).await;
+                    // A cancel that got there first has closed the source, whatever it returned.
+                    match reader.closed().now_or_never() {
+                        Some(Err(_)) => Ok(()),
+                        _ => result,
+                    }
+                };
                 let (aborted, cancelled, _) = join3(abort, cancel, writes_settled).await;
                 aborted.and(cancelled)?;
-                Err(StreamError::Aborted(reason))
+                Err(aborted_with)
             }
         }
     }
@@ -306,7 +325,9 @@ pub struct StreamPipeOptions {
     pub prevent_abort: bool,
     pub prevent_cancel: bool,
     /// Stops the pipe: the source is cancelled and the destination aborted, both with the signal's
-    /// reason, and chunks still queued in the destination are rejected. Ignored once the pipe has
-    /// begun to shut down because one of its ends closed or failed.
+    /// reason, and chunks still queued in the destination are rejected. The pipe then returns
+    /// [`StreamError::Aborted`], even if an end has failed by the time it sees the signal, or the
+    /// error of a `cancel()` or `abort()` that failed. Ignored once the pipe has begun to shut down
+    /// because one of its ends closed or failed.
     pub signal: Option<AbortSignal>,
 }
