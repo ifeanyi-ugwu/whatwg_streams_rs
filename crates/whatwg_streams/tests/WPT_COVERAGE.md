@@ -333,7 +333,8 @@ The transform suite already covers passthrough/type-change/filter, terminate, ca
 backpressure, and desiredSize. Added: a flush() error errors both sides; a start()
 rejection errors the stream; the writable abort() reason reaches the readable error;
 close() waits for an in-flight transform before closing the readable; and enqueue()
-after terminate() is rejected. All passed — the transform error and ordering paths
+after terminate() is rejected, while a second terminate() does nothing
+(`a_second_terminate_does_nothing`). All passed — the transform error and ordering paths
 hold. Also pinned: closing the writable with no queued chunks closes the readable
 even under readable-side backpressure (explicit readable HWM 0), via
 `closing_writable_closes_readable_under_backpressure` — the explicit-backpressure
@@ -509,6 +510,13 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
   counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
   `a_chunk_for_a_waiting_read_is_measured`.
+- **`readable.cancel()` stops a transformer's `start()` or `transform()` in progress.** The spec lets the
+  call run on beside `cancel()`. Here its future is dropped first, and the write in progress rejects
+  with the cancel reason. Pinned by `cancel_does_not_wait_for_a_stuck_transform` and
+  `cancel_does_not_wait_for_a_stuck_start`.
+- **`readable.cancel()` rejects with an error that `transformer.cancel()` raised through the controller,
+  even during a write.** The spec fulfils then, because the writable is not yet "errored". Pinned by
+  `terminate_during_cancel_rejects_it_during_a_write_too`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came

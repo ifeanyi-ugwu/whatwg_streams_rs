@@ -16,7 +16,7 @@ use futures::{
 };
 use std::sync::{
     OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll};
 
@@ -27,6 +27,9 @@ use super::shared::{StreamResult, remaining_capacity};
 enum TransformCommand<I> {
     Write {
         chunk: I,
+        /// The readable side had asked for a chunk when the write started. Such a write goes to the
+        /// transformer even if the stream fails before the transform task takes it up.
+        requested: bool,
         completion: oneshot::Sender<StreamResult<()>>,
     },
     Close {
@@ -50,7 +53,16 @@ enum TransformCommand<I> {
 ///
 /// Dropping every handle to the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
-/// [`cancel`](Transformer::cancel) does not run.
+/// [`cancel`](Transformer::cancel) does not run, unless an `abort()` of the writable side had been
+/// requested before. A call to the transformer that is in progress continues for as long as the
+/// writable side has a handle. An `abort()` requested during that time waits for the call too, but
+/// does not reach the transformer.
+///
+/// Dropping every handle to both sides also drops a [`start`](Transformer::start) or
+/// [`transform`](Transformer::transform) in progress, and then the transformer. A
+/// [`flush`](Transformer::flush) or [`cancel`](Transformer::cancel) in progress runs to its end
+/// first, and so does the `cancel` of an `abort()` requested before the readable side was dropped.
+/// A `pipe_through` holds the writable side until it ends, so the pipe has to end or be dropped too.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
     writable: WritableStream<I, TransformWritableSink<I>, Unlocked>,
@@ -72,13 +84,16 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         T: Transformer<I, O> + 'static,
     {
         let (transform_tx, transform_rx) = unbounded::<TransformCommand<I>>();
+        let (started_tx, started_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx): (CancelTx, CancelRx) = unbounded();
         let high_water_mark = readable_strategy.high_water_mark();
 
         // Writable is created first so its controller can be handed to the readable
         // source — the readable source's cancel() needs it to error the writable side
         // per spec §6.3.4 (cancelling the readable errors the writable).
-        let writable_sink = TransformWritableSink::new(transform_tx);
+        let shared_with_sink = SharedPtr::new(OnceLock::new());
+        let writable_sink =
+            TransformWritableSink::new(transform_tx, started_rx, shared_with_sink.clone());
         let (writable, writable_fut) = WritableStream::new_inner(writable_sink, writable_strategy);
 
         let shared = SharedPtr::new(Shared {
@@ -86,7 +101,15 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
             finished: std::sync::Mutex::new(None),
+            writable_task_ended: AtomicBool::new(false),
+            writable_gone_waker: futures::task::AtomicWaker::new(),
         });
+        let _ = shared_with_sink.set(shared.clone());
+        let writable_end = WritableTaskEnd(shared.clone());
+        let writable_fut = async move {
+            let _end = writable_end;
+            writable_fut.await
+        };
 
         let own_controller = SharedPtr::new(OnceLock::new());
         let readable_source =
@@ -98,7 +121,14 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         let controller = TransformStreamDefaultController::new(readable.controller.clone(), shared);
 
         let end = TaskEnd(controller.clone());
-        let transform_fut = transform_task(transformer, transform_rx, cancel_rx, controller, end);
+        let transform_fut = transform_task(
+            transformer,
+            transform_rx,
+            cancel_rx,
+            controller,
+            started_tx,
+            end,
+        );
 
         (
             TransformStream { readable, writable },
@@ -223,9 +253,13 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         );
     }
 
-    /// Closes the readable side and errors the writable side of the stream
+    /// Closes the readable side and errors the writable side of the stream.
+    ///
+    /// Chunks already enqueued can still be read. A side that is already closing, closed or errored
+    /// stays as it is, so calling this again does nothing. It always returns `Ok`.
     pub fn terminate(&self) -> StreamResult<()> {
-        self.readable_controller.close()?;
+        // Fails only for a side that has ended or is about to, which the spec passes over.
+        let _ = self.readable_controller.close();
         self.error_writable("Terminated".into());
         Ok(())
     }
@@ -241,9 +275,19 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     }
 
     /// Waits until the transformer may be given a chunk, and fails with the writable side's error
-    /// once it never will be. A readable side that is being cancelled does neither: the transform
-    /// task hears of that through its cancel channel.
-    async fn wait_for_readable_space(&self) -> StreamResult<()> {
+    /// once it never will be. A chunk that was `requested` when its write started does not wait, and
+    /// a failure since then does not stop it. A readable side that is being cancelled does neither:
+    /// the transform task hears of that through its cancel channel.
+    async fn wait_for_readable_space(&self, requested: bool) -> StreamResult<()> {
+        // A chunk enqueued since the request can have filled the queue of an open readable side.
+        let has_room = || {
+            let readable = &self.readable_controller;
+            readable.is_closed_or_errored()
+                || self.shared.backpressure.has_room(readable.desired_size())
+        };
+        if requested && has_room() {
+            return Ok(());
+        }
         futures::select! {
             _ = poll_fn(|cx| self.shared.poll_released(cx, &self.readable_controller)).fuse() => {}
             _ = self.shared.writable_controller.abort_future().fuse() => {}
@@ -253,6 +297,18 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 }
 
 /// Transformer trait
+///
+/// # Interrupted calls
+///
+/// Cancelling the readable side does not wait for a [`start`](Self::start) or
+/// [`transform`](Self::transform) in progress. The call's future is dropped at the `.await` it has
+/// reached, and [`cancel`](Self::cancel) runs next. The write in progress then fails with the cancel
+/// reason. The same calls are dropped, without a call to `cancel`, once every handle to both sides
+/// [is gone](TransformStream#dropping-one-side). State that has to stay consistent across an
+/// `.await` belongs in `self`, where `cancel` and [`Drop`] can deal with it.
+///
+/// [`flush`](Self::flush) and [`cancel`](Self::cancel) are not interrupted, and an `abort()` of the
+/// writable side waits for the call in progress.
 pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend + 'static {
     /// Called once when the transform stream is created
     fn start(
@@ -288,10 +344,14 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// both `readable.cancel(reason)` and `writable.abort(reason)`. Use it to release
     /// any resources the transformer holds (upstream handles, file descriptors, etc.).
     ///
-    /// It runs even if [`start`](Self::start) fails, when the `cancel()` or `abort()` came first.
+    /// It runs even if [`start`](Self::start) fails, when the `cancel()` or `abort()` came first,
+    /// and after a `start` or [`transform`](Self::transform) that a `cancel()`
+    /// [interrupted](Self#interrupted-calls).
     ///
     /// If this method returns `Err`, or errors a controller cloned in `start`, the `cancel()`
-    /// or `abort()` call returns that error.
+    /// or `abort()` call returns that error. A
+    /// [`terminate`](TransformStreamDefaultController::terminate) on that controller fails a
+    /// `cancel()` too, because it errors the writable side.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,
@@ -312,6 +372,7 @@ type CancelRequest = (Option<String>, oneshot::Sender<StreamResult<()>>);
 /// What the transform's controllers and the readable side's source both act on.
 struct Shared {
     backpressure: Backpressure,
+    /// The only pointer to it besides those of the writable side's handles, which hold one each.
     writable_controller: SharedPtr<WritableStreamDefaultController>,
     /// The first error sent to the writable side from here. The writable side stores it only when
     /// its own task runs, and a write waiting in the transform has to fail with it before that.
@@ -319,6 +380,11 @@ struct Shared {
     /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
     /// overlapped with either has the same outcome.
     finished: std::sync::Mutex<Option<StreamResult<()>>>,
+    /// The writable side's task lets go of its sink when the stream fails, but runs until the last
+    /// handle drops. Its end tells of that drop when there is no sink call left to notice it.
+    writable_task_ended: AtomicBool,
+    /// Where a call to the transformer waits for [`writable_gone`](Self::writable_gone).
+    writable_gone_waker: futures::task::AtomicWaker,
 }
 
 impl Shared {
@@ -331,9 +397,13 @@ impl Shared {
         self.backpressure.wake_all();
     }
 
+    /// The writable side's error, if it was raised from the transform's side.
+    fn raised_error(&self) -> Option<StreamError> {
+        self.writable_error.lock().unwrap().clone()
+    }
+
     fn writable_error(&self) -> Option<StreamError> {
-        let error = self.writable_error.lock().unwrap().clone();
-        error.or_else(|| {
+        self.raised_error().or_else(|| {
             let controller = &self.writable_controller;
             controller
                 .is_aborted()
@@ -348,6 +418,22 @@ impl Shared {
     /// The outcome of a `cancel()` that the transformer no longer hears of.
     fn late_cancel(&self) -> StreamResult<()> {
         self.finished.lock().unwrap().clone().unwrap_or(Ok(()))
+    }
+
+    /// Whether nobody is left to use the writable side.
+    fn writable_gone(&self) -> bool {
+        self.writable_task_ended.load(Ordering::Acquire)
+            || SharedPtr::strong_count(&self.writable_controller) == 1
+    }
+
+    /// Called whenever the writable side's task runs a sink call, and when that task ends. It does
+    /// one or the other when the last handle drops.
+    fn check_writable_gone(&self) {
+        // Waking on every run would make the two tasks wake each other for ever when they are
+        // spawned as one.
+        if self.writable_gone() {
+            self.writable_gone_waker.wake();
+        }
     }
 
     /// Resolves once the `round` that a `pull()` released is over, or no chunk will end it.
@@ -569,53 +655,98 @@ fn cancel_error(reason: Option<String>) -> StreamError {
 /// Writable sink
 pub struct TransformWritableSink<I: MaybeSend + 'static> {
     transform_tx: UnboundedSender<TransformCommand<I>>,
+    /// Closes once the transformer's `start()` is over, however it ended.
+    started: oneshot::Receiver<()>,
+    /// Set right after the writable side is created, which takes the sink.
+    shared: SharedPtr<OnceLock<SharedPtr<Shared>>>,
 }
 
 impl<I: MaybeSend + 'static> TransformWritableSink<I> {
-    fn new(transform_tx: UnboundedSender<TransformCommand<I>>) -> Self {
-        Self { transform_tx }
+    fn new(
+        transform_tx: UnboundedSender<TransformCommand<I>>,
+        started: oneshot::Receiver<()>,
+        shared: SharedPtr<OnceLock<SharedPtr<Shared>>>,
+    ) -> Self {
+        Self {
+            transform_tx,
+            started,
+            shared,
+        }
+    }
+
+    fn check_writable_gone(&self) {
+        if let Some(shared) = self.shared.get() {
+            shared.check_writable_gone();
+        }
+    }
+
+    /// Hands a command to the transform task and waits for its answer.
+    async fn request(
+        &self,
+        command: impl FnOnce(oneshot::Sender<StreamResult<()>>) -> TransformCommand<I>,
+    ) -> StreamResult<()> {
+        let (completion, mut answer) = oneshot::channel();
+        self.transform_tx
+            .unbounded_send(command(completion))
+            .map_err(|_| StreamError::TaskDropped)?;
+        poll_fn(|cx| {
+            self.check_writable_gone();
+            answer.poll_unpin(cx)
+        })
+        .await
+        .unwrap_or(Err(StreamError::TaskDropped))
+    }
+}
+
+/// Records the end of the writable side's task, also if it panics or its runtime drops it.
+struct WritableTaskEnd(SharedPtr<Shared>);
+
+impl Drop for WritableTaskEnd {
+    fn drop(&mut self) {
+        self.0.writable_task_ended.store(true, Ordering::Release);
+        self.0.check_writable_gone();
     }
 }
 
 impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
+    /// The writable side starts with the transformer, as in the spec. Until then a `close()` stays
+    /// queued, where a later `abort()` still beats it.
+    async fn start(
+        &mut self,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        // A start() that failed has errored the writable side by itself.
+        poll_fn(|cx| {
+            self.check_writable_gone();
+            self.started.poll_unpin(cx).map(|_| Ok(()))
+        })
+        .await
+    }
+
     async fn write(
         &mut self,
         chunk: I,
         _controller: &mut WritableStreamDefaultController,
     ) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.transform_tx
-            .unbounded_send(TransformCommand::Write {
-                chunk,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        let shared = self.shared.get();
+        let requested =
+            shared.is_some_and(|shared| Backpressure::is_released(shared.backpressure.round()));
+        self.request(|completion| TransformCommand::Write {
+            chunk,
+            requested,
+            completion,
+        })
+        .await
     }
 
     async fn close(self) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.transform_tx
-            .unbounded_send(TransformCommand::Close { completion: tx })
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.request(|completion| TransformCommand::Close { completion })
+            .await
     }
 
     async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-
-        self.transform_tx
-            .unbounded_send(TransformCommand::Abort {
-                reason,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped)?;
-
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.request(|completion| TransformCommand::Abort { reason, completion })
+            .await
     }
 }
 
@@ -647,6 +778,7 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     mut transform_rx: UnboundedReceiver<TransformCommand<I>>,
     mut cancel_rx: CancelRx,
     mut controller: TransformStreamDefaultController<O>,
+    started: oneshot::Sender<()>,
     // Declared last, so it drops first and waiting calls hear of the task's end before the
     // transformer's own `Drop` runs.
     _end: TaskEnd<O>,
@@ -654,8 +786,17 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     T: Transformer<I, O>,
 {
     let mut start_failed = false;
-    let mut finished = match transformer.start(&mut controller).await {
-        Ok(()) => {
+    let mut started = Some(started);
+    let shared = controller.shared.clone();
+    let start = transformer.start(&mut controller);
+    let mut finished = match unless_interrupted(start, &mut cancel_rx, &shared).await {
+        Err(Interrupt::Cancelled(request)) => cancel(&mut transformer, &controller, request).await,
+        Err(Interrupt::Abandoned) => {
+            start_failed = true;
+            Err(StreamError::Canceled)
+        }
+        Ok(Ok(())) => {
+            started.take();
             serve(
                 &mut transformer,
                 &mut transform_rx,
@@ -664,7 +805,7 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             )
             .await
         }
-        Err(error) => match fail(&controller, &mut cancel_rx, &error).await {
+        Ok(Err(error)) => match fail(&controller, &mut cancel_rx, &error).await {
             Some(request) => cancel(&mut transformer, &controller, request).await,
             None => {
                 start_failed = true;
@@ -672,6 +813,8 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             }
         },
     };
+    // Whatever ended start() has errored the writable side by now, so nothing queued there begins.
+    drop(started);
     // A cancel() left without an answer takes it that this task has died.
     cancel_rx.close();
     while let Some((_, completion)) = cancel_rx.next().await {
@@ -686,8 +829,8 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
                 (completion, Err(error.unwrap_or(StreamError::TaskDropped)))
             }
             TransformCommand::Abort { reason, completion } => {
-                // A failed start() errors both sides without a word to the transformer, which still
-                // has to release what it holds.
+                // A start() that failed or was abandoned ends both sides without a word to the
+                // transformer, which still has to release what it holds.
                 if std::mem::take(&mut start_failed) {
                     finished = abort(&mut transformer, &controller, reason).await;
                 }
@@ -709,12 +852,14 @@ async fn serve<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
 where
     T: Transformer<I, O>,
 {
+    let shared = controller.shared.clone();
     loop {
         // A cancel comes first, because the spec forbids calling flush() while the cancel
         // algorithm is in flight (cancel.any.js test 5).
         //
         // `select_next_some` passes over the end of the channel. That is the readable side being
-        // dropped, which errors the writable side by itself, and an abort() may still be coming.
+        // dropped, which errors the writable side by itself. An abort() requested before that may
+        // still be on its way.
         let command = futures::select_biased! {
             request = cancel_rx.select_next_some() => {
                 return cancel(transformer, controller, request).await;
@@ -722,15 +867,16 @@ where
             command = transform_rx.next() => command,
         };
         match command {
-            Some(TransformCommand::Write { chunk, completion }) => {
+            Some(TransformCommand::Write {
+                chunk,
+                requested,
+                completion,
+            }) => {
                 let space = futures::select_biased! {
                     request = cancel_rx.select_next_some() => {
-                        let finished = cancel(transformer, controller, request).await;
-                        let error = controller.shared.writable_error();
-                        let _ = completion.send(Err(error.unwrap_or(StreamError::Canceled)));
-                        return finished;
+                        return cancel_write(transformer, controller, request, completion).await;
                     }
-                    space = controller.wait_for_readable_space().fuse() => space,
+                    space = controller.wait_for_readable_space(requested).fuse() => space,
                 };
                 if let Err(error) = space {
                     // An abort() that caused this still has to reach the transformer.
@@ -738,7 +884,20 @@ where
                     continue;
                 }
 
-                let result = transformer.transform(chunk, controller).await;
+                let call = transformer.transform(chunk, controller);
+                let result = match unless_interrupted(call, cancel_rx, &shared).await {
+                    Ok(result) => result,
+                    Err(Interrupt::Cancelled(request)) => {
+                        return cancel_write(transformer, controller, request, completion).await;
+                    }
+                    Err(Interrupt::Abandoned) => {
+                        // An abort() requested before the handles went still has to reach the
+                        // transformer.
+                        let error = shared.writable_error();
+                        let _ = completion.send(Err(error.unwrap_or(StreamError::Canceled)));
+                        continue;
+                    }
+                };
                 if let Err(error) = &result {
                     // The call often fails because a cancel closed the readable side under it.
                     // That cancel still runs, as it would have in the spec, during the call.
@@ -777,6 +936,41 @@ where
             }
         }
     }
+}
+
+/// Why a call to the transformer was dropped before it returned.
+enum Interrupt {
+    Cancelled(CancelRequest),
+    /// Every handle to both sides is gone.
+    Abandoned,
+}
+
+/// Drives `start()` or `transform()` until it returns or is interrupted.
+///
+/// Returning on an interrupt drops the call, which gives up its borrow of the transformer. That is
+/// what lets `Transformer::cancel()` run, or the transformer drop, without waiting for a stuck call.
+/// Interrupts are checked first, so a call that fails at the same moment cannot win.
+async fn unless_interrupted(
+    call: impl Future<Output = StreamResult<()>>,
+    cancel_rx: &mut CancelRx,
+    shared: &Shared,
+) -> Result<StreamResult<()>, Interrupt> {
+    let mut call = std::pin::pin!(call);
+    poll_fn(|cx| {
+        match cancel_rx.poll_next_unpin(cx) {
+            Poll::Ready(Some(request)) => return Poll::Ready(Err(Interrupt::Cancelled(request))),
+            // The readable side has dropped its source.
+            Poll::Ready(None) => {
+                let gone = || shared.writable_gone();
+                if poll_registered(&shared.writable_gone_waker, cx, gone).is_ready() {
+                    return Poll::Ready(Err(Interrupt::Abandoned));
+                }
+            }
+            Poll::Pending => {}
+        }
+        call.as_mut().poll(cx).map(Ok)
+    })
+    .await
 }
 
 /// Errors both sides for a failed call to the transformer, unless a cancel of the readable side
@@ -832,8 +1026,13 @@ async fn cancel<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
 where
     T: Transformer<I, O>,
 {
+    let failed_before = controller.shared.raised_error().is_some();
     let cancelled = transformer.cancel(reason.clone()).await;
-    let outcome = controller.outcome(cancelled).await;
+    let mut outcome = controller.outcome(cancelled).await;
+    if outcome.is_ok() && !failed_before {
+        // terminate() errors the writable side alone, which fails the cancel as error() does.
+        outcome = controller.shared.raised_error().map_or(Ok(()), Err);
+    }
     let error = match &outcome {
         Ok(()) => cancel_error(reason),
         Err(error) => error.clone(),
@@ -841,6 +1040,22 @@ where
     controller.error_writable(error);
     let _ = completion.send(outcome.clone());
     outcome
+}
+
+/// Runs a [`cancel`] that arrived during a write, which then fails with the writable side's error.
+async fn cancel_write<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
+    transformer: &mut T,
+    controller: &TransformStreamDefaultController<O>,
+    request: CancelRequest,
+    write: oneshot::Sender<StreamResult<()>>,
+) -> StreamResult<()>
+where
+    T: Transformer<I, O>,
+{
+    let finished = cancel(transformer, controller, request).await;
+    let error = controller.shared.writable_error();
+    let _ = write.send(Err(error.unwrap_or(StreamError::Canceled)));
+    finished
 }
 
 /// An identity transformer that passes chunks through unchanged.

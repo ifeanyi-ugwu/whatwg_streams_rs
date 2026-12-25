@@ -300,6 +300,9 @@ enum StreamCommand<T> {
 /// waiting and later call returns [`StreamError::TaskDropped`].
 #[pin_project]
 pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
+    /// Declared before `command_tx`, so it drops first. The task wakes when the last `command_tx`
+    /// drops, and a transform stream then counts these pointers to learn that no handle is left.
+    pub(crate) controller: SharedPtr<WritableStreamDefaultController>,
     command_tx: UnboundedSender<StreamCommand<T>>,
     shared: SharedPtr<Shared<T>>,
     locked: SharedPtr<AtomicBool>,
@@ -309,7 +312,6 @@ pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
     close_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
     /// Where this handle waits as a `Sink` or an `AsyncWrite`.
     ready_waiter: WakerSlot,
-    pub(crate) controller: SharedPtr<WritableStreamDefaultController>,
 }
 
 impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
