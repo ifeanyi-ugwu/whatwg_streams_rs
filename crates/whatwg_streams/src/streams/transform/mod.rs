@@ -83,6 +83,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
             unclosed: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
         });
 
         let readable_source = TransformReadableSource::new(cancel_tx, shared.clone());
@@ -205,6 +206,15 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         self.shared.error_writable(error);
     }
 
+    /// Whether the readable side closed from its own end: it was cancelled, or every handle to it
+    /// was dropped. Its source then sends a cancel request or goes away.
+    fn is_readable_gone(&self) -> bool {
+        // An errored stream has no desired size.
+        self.readable_controller.is_closed_or_errored()
+            && self.readable_controller.desired_size().is_some()
+            && !self.shared.terminated.load(Ordering::Acquire)
+    }
+
     /// Ends the readable side for a writable side that went away without closing.
     fn writable_dropped(&self) {
         if self.readable_controller.is_closed_or_errored() {
@@ -222,6 +232,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// Closes the readable side and errors the writable side of the stream
     pub fn terminate(&self) -> StreamResult<()> {
         self.readable_controller.close()?;
+        self.shared.terminated.store(true, Ordering::Release);
         self.error_writable("Terminated".into());
         Ok(())
     }
@@ -312,6 +323,8 @@ struct Shared {
     /// The writable side is gone and was not closed. The readable side errors for it once its
     /// queue is empty, since an error discards what is queued.
     unclosed: AtomicBool,
+    /// `terminate()` closed the readable side.
+    terminated: AtomicBool,
 }
 
 impl Shared {
@@ -718,6 +731,18 @@ where
 
                 let result = transformer.transform(chunk, controller).await;
                 if let Err(error) = &result {
+                    // The call often fails because a cancel closed the readable side under it.
+                    // That cancel still runs, as it would have in the spec, during the call.
+                    let request = if controller.is_readable_gone() {
+                        cancel_rx.next().await
+                    } else {
+                        None
+                    };
+                    if let Some(request) = request {
+                        let finished = cancel(transformer, controller, request).await;
+                        let _ = completion.send(result);
+                        return finished;
+                    }
                     let _ = controller.error(error.clone());
                 }
                 let _ = completion.send(result.clone());

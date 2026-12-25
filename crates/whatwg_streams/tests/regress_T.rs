@@ -498,6 +498,65 @@ mod dropped_side {
     }
 }
 
+/// `reader.cancel()` arriving while the transformer is busy with another call.
+mod cancel_during_a_call {
+    use super::*;
+
+    /// Holds `transform()` and `flush()` at a gate, then enqueues and fails if that does.
+    struct Gated {
+        inner: Identity,
+        gate: Arc<Notify>,
+    }
+
+    impl Transformer<u32, u32> for Gated {
+        async fn transform(&mut self, chunk: u32, controller: &mut Controller) -> StreamResult<()> {
+            self.gate.notified().await;
+            controller.enqueue(chunk)
+        }
+
+        async fn flush(&mut self, _: &mut Controller) -> StreamResult<()> {
+            self.gate.notified().await;
+            Err("bad trailer".into())
+        }
+
+        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            self.inner.cancel(reason).await
+        }
+    }
+
+    #[test]
+    fn cancel_during_transform_reaches_the_transformer() {
+        run(|| async {
+            let inner = Identity::default();
+            let gate = Arc::new(Notify::new());
+            let (readable, writable) = TransformStream::builder(Gated {
+                inner: inner.clone(),
+                gate: gate.clone(),
+            })
+            .readable_strategy(CountQueuingStrategy::new(1))
+            .spawn(spawn)
+            .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let write = writer.write(1);
+            settle().await;
+
+            let reason = Some("enough".to_string());
+            let (cancelled, ()) = timeout(async {
+                futures::join!(reader.cancel(reason.clone()), async {
+                    settle().await;
+                    gate.notify_one();
+                })
+            })
+            .await;
+            assert_eq!(cancelled, Ok(()));
+            assert_eq!(inner.cancelled_with(), [reason]);
+            assert!(timeout(write).await.is_err(), "the chunk was not enqueued");
+            assert_eq!(message(timeout(writer.closed()).await), "enough");
+        });
+    }
+}
+
 mod task_end {
     use super::*;
 
