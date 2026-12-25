@@ -12,17 +12,14 @@ pub use self::{
 use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::shared::{StreamResult, WakerSet, WakerSlot};
-use super::{Locked, Unlocked};
+use super::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
-use futures::future;
+use futures::future::{self, poll_fn};
 use parking_lot::{Mutex, ReentrantMutex};
 use pin_project::pin_project;
 use std::future::Future;
-use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 type Completion = oneshot::Sender<StreamResult<()>>;
@@ -155,14 +152,13 @@ impl<T> Shared<T> {
         }
     }
 
-    fn desired_size(&self) -> Option<usize> {
+    fn desired_size(&self) -> Option<isize> {
         let status = self.status.lock();
         match status.state {
             StreamState::Erroring(_) | StreamState::Errored(_) => None,
             StreamState::Closed => Some(0),
             StreamState::Writable => {
-                let queued = usize::try_from(status.queued_size).unwrap_or(usize::MAX);
-                Some(self.high_water_mark.saturating_sub(queued))
+                Some(remaining_capacity(self.high_water_mark, status.queued_size))
             }
         }
     }
@@ -287,51 +283,60 @@ enum StreamCommand<T> {
     Close(PendingClose),
 }
 
-/// A handle to a stream of chunks going into a [`WritableSink`]. A task, which the builder
-/// spawns, drives the sink.
-///
-/// # Dropping
-///
-/// Dropping every handle does not close or abort the stream. The task writes the chunks it
-/// has accepted, finishes a `close()` or `abort()` that was already requested, and then drops
-/// the sink. [`WritableSink::close`] runs only if `close()` was called, so a stream whose end
-/// matters to its destination needs an explicit `close()`.
-///
-/// If the task itself ends early, because the sink panicked or the runtime dropped it, every
-/// waiting and later call returns [`StreamError::TaskDropped`].
-#[pin_project]
-pub struct WritableStream<T: MaybeSend + 'static, Sink, S = Unlocked> {
-    /// Declared before `command_tx`, so it drops first. The task wakes when the last `command_tx`
-    /// drops, and a transform stream then counts these pointers to learn that no handle is left.
-    pub(crate) controller: SharedPtr<WritableStreamDefaultController>,
-    command_tx: UnboundedSender<StreamCommand<T>>,
-    shared: SharedPtr<Shared<T>>,
-    locked: SharedPtr<AtomicBool>,
-    _sink: PhantomData<Sink>,
-    _state: PhantomData<S>,
-    flush_receiver: Option<PendingFlush>,
-    close_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
-    /// Where this handle waits as a `Sink` or an `AsyncWrite`.
-    ready_waiter: WakerSlot,
+async fn settled(result: oneshot::Receiver<StreamResult<()>>) -> StreamResult<()> {
+    result.await.unwrap_or(Err(StreamError::TaskDropped))
 }
 
-impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
-    pub fn locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
+/// A chunk that the stream did not take, and why.
+pub(crate) struct Refused<T> {
+    pub(crate) chunk: T,
+    pub(crate) error: StreamError,
+}
+
+impl<T> From<Refused<T>> for StreamError {
+    fn from(refused: Refused<T>) -> Self {
+        refused.error
+    }
+}
+
+/// The link to a stream's task that a stream, its writer and a pipe all act through.
+pub(crate) struct WritableHandle<T> {
+    /// Declared before `command_tx`, so it drops first. The task wakes when the last `command_tx`
+    /// drops, and a transform stream then counts these pointers to learn that no handle is left.
+    /// Each handle therefore keeps exactly one.
+    controller: SharedPtr<WritableStreamDefaultController>,
+    command_tx: UnboundedSender<StreamCommand<T>>,
+    shared: SharedPtr<Shared<T>>,
+}
+
+impl<T> WritableHandle<T> {
+    async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.start_abort(reason)?.await
     }
 
-    async fn request_abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
+    async fn close(&self) -> StreamResult<()> {
+        self.start_close()?.await
+    }
+
+    /// Requests the abort before it returns. The future waits for the outcome, and does not count as
+    /// a handle.
+    pub(crate) fn start_abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
         let (completion, result) = oneshot::channel();
         self.controller.send_abort(reason, completion)?;
-        result.await.unwrap_or(Err(StreamError::TaskDropped))
+        Ok(settled(result))
     }
 
-    async fn request_close(&self) -> StreamResult<()> {
-        let result = self.start_close()?;
-        result.await.unwrap_or(Err(StreamError::TaskDropped))
+    /// Requests the close as [`start_abort`](Self::start_abort) does the abort.
+    pub(crate) fn start_close(
+        &self,
+    ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
+        Ok(settled(self.request_close()?))
     }
 
-    fn start_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
+    fn request_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
         let request = self.shared.start_closing()?;
         let (completion, result) = oneshot::channel();
         self.send_command(StreamCommand::Close(PendingClose {
@@ -341,16 +346,38 @@ impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
         Ok(result)
     }
 
+    /// Returns a future for the result of the write, which has been queued already.
+    pub(crate) fn write(
+        &self,
+        chunk: T,
+    ) -> Result<impl Future<Output = StreamResult<()>> + use<T>, Refused<T>> {
+        let (completion, result) = oneshot::channel();
+        self.submit_write(chunk, Some(completion))?;
+        Ok(settled(result))
+    }
+
     /// Hands a chunk to the task, however full the queue is.
-    fn submit_write(&self, chunk: T, completion: Option<Completion>) -> StreamResult<()> {
+    fn submit_write(&self, chunk: T, completion: Option<Completion>) -> Result<(), Refused<T>> {
         let size = self.shared.strategy.lock().size(&chunk);
-        let request = self.shared.accept(size)?;
-        self.send_command(StreamCommand::Write(PendingWrite {
+        let request = match self.shared.accept(size) {
+            Ok(request) => request,
+            Err(error) => return Err(Refused { chunk, error }),
+        };
+        let write = StreamCommand::Write(PendingWrite {
             chunk,
             size,
             request,
             completion,
-        }))
+        });
+        self.command_tx
+            .unbounded_send(write)
+            .map_err(|unsent| match unsent.into_inner() {
+                StreamCommand::Write(PendingWrite { chunk, .. }) => Refused {
+                    chunk,
+                    error: StreamError::TaskDropped,
+                },
+                StreamCommand::Flush { .. } | StreamCommand::Close(_) => unreachable!(),
+            })
     }
 
     fn send_command(&self, command: StreamCommand<T>) -> StreamResult<()> {
@@ -358,13 +385,102 @@ impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
             .unbounded_send(command)
             .map_err(|_| StreamError::TaskDropped)
     }
+
+    pub(crate) fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let shared = SharedPtr::clone(&self.shared);
+        let waiter = shared.ready_wakers.slot();
+        poll_fn(move |cx| shared.poll_ready(&waiter, cx))
+    }
+
+    /// Waits until the stream has been told to close, or reports the error that ended it. Writes
+    /// are rejected from then on, while a writer's `closed()` still waits for the sink.
+    pub(crate) fn closing(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let shared = SharedPtr::clone(&self.shared);
+        // Unlike `closed_wakers`, these are woken when a close is requested.
+        let waiter = shared.ready_wakers.slot();
+        poll_fn(move |cx| {
+            poll_registered(&waiter, cx, || {
+                let status = shared.status.lock();
+                match &status.state {
+                    StreamState::Erroring(error) | StreamState::Errored(error) => {
+                        Poll::Ready(Err(error.clone()))
+                    }
+                    StreamState::Writable if !status.closing => Poll::Pending,
+                    _ => Poll::Ready(Ok(())),
+                }
+            })
+        })
+    }
+
+    pub(crate) fn observe(&self) -> WritableObserver<T> {
+        WritableObserver {
+            shared: SharedPtr::clone(&self.shared),
+            controller: WritableStreamDefaultController::clone(&self.controller),
+        }
+    }
 }
 
-impl<T, Sink> WritableStream<T, Sink, Unlocked>
-where
-    T: MaybeSend + 'static,
-    Sink: WritableSink<T> + 'static,
-{
+/// Tells a pipe what becomes of its destination after the pipe has given up its handle. It does not
+/// count as a handle itself.
+pub(crate) struct WritableObserver<T> {
+    shared: SharedPtr<Shared<T>>,
+    /// A controller of its own, because the shared pointer to the stream's is what is counted.
+    controller: WritableStreamDefaultController,
+}
+
+impl<T> WritableObserver<T> {
+    /// The error that ended the stream, even if the sink is still running.
+    pub(crate) fn failure(&self) -> Option<StreamError> {
+        self.shared.state().error().cloned()
+    }
+
+    /// Tells the sink of an abort, for a stream that has failed already. The outcome is of no interest,
+    /// because it is that of the failure.
+    pub(crate) fn pass_on_abort(&self, reason: Option<StreamError>) {
+        let (completion, _) = oneshot::channel();
+        let _task_gone = self.controller.send_abort(reason, completion);
+    }
+
+    /// Resolves with the [`failure`](Self::failure), and stays pending if there never is one.
+    pub(crate) async fn failed(&self) -> StreamError {
+        let waiter = self.shared.ready_wakers.slot();
+        poll_fn(|cx| waiter.poll_until(cx, || self.failure())).await
+    }
+}
+
+/// A stream of chunks going into a [`WritableSink`]. A task, which the builder spawns, drives the
+/// sink.
+///
+/// # Writing
+///
+/// There is one handle to a stream at a time, so no two parts of a program can write to it or end it
+/// behind each other's back:
+///
+/// - [`get_writer`](Self::get_writer) turns the stream into its writer, and
+///   [`release_lock`](WritableStreamDefaultWriter::release_lock) turns that back into the stream.
+/// - [`pipe_to`](super::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
+///
+/// Code that shares a stream shares the writer, in an `Arc` or an `Rc`: its methods take `&self`.
+///
+/// # Dropping
+///
+/// Dropping the stream or its writer does not close or abort it. The task writes the chunks it
+/// has accepted, finishes a `close()` or `abort()` that was already requested, and then drops
+/// the sink. [`WritableSink::close`] runs only if `close()` was called, so a stream whose end
+/// matters to its destination needs an explicit `close()`.
+///
+/// If the task itself ends early, because the sink panicked or the runtime dropped it, every
+/// waiting and later call returns [`StreamError::TaskDropped`].
+#[pin_project]
+pub struct WritableStream<T: MaybeSend + 'static> {
+    pub(crate) handle: WritableHandle<T>,
+    flush_receiver: Option<PendingFlush>,
+    close_receiver: Option<oneshot::Receiver<StreamResult<()>>>,
+    /// Where this stream waits as a `Sink` or an `AsyncWrite`.
+    ready_waiter: WakerSlot,
+}
+
+impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Abort the stream: it takes no more chunks, and the sink's [`abort`](WritableSink::abort)
     /// runs once the write in progress, if any, has finished. Queued writes then reject with
     /// `reason` itself, or with [`StreamError::Aborted`] if it is `None`. A queued close, and the
@@ -378,60 +494,61 @@ where
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
     /// [`WritableStreamDefaultController::abort_future`] to give up early, `close` included.
     pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.request_abort(reason).await
+        self.handle.abort(reason).await
     }
 
     pub async fn close(&self) -> StreamResult<()> {
-        self.request_close().await
+        self.handle.close().await
     }
-}
 
-impl<T, Sink> WritableStream<T, Sink, Unlocked>
-where
-    T: MaybeSend + 'static,
-    Sink: WritableSink<T> + 'static,
-{
-    #[allow(clippy::type_complexity)]
-    pub fn get_writer(
-        &self,
-    ) -> Result<
-        (
-            WritableStream<T, Sink, Locked>,
-            WritableStreamDefaultWriter<T, Sink>,
-        ),
-        StreamError,
-    > {
-        // Attempt to atomically acquire the lock:
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err("Stream already locked".into());
-        }
-
-        let locked = WritableStream {
-            command_tx: self.command_tx.clone(),
-            shared: SharedPtr::clone(&self.shared),
-            locked: SharedPtr::clone(&self.locked),
-            _sink: PhantomData,
-            _state: PhantomData::<Locked>,
-            flush_receiver: None,
-            close_receiver: None,
-            ready_waiter: self.shared.ready_wakers.slot(),
-            controller: self.controller.clone(),
-        };
-
-        Ok((locked.clone(), WritableStreamDefaultWriter::new(locked)))
+    /// Turns the stream into its writer. [`release_lock`](WritableStreamDefaultWriter::release_lock)
+    /// gives the stream back, for example to close it:
+    ///
+    /// ```
+    /// # use whatwg_streams::{StreamResult, WritableStream};
+    /// async fn write_one(stream: WritableStream<u32>) -> StreamResult<()> {
+    ///     let writer = stream.get_writer();
+    ///     writer.write(1).await?;
+    ///     let stream = writer.release_lock();
+    ///     stream.close().await
+    /// }
+    /// ```
+    ///
+    /// Closing it while the writer has it does not compile:
+    ///
+    /// ```compile_fail,E0382
+    /// # use whatwg_streams::{StreamResult, WritableStream};
+    /// async fn write_one(stream: WritableStream<u32>) -> StreamResult<()> {
+    ///     let writer = stream.get_writer();
+    ///     writer.write(1).await?;
+    ///     stream.close().await
+    /// }
+    /// ```
+    ///
+    /// Neither does a second writer beside the first. With the `release_lock()` it does:
+    ///
+    /// ```
+    /// # use whatwg_streams::WritableStream;
+    /// fn write_twice(stream: WritableStream<u32>) {
+    ///     let first = stream.get_writer();
+    ///     let stream = first.release_lock();
+    ///     let second = stream.get_writer();
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0382
+    /// # use whatwg_streams::WritableStream;
+    /// fn write_twice(stream: WritableStream<u32>) {
+    ///     let first = stream.get_writer();
+    ///     let second = stream.get_writer();
+    /// }
+    /// ```
+    pub fn get_writer(self) -> WritableStreamDefaultWriter<T> {
+        WritableStreamDefaultWriter::new(self)
     }
-}
 
-impl<T: MaybeSend + 'static, Sink> WritableStream<T, Sink>
-where
-    Sink: WritableSink<T> + 'static,
-{
     /// Common constructor logic shared between spawn variants
-    pub(crate) fn new_inner(
+    pub(crate) fn new_inner<Sink: WritableSink<T>>(
         sink: Sink,
         strategy: crate::platform::BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
@@ -454,34 +571,22 @@ where
 
         let ready_waiter = shared.ready_wakers.slot();
         let stream = Self {
-            command_tx,
-            shared,
-            locked: SharedPtr::new(AtomicBool::new(false)),
-            _sink: PhantomData,
-            _state: PhantomData,
+            handle: WritableHandle {
+                controller: controller.into(),
+                command_tx,
+                shared,
+            },
             flush_receiver: None,
             close_receiver: None,
             ready_waiter,
-            controller: controller.into(),
         };
 
         (stream, fut)
     }
-}
 
-impl<T: MaybeSend + 'static, Sink> Clone for WritableStream<T, Sink, Locked> {
-    fn clone(&self) -> Self {
-        Self {
-            command_tx: self.command_tx.clone(),
-            shared: SharedPtr::clone(&self.shared),
-            locked: SharedPtr::clone(&self.locked),
-            _sink: PhantomData,
-            _state: PhantomData,
-            flush_receiver: None,
-            close_receiver: None,
-            ready_waiter: self.shared.ready_wakers.slot(),
-            controller: self.controller.clone(),
-        }
+    /// The transform stream counts these pointers. See [`WritableHandle`].
+    pub(crate) fn controller(&self) -> &SharedPtr<WritableStreamDefaultController> {
+        &self.handle.controller
     }
 }
 

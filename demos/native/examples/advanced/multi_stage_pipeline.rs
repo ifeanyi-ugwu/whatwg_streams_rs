@@ -283,16 +283,16 @@ async fn main() {
             .spawn(tokio::spawn);
     let enricher = TransformStream::builder(MetadataEnricher::default()).spawn(tokio::spawn);
     let compressor = TransformStream::builder(JsonlGzipCompressor::default()).spawn(tokio::spawn);
-    let writer =
+    let mut writer =
         WritableStream::builder(CompressedJsonWriter::new(output_file)).spawn(tokio::spawn);
 
     println!("running: source -> parse -> filter(ERROR,WARN) -> enrich -> gzip -> file");
     let parsed = source.pipe_through(parser, None).spawn(tokio::spawn);
     let filtered = parsed.pipe_through(filter, None).spawn(tokio::spawn);
     let enriched = filtered.pipe_through(enricher, None).spawn(tokio::spawn);
-    let compressed = enriched.pipe_through(compressor, None).spawn(tokio::spawn);
+    let mut compressed = enriched.pipe_through(compressor, None).spawn(tokio::spawn);
     compressed
-        .pipe_to(&writer, None)
+        .pipe_to(&mut writer, None)
         .await
         .expect("pipeline should complete");
 

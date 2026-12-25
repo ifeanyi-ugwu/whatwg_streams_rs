@@ -37,7 +37,7 @@ pub fn run_streaming_element_demo(element_id: &str) {
     let writable = WritableStream::builder(StreamingElementSink { parent: el }).spawn(spawn_local);
 
     spawn_local(async move {
-        let (_lock, writer) = writable.get_writer().unwrap();
+        let writer = writable.get_writer();
         for chunk in [
             "Hello from Rust + WASM!",
             "Streaming into a custom element.",

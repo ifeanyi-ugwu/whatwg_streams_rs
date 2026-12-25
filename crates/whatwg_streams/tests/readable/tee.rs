@@ -33,9 +33,9 @@ impl ReadableSource<u32> for ErroringSource {
 #[tokio::test]
 async fn tee_returns_two_streams() {
     let stream = ReadableStream::from_vec(vec![1u32]).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
     drop(r1);
     drop(r2);
 }
@@ -49,11 +49,10 @@ async fn tee_both_branches_get_all_chunks() {
     let (branch1, branch2) = stream
         .tee()
         .backpressure_mode(BackpressureMode::SpecCompliant)
-        .spawn(tokio::spawn)
-        .unwrap();
+        .spawn(tokio::spawn);
 
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let mut b1 = Vec::new();
     while let Some(v) = r1.read().await.unwrap() {
@@ -73,9 +72,9 @@ async fn tee_both_branches_get_all_chunks() {
 #[tokio::test]
 async fn tee_chunks_are_cloned_independently() {
     let stream = ReadableStream::from_vec(vec![42u32]).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
     assert_eq!(r1.read().await.unwrap(), Some(42));
     assert_eq!(r2.read().await.unwrap(), Some(42));
 }
@@ -86,9 +85,9 @@ async fn tee_chunks_are_cloned_independently() {
 async fn tee_cancelling_one_branch_does_not_affect_the_other() {
     let data = vec![1u32, 2, 3];
     let stream = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     r1.cancel(Some("branch1 done".into())).await.unwrap();
 
@@ -133,9 +132,9 @@ async fn tee_cancelling_both_branches_cancels_original() {
         cancel_count: cancel_count2,
     })
     .spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     r1.cancel(None).await.unwrap();
     r2.cancel(None).await.unwrap();
@@ -159,9 +158,9 @@ async fn tee_source_error_propagates_to_both_branches() {
         max: 1,
     };
     let stream = ReadableStream::builder(source).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     assert_eq!(r1.read().await.unwrap(), Some(1));
     let err1 = r1
@@ -195,10 +194,9 @@ async fn tee_slowest_consumer_mode() {
     let (branch1, branch2) = stream
         .tee()
         .backpressure_mode(BackpressureMode::SlowestConsumer)
-        .spawn(tokio::spawn)
-        .unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+        .spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let (b1, b2) = tokio::join!(
         async {
@@ -226,11 +224,11 @@ async fn tee_slowest_consumer_mode() {
 #[tokio::test]
 async fn tee_prepare_without_spawn() {
     let stream = ReadableStream::from_vec(vec![10u32, 20]).spawn(tokio::spawn);
-    let (branch1, branch2, coord_fut, rfut1, rfut2) = stream.tee().prepare().unwrap();
+    let (branch1, branch2, coord_fut, rfut1, rfut2) = stream.tee().prepare();
     tokio::spawn(async move { futures::join!(coord_fut, rfut1, rfut2) });
 
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     assert_eq!(r1.read().await.unwrap(), Some(10));
     assert_eq!(r1.read().await.unwrap(), Some(20));
@@ -248,11 +246,10 @@ async fn tee_spawn_parts() {
     let stream = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
     let (branch1, branch2) = stream
         .tee()
-        .spawn_parts(tokio::spawn, tokio::spawn, tokio::spawn)
-        .unwrap();
+        .spawn_parts(tokio::spawn, tokio::spawn, tokio::spawn);
 
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let mut b1 = Vec::new();
     while let Some(v) = r1.read().await.unwrap() {
@@ -274,9 +271,9 @@ async fn tee_spawn_parts() {
 async fn tee_cancelling_branch2_does_not_affect_branch1() {
     let data = vec![1u32, 2, 3];
     let stream = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     r2.cancel(Some("branch2 done".into())).await.unwrap();
 
@@ -316,9 +313,9 @@ async fn tee_closing_source_closes_both_branches() {
         idx: 0,
     })
     .spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let mut b1 = Vec::new();
     while let Some(v) = r1.read().await.unwrap() {
@@ -344,9 +341,9 @@ async fn tee_erroring_source_errors_both_branches_with_same_error() {
         max: 0, // error immediately, no chunks
     };
     let stream = ReadableStream::builder(source).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let err1 = r1.read().await.expect_err("branch1 must get source error");
     let err2 = r2.read().await.expect_err("branch2 must get source error");
@@ -364,9 +361,9 @@ async fn tee_erroring_source_errors_both_branches_with_same_error() {
 async fn tee_cancel_branch1_resolves_when_branch2_exhausts_source() {
     let data = vec![1u32, 2, 3];
     let stream = ReadableStream::from_vec(data.clone()).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let cancel = tokio::spawn(async move { r1.cancel(None).await });
 
@@ -395,9 +392,9 @@ async fn tee_cancel_branch1_resolves_when_source_errors() {
     let stream = ReadableStream::builder(source)
         .strategy(CountQueuingStrategy::new(0))
         .spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     // Cancel branch1 — must resolve even though source later errors
     r1.cancel(None).await.unwrap();
@@ -432,9 +429,9 @@ async fn tee_failing_source_cancel_propagates_to_branch_cancel() {
     }
 
     let stream = ReadableStream::builder(ThrowingCancelSource).spawn(tokio::spawn);
-    let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
-    let (_locked, r1) = branch1.get_reader().unwrap();
-    let (_locked, r2) = branch2.get_reader().unwrap();
+    let (branch1, branch2) = stream.tee().spawn(tokio::spawn);
+    let r1 = branch1.get_reader();
+    let r2 = branch2.get_reader();
 
     let r1_cancel = r1.cancel(None).await;
     let r2_cancel = r2.cancel(None).await;
@@ -487,7 +484,7 @@ async fn tee_pulls_source_once_to_fill_branches() {
     })
     .strategy(CountQueuingStrategy::new(0))
     .spawn(tokio::spawn);
-    let (_b1, _b2) = source.tee().spawn(tokio::spawn).unwrap();
+    let (_b1, _b2) = source.tee().spawn(tokio::spawn);
 
     // Let the coordinator run; no branch reads issued.
     for _ in 0..64 {
@@ -533,9 +530,9 @@ async fn tee_does_not_pull_when_source_already_errored() {
         pulls: pulls.clone(),
     })
     .spawn(tokio::spawn);
-    let (b1, b2) = source.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = b1.get_reader().unwrap();
-    let (_l2, r2) = b2.get_reader().unwrap();
+    let (b1, b2) = source.tee().spawn(tokio::spawn);
+    let r1 = b1.get_reader();
+    let r2 = b2.get_reader();
 
     assert!(r1.read().await.is_err(), "branch 1 must error");
     assert!(r2.read().await.is_err(), "branch 2 must error");
@@ -581,9 +578,9 @@ async fn tee_pulls_only_enough_to_fill_emptiest_queue() {
     })
     .strategy(CountQueuingStrategy::new(0))
     .spawn(tokio::spawn);
-    let (b1, b2) = source.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = b1.get_reader().unwrap();
-    let (_l2, r2) = b2.get_reader().unwrap();
+    let (b1, b2) = source.tee().spawn(tokio::spawn);
+    let r1 = b1.get_reader();
+    let r2 = b2.get_reader();
 
     assert_eq!(r1.read().await.unwrap(), Some(0));
     assert_eq!(r2.read().await.unwrap(), Some(0));
@@ -618,9 +615,9 @@ async fn tee_enqueue_then_close_reaches_both_branches() {
     }
 
     let source = ReadableStream::builder(EnqueueThenCloseSource).spawn(tokio::spawn);
-    let (b1, b2) = source.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = b1.get_reader().unwrap();
-    let (_l2, r2) = b2.get_reader().unwrap();
+    let (b1, b2) = source.tee().spawn(tokio::spawn);
+    let r1 = b1.get_reader();
+    let r2 = b2.get_reader();
 
     // Both branches read concurrently (mid-read when the enqueue+close lands).
     let (a1, a2) = tokio::join!(r1.read(), r2.read());
@@ -666,9 +663,9 @@ async fn tee_source_error_while_reading_errors_both_and_stops_pulling() {
         pulls: pulls.clone(),
     })
     .spawn(tokio::spawn);
-    let (b1, b2) = source.tee().spawn(tokio::spawn).unwrap();
-    let (_l1, r1) = b1.get_reader().unwrap();
-    let (_l2, r2) = b2.get_reader().unwrap();
+    let (b1, b2) = source.tee().spawn(tokio::spawn);
+    let r1 = b1.get_reader();
+    let r2 = b2.get_reader();
 
     // Both read → the source pulls and errors → both reads reject.
     let (a1, a2) = tokio::join!(r1.read(), r2.read());

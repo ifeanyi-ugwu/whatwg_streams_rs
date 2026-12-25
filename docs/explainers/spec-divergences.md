@@ -113,8 +113,7 @@ then seals the bucket.
 | **WHATWG spec / WPT** | "The faucet was empty, so I never needed the bucket." | **fulfil** |
 | **This impl** | "You told me to pipe into a *sealed* bucket — an invalid target, whatever the faucet held." | **reject** |
 
-**The mechanic:** `pipe_to` grabs a writer on the destination and checks its state before doing
-anything useful. The destination is already closed, so it bails immediately with
+**The mechanic:** `pipe_to` checks the state of the destination before doing anything useful. The destination is already closed, so it bails immediately with
 `StreamError::Closed` — the same rule as `pipe_to_closed_dest_cancels_source_and_rejects`, with no
 exception carved out for "…but the source happened to be empty." The same goes for a destination that
 has been told to close and has not finished.
@@ -192,8 +191,14 @@ pipe waits for them. The source is cancelled at once in both cases. Pinned by
 
 A destination that has already failed is the reverse case. The spec leaves it alone and rejects at
 once. This pipe always waits for its own writes, and one that is still in the sink may end only when
-the sink is told to abort. The pipe therefore passes the abort on, and ignores what comes of it.
-Pinned by `a_fired_signal_ends_the_write_of_a_destination_that_has_failed`.
+the sink is told to abort. The pipe therefore passes the abort on, and ignores what comes of it. It does
+the same if the signal fires later, while the pipe is waiting for that last write, or for its close
+behind a chunk that was queued before the pipe began. The spec ignores such
+a signal, and here too the pipe returns the error that it had stopped for.
+With `prevent_abort` nothing is passed on. Pinned by
+`a_fired_signal_ends_the_write_of_a_destination_that_has_failed`, `late_signal_ends_a_stuck_write`,
+`late_signal_ends_a_write_that_the_pipe_did_not_make` and
+`late_signal_with_prevent_abort_leaves_the_sink_alone`.
 
 ## 7. `from_vec` and `from_iterator`: the stream closes along with its last item
 

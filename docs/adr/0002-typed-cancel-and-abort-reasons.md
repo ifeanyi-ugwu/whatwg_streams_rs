@@ -71,8 +71,7 @@ closing, closed or dead stream has the kind `BrokenPipe` for all three, and hold
 **States are variants.** A call refused because of the stream's state returns `Closing`,
 `Closed` or `Errored`. A transform ends its sides with `Terminated` or `WritableDropped`,
 and a value that a call cannot take gives `InvalidArgument`. The enum is
-`#[non_exhaustive]`, so a later state is not a breaking change. A call refused because the
-stream is locked has no variant and is told by its message.
+`#[non_exhaustive]`, so a later state is not a breaking change.
 
 **A tee with two reasons joins them.** The source of a tee is cancelled once, with the
 reasons of both branches. The spec passes an array. Here one reason is passed on unchanged,

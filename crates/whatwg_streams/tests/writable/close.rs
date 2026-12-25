@@ -16,7 +16,7 @@ async fn close_calls_sink_close() {
         ..Default::default()
     };
     let stream = WritableStream::builder(sink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     assert!(*closed.lock().unwrap());
 }
@@ -26,7 +26,7 @@ async fn close_calls_sink_close() {
 #[tokio::test]
 async fn close_fulfills_writer_closed_promise() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     writer.closed().await.unwrap();
 }
@@ -44,7 +44,7 @@ async fn close_drains_writes_first() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.write(1u32).await.unwrap();
     writer.write(2u32).await.unwrap();
@@ -59,7 +59,7 @@ async fn close_drains_writes_first() {
 #[tokio::test]
 async fn write_after_close_errors() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     assert!(writer.write(99u32).await.is_err());
 }
@@ -70,7 +70,7 @@ async fn write_after_close_errors() {
 #[tokio::test]
 async fn close_on_already_closed_stream_rejects() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     assert!(writer.close().await.is_err(), "second close() must reject");
 }
@@ -95,7 +95,7 @@ async fn close_on_errored_stream_rejects() {
     }
 
     let stream = WritableStream::builder(FailCloseSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // Drive stream into errored state via a failed close
     let _ = writer.close().await;
     // Any subsequent close must also reject
@@ -132,7 +132,7 @@ async fn concurrent_close_calls_second_rejects() {
     }
 
     let stream = WritableStream::builder(SlowCloseSink { unblock: unblock2 }).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
     let wc = w.clone();
     let close1 = tokio::spawn(async move { wc.close().await });
@@ -156,7 +156,7 @@ async fn concurrent_close_calls_second_rejects() {
 async fn ready_is_fulfilled_when_close_is_called() {
     use futures::FutureExt;
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // ready() should be immediately fulfilled when no backpressure
     assert!(
         writer.ready().now_or_never().is_some(),
@@ -204,7 +204,7 @@ async fn abort_during_pending_close_resolves() {
     }
 
     let stream = WritableStream::builder(SlowCloseSink { unblock: unblock2 }).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     // Start a slow close
@@ -231,7 +231,7 @@ async fn abort_during_pending_close_resolves() {
 async fn ready_is_fulfilled_for_writer_on_closed_stream() {
     use futures::FutureExt;
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     // After close, ready() should resolve immediately (not pend)
     assert!(
@@ -278,7 +278,7 @@ async fn controller_error_during_close_is_discarded() {
     let ctrl = Arc::new(Mutex::new(None));
     let stream =
         WritableStream::builder(ErrorOnCloseSink { ctrl: ctrl.clone() }).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     writer.close().await.expect("close() must resolve");
     writer.closed().await.expect(
@@ -330,7 +330,7 @@ async fn controller_error_during_inflight_close_is_discarded() {
         resolve_close: resolve_close.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     let wc = w.clone();

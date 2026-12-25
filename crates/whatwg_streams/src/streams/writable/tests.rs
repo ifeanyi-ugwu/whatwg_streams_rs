@@ -43,7 +43,7 @@ async fn writes_chunks_to_underlying_sink() {
     let stream = WritableStream::builder(sink.clone())
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     writer
         .write(vec![1, 2, 3])
@@ -94,7 +94,7 @@ async fn handles_basic_write_close_lifecycle() {
     let stream = WritableStream::builder(sink.clone())
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     writer.write(vec![1]).await.expect("write failed");
     writer.write(vec![2]).await.expect("write failed");
@@ -159,7 +159,7 @@ async fn handles_close_and_abort_operations() {
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
 
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     writer
         .abort(Some("test failure".into()))
@@ -174,31 +174,6 @@ async fn handles_close_and_abort_operations() {
 
     let close_result = writer.close().await;
     assert!(close_result.is_err(), "close after abort should fail");
-}
-
-#[tokio_localset_test::localset_test]
-async fn enforces_writer_lock_exclusivity() {
-    let sink = CountingSink::new();
-    let strategy = CountQueuingStrategy::new(10);
-    let stream = WritableStream::builder(sink.clone())
-        .strategy(strategy)
-        .spawn(tokio::task::spawn_local);
-
-    let (_locked_stream, writer1) = stream.get_writer().expect("first get_writer failed");
-
-    // Second writer acquisition should fail
-    let second_writer_result = stream.get_writer();
-    assert!(
-        second_writer_result.is_err(),
-        "second get_writer should fail when locked"
-    );
-
-    writer1.release_lock().expect("release_lock failed");
-
-    // Now acquisition should succeed
-    let (_locked_stream2, _writer2) = stream
-        .get_writer()
-        .expect("get_writer after release failed");
 }
 
 #[tokio_localset_test::localset_test]
@@ -246,7 +221,8 @@ async fn applies_backpressure_correctly() {
     let stream = WritableStream::builder(sink)
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let shared = stream.handle.shared.clone();
+    let writer = stream.get_writer();
     let writer = SharedPtr::new(writer);
 
     // First write starts but blocks in sink.
@@ -257,7 +233,7 @@ async fn applies_backpressure_correctly() {
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     assert!(
-        stream.shared.readiness().is_pending(),
+        shared.readiness().is_pending(),
         "backpressure must be active while a write is in-flight (HWM=1)"
     );
 
@@ -266,7 +242,7 @@ async fn applies_backpressure_correctly() {
     let write2 = tokio::task::spawn_local(async move { writer_clone_2.write(vec![2]).await });
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    assert!(stream.shared.readiness().is_pending());
+    assert!(shared.readiness().is_pending());
 
     // Ready should be pending during backpressure
     let ready_fut = writer.ready();
@@ -293,7 +269,7 @@ async fn applies_backpressure_correctly() {
         .expect("write2 failed");
 
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    assert!(!stream.shared.readiness().is_pending());
+    assert!(!shared.readiness().is_pending());
 
     let ready_result = ready_fut.await;
     assert!(
@@ -320,7 +296,7 @@ async fn desired_size_returns_none_when_closed_or_errored() {
     // closed → Some(0)
     {
         let stream = WritableStream::builder(DummySink).spawn(tokio::task::spawn_local);
-        let (_locked, writer) = stream.get_writer().expect("get writer");
+        let writer = stream.get_writer();
         writer.close().await.expect("close");
         assert_eq!(
             writer.desired_size(),
@@ -343,7 +319,7 @@ async fn desired_size_returns_none_when_closed_or_errored() {
             }
         }
         let stream = WritableStream::builder(AlwaysFailSink).spawn(tokio::task::spawn_local);
-        let (_locked, writer) = stream.get_writer().expect("get writer");
+        let writer = stream.get_writer();
         let _ = writer.write(1u32).await; // force errored state
         assert_eq!(
             writer.desired_size(),
@@ -391,15 +367,16 @@ async fn propagates_sink_errors_to_stream() {
     let stream = WritableStream::builder(sink.clone())
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
+    let shared = stream.handle.shared.clone();
 
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     let write_result = writer.write(vec![1]).await;
     assert!(write_result.is_err(), "write should error on sink failure");
     assert!(sink.did_error(), "sink error flag should be set");
 
-    assert!(matches!(stream.shared.state(), StreamState::Errored(_)));
-    assert!(!stream.shared.readiness().is_pending());
+    assert!(matches!(shared.state(), StreamState::Errored(_)));
+    assert!(!shared.readiness().is_pending());
 
     let close_result = writer.close().await;
     assert!(
@@ -421,7 +398,7 @@ async fn writer_enqueue_when_ready_respects_backpressure() {
     let stream = WritableStream::builder(sink.clone())
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     writer
         .enqueue_when_ready(vec![1, 2, 3])
@@ -442,7 +419,7 @@ async fn handles_multiple_close_calls_idempotently() {
     let stream = WritableStream::builder(DummySink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     // Per spec: first close() succeeds; subsequent close() calls on an already-closed
     // or closing stream must reject (WPT close.any.js tests 24 and 25).
@@ -468,7 +445,7 @@ async fn rejects_operations_after_close() {
     let stream = WritableStream::builder(DummySink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
 
     writer.close().await.expect("close failed");
 
@@ -518,7 +495,7 @@ async fn ready_future_resolves_when_no_backpressure() {
     let stream = WritableStream::builder(sink)
         .strategy(strategy)
         .spawn(tokio::task::spawn_local);
-    let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
+    let writer = stream.get_writer();
     let writer = SharedPtr::new(writer);
 
     // Start first write

@@ -64,7 +64,7 @@ async fn main() {
 
     let archive_file = "archive_output.tar.gz";
     let sink = WritableStream::builder(TarGzWriter::new(archive_file)).spawn(tokio::spawn);
-    let (_lock, writer) = sink.get_writer().expect("a fresh stream is unlocked");
+    let writer = sink.get_writer();
 
     // The builder writes into an owned Vec; after each file, drain what it produced and
     // hand that chunk to the stream, so only one file's tar block is buffered at a time.

@@ -1,6 +1,5 @@
-use super::{PendingFlush, StreamCommand, StreamState, WritableSink, WritableStream};
+use super::{PendingFlush, StreamCommand, StreamState, WritableStream};
 use crate::platform::MaybeSend;
-use crate::streams::Unlocked;
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
 use futures::channel::oneshot;
@@ -9,39 +8,35 @@ use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-impl<T, SinkType> futures::Sink<T> for WritableStream<T, SinkType, Unlocked>
-where
-    T: MaybeSend + 'static,
-    SinkType: WritableSink<T> + 'static,
-{
+impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
     type Error = StreamError;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.shared.poll_accepting(&self.ready_waiter, cx)
+        self.handle.shared.poll_accepting(&self.ready_waiter, cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
-        // `poll_ready` answered for a moment that has passed, and another handle may have filled
-        // the queue since. Its promise still holds: a full queue does not reject the item.
-        self.submit_write(item, None)
+        // `poll_ready` answered for a moment that has passed, and a writer may have filled the queue
+        // since. Its promise still holds: a full queue does not reject the item.
+        Ok(self.handle.submit_write(item, None)?)
     }
 
-    /// Finishes once every write accepted by the stream has reached the sink, those made through
-    /// other handles included.
+    /// Finishes once every write accepted by the stream has reached the sink, those made through a
+    /// writer included.
     ///
     /// A flush whose future was dropped is picked up by the next one, which cannot tell which
-    /// writes came in between. It therefore flushes again if any did, so it can stay pending for
-    /// as long as another handle keeps writing.
+    /// writes came in between. It therefore flushes again if any did.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let Some(error) = self.shared.state().error() {
+        if let Some(error) = self.handle.shared.state().error() {
             return Poll::Ready(Err(error.clone()));
         }
         loop {
             let mut flush = match self.as_mut().project().flush_receiver.take() {
                 Some(flush) => flush,
                 None => {
-                    let accepted = self.shared.requests.accepted();
+                    let accepted = self.handle.shared.requests.accepted();
                     let (completion, result) = oneshot::channel();
-                    self.send_command(StreamCommand::Flush { completion })?;
+                    self.handle
+                        .send_command(StreamCommand::Flush { completion })?;
                     PendingFlush { result, accepted }
                 }
             };
@@ -50,7 +45,8 @@ where
                     *self.project().flush_receiver = Some(flush);
                     return Poll::Pending;
                 }
-                Poll::Ready(Ok(())) if flush.accepted != self.shared.requests.accepted() => {}
+                Poll::Ready(Ok(())) if flush.accepted != self.handle.shared.requests.accepted() => {
+                }
                 Poll::Ready(result) => return Poll::Ready(result),
             }
         }
@@ -59,14 +55,14 @@ where
     /// Resolves at once if the stream is already closed. Fails if it is closing because of an
     /// earlier call to its own `close()`.
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        match self.shared.state() {
+        match self.handle.shared.state() {
             StreamState::Closed => return Poll::Ready(Ok(())),
             StreamState::Errored(error) => return Poll::Ready(Err(error)),
             StreamState::Writable | StreamState::Erroring(_) => {}
         }
         let mut result = match self.as_mut().project().close_receiver.take() {
             Some(result) => result,
-            None => self.start_close()?,
+            None => self.handle.request_close()?,
         };
         let closed = poll_completion(&mut result, cx);
         if closed.is_pending() {
@@ -94,10 +90,9 @@ fn io_error(error: StreamError) -> IoError {
     }
 }
 
-impl<T, Sink> AsyncWrite for WritableStream<T, Sink, Unlocked>
+impl<T> AsyncWrite for WritableStream<T>
 where
     T: for<'a> From<&'a [u8]> + MaybeSend + 'static,
-    Sink: WritableSink<T> + 'static,
 {
     /// Takes the bytes as one chunk as soon as the queue has room, without waiting for the
     /// sink. If the sink then fails to write them, the next write, flush or close says so.
@@ -109,8 +104,10 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        ready!(self.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
-        self.submit_write(T::from(buf), None).map_err(io_error)?;
+        ready!(self.handle.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
+        self.handle
+            .submit_write(T::from(buf), None)
+            .map_err(|refused| io_error(refused.error))?;
         Poll::Ready(Ok(buf.len()))
     }
 

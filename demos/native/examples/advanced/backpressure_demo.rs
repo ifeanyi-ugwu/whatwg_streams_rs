@@ -63,13 +63,13 @@ impl WritableSink<usize> for SlowConsumer {
 
 #[tokio::main]
 async fn main() {
-    let source = ReadableStream::builder(FastProducer::new(20))
+    let mut source = ReadableStream::builder(FastProducer::new(20))
         .strategy(CountQueuingStrategy::new(5))
         .spawn(tokio::spawn);
-    let sink = WritableStream::builder(SlowConsumer).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(SlowConsumer).spawn(tokio::spawn);
 
     source
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 }

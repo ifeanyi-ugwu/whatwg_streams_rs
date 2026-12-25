@@ -113,8 +113,8 @@ mod stuck_call {
         run(move || async move {
             let (stream, events) = stuck_in(call);
             let (readable, writable) = stream.split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
             let write = writer.write(1);
             settle().await;
 
@@ -147,8 +147,8 @@ mod stuck_call {
         run(|| async {
             let (stream, events) = stuck_in(Call::Transform);
             let (readable, writable) = stream.split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
             let write = writer.write(1);
             settle().await;
 
@@ -177,10 +177,11 @@ mod stuck_call {
                     for writable_first in [true, false] {
                         let (stream, events) = stuck_in(call);
                         let (readable, writable) = stream.split();
+                        let writer = writable.get_writer();
                         if with_a_write {
-                            let (_locked, writer) = writable.get_writer().unwrap();
                             writer.enqueue(1).unwrap();
                         }
+                        let writable = writer.release_lock();
                         settle().await;
                         if writable_first {
                             drop(writable);
@@ -218,10 +219,11 @@ mod stuck_call {
                 for keep_readable in [true, false] {
                     let (stream, events) = stuck_in(call);
                     let (readable, writable) = stream.split();
+                    let writer = writable.get_writer();
                     if with_a_write {
-                        let (_locked, writer) = writable.get_writer().unwrap();
                         writer.enqueue(1).unwrap();
                     }
+                    let writable = writer.release_lock();
                     settle().await;
                     let _kept = if keep_readable {
                         drop(writable);
@@ -248,17 +250,16 @@ mod stuck_call {
         run(|| async {
             let (stream, events) = stuck_in(Call::Transform);
             let (readable, writable) = stream.split();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                writer.enqueue(1).unwrap();
-                settle().await;
-                drop(readable);
-                settle().await;
-                let mut abort = Box::pin(writer.abort(Some("stop".into())));
-                let _ = futures::poll!(&mut abort);
-                settle().await;
-            }
-            drop(writable);
+            let writer = writable.get_writer();
+            writer.enqueue(1).unwrap();
+            settle().await;
+            drop(readable);
+            settle().await;
+            let mut abort = Box::pin(writer.abort(Some("stop".into())));
+            let _ = futures::poll!(&mut abort);
+            settle().await;
+            drop(abort);
+            drop(writer);
             settle().await;
             assert_eq!(events.seen(), ["call dropped", "transformer dropped"]);
         });
@@ -271,17 +272,16 @@ mod stuck_call {
         run(|| async {
             let (stream, events) = stuck_in(Call::Start);
             let (readable, writable) = stream.split();
-            {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                let mut close = Box::pin(writer.close());
-                assert!(futures::poll!(&mut close).is_pending());
-                settle().await;
-                let mut abort = Box::pin(writer.abort(Some("stop".into())));
-                assert!(futures::poll!(&mut abort).is_pending());
-                settle().await;
-            }
+            let writer = writable.get_writer();
+            let mut close = Box::pin(writer.close());
+            assert!(futures::poll!(&mut close).is_pending());
+            settle().await;
+            let mut abort = Box::pin(writer.abort(Some("stop".into())));
+            assert!(futures::poll!(&mut abort).is_pending());
+            settle().await;
+            drop((close, abort));
             drop(readable);
-            drop(writable);
+            drop(writer);
             settle().await;
             assert_eq!(
                 events.seen(),
@@ -304,13 +304,11 @@ mod stuck_call {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let write = {
-                let (_locked, writer) = writable.get_writer().unwrap();
-                writer.write(1)
-            };
+            let writer = writable.get_writer();
+            let write = writer.write(1);
             settle().await;
             drop(readable);
-            drop(writable);
+            drop(writer);
             assert_eq!(message(timeout(write).await), "bad chunk");
         });
     }
@@ -323,15 +321,14 @@ mod stuck_call {
             for call in [Call::Start, Call::Transform] {
                 let (stream, events) = stuck_in(call);
                 let (readable, writable) = stream.split();
-                {
-                    let (_locked, writer) = writable.get_writer().unwrap();
-                    writer.enqueue(1).unwrap();
-                    settle().await;
-                    let mut abort = Box::pin(writer.abort(Some("stop".into())));
-                    assert!(futures::poll!(&mut abort).is_pending());
-                }
+                let writer = writable.get_writer();
+                writer.enqueue(1).unwrap();
+                settle().await;
+                let mut abort = Box::pin(writer.abort(Some("stop".into())));
+                assert!(futures::poll!(&mut abort).is_pending());
+                drop(abort);
                 drop(readable);
-                drop(writable);
+                drop(writer);
                 settle().await;
                 assert_eq!(
                     events.seen(),
@@ -363,22 +360,18 @@ mod stuck_call {
                     .readable_strategy(CountQueuingStrategy::new(1))
                     .spawn_parts(spawn, spawn, spawn)
                     .split();
-                let (locked, writer) = writable.get_writer().unwrap();
+                let writer = writable.get_writer();
                 writer.enqueue(1).unwrap();
                 assert_eq!(timeout(entered.recv()).await, Some(()));
 
-                let barrier = Arc::new(std::sync::Barrier::new(3));
-                let dropper = |handles: Box<dyn Send>| {
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let dropper = {
                     let barrier = barrier.clone();
                     std::thread::spawn(move || {
                         barrier.wait();
-                        drop(handles);
+                        drop(writer);
                     })
                 };
-                let droppers = [
-                    dropper(Box::new((locked, writer))),
-                    dropper(Box::new(writable)),
-                ];
                 // The transform task has to be waiting for the writable side already.
                 drop(readable);
                 tokio::task::yield_now().await;
@@ -388,9 +381,7 @@ mod stuck_call {
                     None,
                     "transformer still alive in round {round}"
                 );
-                for dropper in droppers {
-                    dropper.join().unwrap();
-                }
+                dropper.join().unwrap();
             }
         });
 
@@ -430,16 +421,16 @@ mod stuck_call {
         }
         run(|| async {
             let (transform, events) = stuck_in(Call::Transform);
-            let (output, upstream) = ReadableStream::from_vec(vec![1, 2, 3])
+            let (mut output, upstream) = ReadableStream::from_vec(vec![1, 2, 3])
                 .spawn(spawn)
                 .pipe_through(transform, None)
                 .prepare();
             let upstream = spawn(upstream);
             let sink = Captured::default();
-            let destination = WritableStream::builder(Fails(sink.clone())).spawn(spawn);
+            let mut destination = WritableStream::builder(Fails(sink.clone())).spawn(spawn);
 
             let (piped, ()) = timeout(async {
-                futures::join!(output.pipe_to(&destination, None), async {
+                futures::join!(output.pipe_to(&mut destination, None), async {
                     settle().await;
                     let controller = sink.lock().unwrap().clone().expect("start() has run");
                     controller.error("disk full".into());
@@ -488,8 +479,8 @@ mod started_write {
                     .readable_strategy(CountQueuingStrategy::new(high_water_mark))
                     .spawn(spawn)
                     .split();
-                let (_locked, reader) = readable.get_reader().unwrap();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let reader = readable.get_reader();
+                let writer = writable.get_writer();
                 let mut read = Box::pin(reader.read());
                 assert!(futures::poll!(&mut read).is_pending());
                 settle().await;
@@ -543,8 +534,8 @@ mod terminate {
                     .readable_strategy(CountQueuingStrategy::new(1))
                     .spawn(spawn)
                     .split();
-                let (_locked, reader) = readable.get_reader().unwrap();
-                let (_locked, writer) = writable.get_writer().unwrap();
+                let reader = readable.get_reader();
+                let writer = writable.get_writer();
                 assert_eq!(timeout(writer.write(1)).await, Ok(()));
                 if enqueue_first {
                     assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
@@ -569,8 +560,8 @@ mod terminate {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
             assert_eq!(timeout(writer.write(1)).await, Ok(()));
             assert_eq!(message(timeout(writer.closed()).await), "bad chunk");
             assert_eq!(message(timeout(reader.read()).await), "bad chunk");
@@ -608,8 +599,8 @@ mod terminate {
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
                 .split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let reader = readable.get_reader();
+            let writer = writable.get_writer();
             let write = with_a_write.then(|| writer.write(1));
             settle().await;
             let cancelled = timeout(reader.cancel(Some("enough".into()))).await;

@@ -120,19 +120,19 @@ pub async fn start_proxy() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let c2u_read =
                     ReadableStream::builder_bytes(WebSocketByobSource::new(client_stream))
                         .spawn(tokio::spawn);
-                let (_, client_reader) = c2u_read.get_byob_reader().expect("unlocked");
+                let client_reader = c2u_read.get_byob_reader();
                 let u_write =
                     WritableStream::builder(WebSocketSink::new(upstream_sink)).spawn(tokio::spawn);
-                let (_, upstream_writer) = u_write.get_writer().expect("unlocked");
+                let upstream_writer = u_write.get_writer();
 
                 // upstream -> client
                 let u2c_read =
                     ReadableStream::builder_bytes(WebSocketByobSource::new(upstream_stream))
                         .spawn(tokio::spawn);
-                let (_, upstream_reader) = u2c_read.get_byob_reader().expect("unlocked");
+                let upstream_reader = u2c_read.get_byob_reader();
                 let c_write =
                     WritableStream::builder(WebSocketSink::new(client_sink)).spawn(tokio::spawn);
-                let (_, client_writer) = c_write.get_writer().expect("unlocked");
+                let client_writer = c_write.get_writer();
 
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];

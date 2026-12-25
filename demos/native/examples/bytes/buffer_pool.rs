@@ -104,9 +104,7 @@ async fn main() {
     let pool = BufferPool::new(4 * 1024, 4);
     let file = File::open(demo_path).await.expect("open demo file");
     let stream = ReadableStream::builder_bytes(FileByteSource { file }).spawn(tokio::spawn);
-    let (_lock, reader) = stream
-        .get_byob_reader()
-        .expect("a fresh stream is unlocked");
+    let reader = stream.get_byob_reader();
 
     let mut total = 0;
     loop {

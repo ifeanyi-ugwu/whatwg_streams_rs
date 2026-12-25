@@ -27,7 +27,7 @@ async fn abort_calls_sink_abort_with_reason() {
         ..Default::default()
     };
     let stream = WritableStream::builder(sink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(Some("abort reason".into())).await.unwrap();
     assert_eq!(aborted.lock().unwrap().as_deref(), Some("abort reason"));
 }
@@ -37,7 +37,7 @@ async fn abort_calls_sink_abort_with_reason() {
 #[tokio::test]
 async fn abort_prevents_further_writes() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(None).await.unwrap();
     assert!(writer.write(1u32).await.is_err());
 }
@@ -47,7 +47,7 @@ async fn abort_prevents_further_writes() {
 #[tokio::test]
 async fn write_after_abort_errors() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(Some("reason".into())).await.unwrap();
     assert!(writer.write(42u32).await.is_err());
 }
@@ -57,7 +57,7 @@ async fn write_after_abort_errors() {
 #[tokio::test]
 async fn close_after_abort_errors() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(None).await.unwrap();
     assert!(writer.close().await.is_err());
 }
@@ -67,7 +67,7 @@ async fn close_after_abort_errors() {
 #[tokio::test]
 async fn write_rejection_errors_stream() {
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(writer.write(1u32).await.is_err());
     assert!(writer.write(2u32).await.is_err());
 }
@@ -80,7 +80,7 @@ async fn write_rejection_errors_stream() {
 #[tokio::test]
 async fn abort_puts_stream_in_errored_state_with_reason() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(Some("abort reason".into())).await.unwrap();
     // After abort, writes must fail with the abort reason
     let err = writer
@@ -122,7 +122,7 @@ async fn abort_rejects_queued_writes_but_in_flight_finishes() {
     let stream = WritableStream::builder(SlowWriteSink { unblock: unblock2 })
         .strategy(whatwg_streams::CountQueuingStrategy::new(5))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     // write(1) is dispatched to the sink and blocks there — it is the in-flight write.
@@ -190,7 +190,7 @@ async fn sink_reads_abort_reason_during_in_flight_write() {
         observed: observed.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     // Enqueue a write; it parks in the sink on abort_future(). Hold the future so
     // its completion channel stays open until abort resolves it.
@@ -227,7 +227,7 @@ async fn abort_succeeds_without_sink_abort_impl() {
     }
 
     let stream = WritableStream::builder(NoAbortSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(
         writer.abort(None).await.is_ok(),
         "abort() must succeed when sink has no abort impl"
@@ -240,7 +240,7 @@ async fn abort_succeeds_without_sink_abort_impl() {
 #[tokio::test]
 async fn abort_is_idempotent() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(Some("first".into())).await.unwrap();
     // Second abort on an already-errored stream must also resolve (not reject)
     let second = writer.abort(Some("second".into())).await;
@@ -268,7 +268,7 @@ async fn abort_on_errored_stream_fulfills() {
     }
 
     let stream = WritableStream::builder(FailSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // Force stream into errored state
     let _ = writer.write(1u32).await;
     // Abort on an errored stream must fulfill with Ok
@@ -284,7 +284,7 @@ async fn abort_on_errored_stream_fulfills() {
 #[tokio::test]
 async fn abort_with_no_reason_succeeds() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // abort(None) must succeed (not panic or error)
     writer.abort(None).await.unwrap();
     // Stream is errored — writes must fail
@@ -335,7 +335,7 @@ async fn sink_abort_waits_for_inflight_write() {
         unblock: unblock2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     // Start slow write
@@ -381,7 +381,7 @@ async fn sink_abort_throws_rejects_abort_promise() {
     }
 
     let stream = WritableStream::builder(ThrowingAbortSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let result = writer.abort(Some("reason".into())).await;
     assert!(
         result.is_err(),
@@ -434,7 +434,7 @@ async fn sink_abort_not_called_when_close_already_started() {
         unblock: unblock2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     // Start slow close — inflight
@@ -498,7 +498,7 @@ async fn abort_during_write_with_queued_close_still_calls_sink_abort() {
     })
     .strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     // Start a slow write (will block), queue a close, then abort
@@ -569,7 +569,7 @@ async fn sink_abort_waits_for_slow_start() {
         unblock: unblock2,
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     let wa = w.clone();
@@ -607,7 +607,7 @@ async fn abort_resolves_even_when_start_rejects() {
     }
 
     let stream = WritableStream::builder(FailStartSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     // Even though start() will reject, abort() must resolve (not reject)
     let result = writer.abort(None).await;
     assert!(
@@ -644,7 +644,7 @@ async fn abort_succeeds_despite_write_rejection() {
     let stream = WritableStream::builder(FailWriteSink { unblock: unblock2 })
         .strategy(whatwg_streams::CountQueuingStrategy::new(4))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let w = Arc::new(writer);
 
     let wc = w.clone();
@@ -712,7 +712,7 @@ async fn abort_before_start_rejects_pending_ready_and_write() {
     })
     .strategy(whatwg_streams::CountQueuingStrategy::new(0))
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let writer = Arc::new(writer);
 
     // A write and a ready() wait, both pending while start() is still blocked.
@@ -782,7 +782,7 @@ async fn abort_error_not_overwritten_by_later_write_rejection() {
         release: release.clone(),
     })
     .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.ready().await.unwrap();
 
     let write_fut = writer.write(1u32);

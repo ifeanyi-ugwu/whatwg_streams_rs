@@ -125,13 +125,13 @@ pub fn run_png_chunks_demo(url: String, output_id: String) {
 
         let source = ReadableStream::builder(FetchByteSource { reader }).spawn(spawn_local);
         let parser = TransformStream::builder(PngChunkParser::default()).spawn(spawn_local);
-        let sink = WritableStream::builder(ChunkListSink {
+        let mut sink = WritableStream::builder(ChunkListSink {
             parent: parent.clone(),
         })
         .spawn(spawn_local);
 
-        let chunks = source.pipe_through(parser, None).spawn(spawn_local);
-        chunks.pipe_to(&sink, None).await.unwrap();
+        let mut chunks = source.pipe_through(parser, None).spawn(spawn_local);
+        chunks.pipe_to(&mut sink, None).await.unwrap();
 
         // Completion marker. If this never appears, the stream isn't reaching its end.
         let done = document.create_element("div").unwrap();

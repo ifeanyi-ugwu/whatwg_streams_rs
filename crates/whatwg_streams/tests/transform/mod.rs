@@ -71,8 +71,8 @@ async fn transform_passes_chunks_through() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     writer.write(2u32).await.unwrap();
@@ -94,8 +94,8 @@ async fn transform_changes_chunk_type() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write("hello".to_string()).await.unwrap();
     writer.write("world".to_string()).await.unwrap();
@@ -115,8 +115,8 @@ async fn transform_can_filter_chunks() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     for i in 1i32..=5 {
         writer.write(i).await.unwrap();
@@ -136,8 +136,8 @@ async fn transform_can_filter_chunks() {
 async fn closing_writable_closes_readable() {
     let ts = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.close().await.unwrap();
     assert_eq!(reader.read().await.unwrap(), None);
@@ -154,8 +154,8 @@ async fn closing_writable_closes_readable_under_backpressure() {
         .readable_strategy(CountQueuingStrategy::new(0))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.close().await.unwrap();
     assert_eq!(reader.read().await.unwrap(), None);
@@ -169,8 +169,8 @@ async fn closing_writable_closes_readable_under_backpressure() {
 async fn transform_error_errors_both_sides() {
     let ts = TransformStream::builder(ErrorOnThreeT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // JS WPT fires all writes and reads concurrently via Promise.all(). With HWM=1,
     // write(2) blocks until chunk 1 is consumed, so the two sides must run concurrently.
@@ -200,8 +200,8 @@ async fn abort_writable_errors_readable() {
         .readable_strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     assert_eq!(reader.read().await.unwrap(), Some(2));
@@ -254,8 +254,8 @@ async fn flush_called_on_writable_close() {
     .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is flush
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     writer.close().await.unwrap();
@@ -291,8 +291,8 @@ async fn terminate_closes_readable_side() {
         .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is terminate
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
 
@@ -324,8 +324,8 @@ async fn terminate_errors_writable_side() {
         .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is terminate
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // First write triggers terminate() — readable gets the chunk, writable errors
     writer.write(1u32).await.unwrap();
@@ -364,8 +364,8 @@ async fn terminate_in_start_closes_immediately() {
 
     let ts = TransformStream::builder(TerminateOnStartT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Readable is already closed — reads return None immediately
     assert_eq!(reader.read().await.unwrap(), None);
@@ -400,8 +400,8 @@ async fn terminate_in_flush_closes_after_chunks() {
 
     let ts = TransformStream::builder(TerminateInFlushT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // JS WPT uses Promise.all([write1, write2, close, read1, read2, read3]) — all
     // concurrent.  With HWM=1 write(2) blocks until chunk 1 is consumed, so the
@@ -451,8 +451,8 @@ async fn controller_desired_size_reflects_readable_hwm() {
     .readable_strategy(CountQueuingStrategy::new(4))
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, _reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let _reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     tokio::task::yield_now().await;
@@ -470,8 +470,8 @@ async fn controller_desired_size_reflects_readable_hwm() {
 async fn cancel_readable_errors_writable() {
     let ts = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     reader.cancel(Some("consumer done".into())).await.unwrap();
 
@@ -500,8 +500,8 @@ async fn cancel_readable_reason_propagates_to_writable() {
 
     let ts = TransformStream::builder(TrackingT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     reader.cancel(Some("the reason".into())).await.unwrap();
 
@@ -520,7 +520,7 @@ async fn cancel_readable_reason_propagates_to_writable() {
 async fn cancel_readable_subsequent_reads_return_none() {
     let ts = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let (readable, _writable) = ts.split();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let reader = readable.get_reader();
 
     reader.cancel(None).await.unwrap();
     // After cancel, reads should return None (stream closed from reader's perspective)
@@ -561,7 +561,7 @@ async fn cancel_readable_calls_transformer_cancel() {
     })
     .spawn(tokio::spawn);
     let (readable, _writable) = ts.split();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let reader = readable.get_reader();
 
     reader.cancel(Some("done reading".into())).await.unwrap();
 
@@ -606,7 +606,7 @@ async fn abort_writable_calls_transformer_cancel() {
     })
     .spawn(tokio::spawn);
     let (_readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
+    let writer = writable.get_writer();
 
     writer.abort(Some("aborting".into())).await.unwrap();
 
@@ -640,7 +640,7 @@ async fn cancel_that_throws_rejects_readable_cancel() {
 
     let ts = TransformStream::builder(RejectingT).spawn(tokio::spawn);
     let (readable, _writable) = ts.split();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let reader = readable.get_reader();
 
     let result = reader.cancel(None).await;
     assert!(
@@ -673,7 +673,7 @@ async fn abort_that_throws_rejects_writable_abort() {
 
     let ts = TransformStream::builder(RejectingT).spawn(tokio::spawn);
     let (_readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
+    let writer = writable.get_writer();
 
     let result = writer.abort(None).await;
     assert!(
@@ -707,8 +707,8 @@ async fn close_rejects_when_parallel_cancel_throws() {
 
     let ts = TransformStream::builder(ThrowingCancelT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Fire both concurrently — select! in the transform task will pick one
     let cancel_fut = tokio::spawn(async move { reader.cancel(Some("reason".into())).await });
@@ -768,8 +768,8 @@ async fn cancel_calling_controller_error_rejects_cancel_and_parallel_close() {
     let ctrl = Arc::new(Mutex::new(None));
     let ts = TransformStream::builder(ErrorOnCancelT { ctrl: ctrl.clone() }).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_rl, reader) = readable.get_reader().unwrap();
-    let (_wl, writer) = writable.get_writer().unwrap();
+    let reader = readable.get_reader();
+    let writer = writable.get_writer();
 
     let cancel_fut = tokio::spawn(async move { reader.cancel(Some("original".into())).await });
     let close_fut = tokio::spawn(async move { writer.close().await });
@@ -829,8 +829,8 @@ async fn abort_calling_controller_error_rejects_abort_and_later_cancel() {
     let ctrl = Arc::new(Mutex::new(None));
     let ts = TransformStream::builder(ErrorOnCancelT { ctrl: ctrl.clone() }).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_rl, reader) = readable.get_reader().unwrap();
-    let (_wl, writer) = writable.get_writer().unwrap();
+    let reader = readable.get_reader();
+    let writer = writable.get_writer();
 
     let abort_err = writer
         .abort(Some("original".into()))
@@ -887,8 +887,8 @@ async fn concurrent_cancel_and_close_call_cancel_at_most_once() {
     })
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     let cancel_fut = tokio::spawn(async move { reader.cancel(None).await });
     let close_fut = tokio::spawn(async move { writer.close().await });
@@ -950,8 +950,8 @@ async fn close_flush_wins_over_parallel_cancel() {
     })
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Close the writable first; flush() runs as part of closing (close wins the race).
     let close_fut = tokio::spawn(async move { writer.close().await });
@@ -1022,8 +1022,8 @@ async fn transform_desired_size_reflects_readable_hwm() {
         .readable_strategy(CountQueuingStrategy::new(2))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     writer.write(2u32).await.unwrap();
@@ -1080,8 +1080,8 @@ async fn transform_desired_size_goes_negative_when_over_hwm() {
     .readable_strategy(CountQueuingStrategy::new(1)) // HWM=1
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(0u32).await.unwrap();
 
@@ -1134,8 +1134,8 @@ async fn transform_backpressure_blocks_second_write_until_consumer_reads() {
     .spawn(tokio::spawn);
 
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // First write: transform fires, chunk enqueued into readable
     writer.write(1u32).await.unwrap();
@@ -1188,8 +1188,8 @@ async fn transform_no_backpressure_when_reader_keeps_up() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     for i in 1u32..=5 {
         writer.write(i).await.unwrap();
@@ -1226,7 +1226,7 @@ async fn transform_discard_keeps_all_writes_completing() {
         .readable_strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (_readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
+    let writer = writable.get_writer();
 
     // All 4 writes must complete — discard means no backpressure ever builds
     for i in 0u32..4 {
@@ -1245,8 +1245,8 @@ async fn writer_closed_rejects_after_readable_cancel() {
         .readable_strategy(whatwg_streams::CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     reader
         .cancel(Some("consumer cancelled".into()))
@@ -1301,8 +1301,8 @@ async fn readable_cancel_clears_backpressure_and_closes_writer() {
         .spawn(tokio::spawn);
 
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // First write fills the readable queue (HWM=1) → backpressure
     writer.write(1u32).await.unwrap();
@@ -1358,8 +1358,8 @@ async fn abort_rejects_queued_write_through_transform() {
         .readable_strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, _reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let _reader = readable.get_reader();
 
     let w = Arc::new(writer);
     // write(1) is in flight (its transform is blocked on the gate).
@@ -1430,7 +1430,7 @@ async fn no_transforms_without_reader_at_hwm0() {
     .readable_strategy(CountQueuingStrategy::new(0)) // HWM=0 → no transforms without reader
     .spawn(tokio::spawn);
     let (_readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
+    let writer = writable.get_writer();
 
     // Spawn a write — it must stay pending because of backpressure (HWM=0, no reader)
     let w = Arc::new(writer);
@@ -1463,8 +1463,8 @@ async fn writer_closed_rejects_after_readable_cancel_hwm0() {
         .readable_strategy(CountQueuingStrategy::new(0))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     reader.cancel(Some("done".into())).await.unwrap();
 
@@ -1490,8 +1490,8 @@ async fn read_before_write_delivers_chunk() {
         .readable_strategy(whatwg_streams::CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_locked, writer) = writable.get_writer().unwrap();
-    let (_locked, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Spawn the read first — it will pend until a chunk arrives
     let read_fut = tokio::spawn(async move { reader.read().await });
@@ -1537,8 +1537,8 @@ async fn flush_error_errors_both_sides() {
         .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is flush error
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1u32).await.unwrap();
     // close triggers flush(), which errors → both sides errored, close rejects.
@@ -1588,8 +1588,8 @@ async fn start_rejection_errors_stream() {
 
     let ts = TransformStream::builder(FailStartT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     assert!(
         writer.write(1u32).await.is_err(),
@@ -1607,8 +1607,8 @@ async fn start_rejection_errors_stream() {
 async fn abort_reason_propagates_to_readable() {
     let ts = TransformStream::builder(DoubleT).spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer
         .abort(Some("custom abort reason".into()))
@@ -1663,8 +1663,8 @@ async fn close_waits_for_in_flight_transform() {
     .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is close ordering
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Queue chunk 1: transform(1) starts and blocks.
     writer.enqueue(1u32).unwrap();
@@ -1722,8 +1722,8 @@ async fn enqueue_after_terminate_errors() {
     .readable_strategy(CountQueuingStrategy::new(1)) // incidental buffer; subject is terminate guard
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     let _ = writer.write(1u32).await;
     // terminate() closes the readable side.
@@ -1794,8 +1794,8 @@ async fn default_strategy_hwms() {
     })
     .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, _reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let _reader = readable.get_reader();
     for _ in 0..5 {
         tokio::task::yield_now().await;
     }
@@ -1843,8 +1843,8 @@ async fn transform_throw_after_terminate_errors_readable() {
         .readable_strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // The write triggers transform(), which enqueues, terminates, then throws.
     let write_result = writer.write(1u32).await;
@@ -1892,8 +1892,8 @@ async fn transform_surplus_controller_error_is_noop_first_wins() {
         .readable_strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
     let (readable, writable) = ts.split();
-    let (_lw, writer) = writable.get_writer().unwrap();
-    let (_lr, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     let _ = writer.write(1u32).await; // triggers transform() → two controller.error() calls
     let closed_err = reader

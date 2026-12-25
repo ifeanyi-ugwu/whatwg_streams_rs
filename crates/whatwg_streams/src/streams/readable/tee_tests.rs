@@ -8,10 +8,10 @@ async fn splits_stream_into_two_identical_branches() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
 
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), Some(1));
     assert_eq!(reader2.read().await.unwrap(), Some(1));
@@ -35,9 +35,9 @@ async fn handles_different_consumption_speeds() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     // Reader1 reads everything quickly
     assert_eq!(reader1.read().await.unwrap(), Some(1));
@@ -58,9 +58,9 @@ async fn continues_when_one_branch_cancels() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), Some(1));
     assert_eq!(reader2.read().await.unwrap(), Some(1));
@@ -83,9 +83,9 @@ async fn stops_when_both_branches_cancel() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), Some(1));
     assert_eq!(reader2.read().await.unwrap(), Some(1));
@@ -109,9 +109,9 @@ async fn handles_empty_source_stream() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), None);
     assert_eq!(reader2.read().await.unwrap(), None);
@@ -142,9 +142,9 @@ async fn propagates_source_errors_to_both_branches() {
     let error_stream = ReadableStream::builder(ErrorSource { count: 0 })
         .strategy(CountQueuingStrategy::new(0))
         .spawn(tokio::task::spawn_local);
-    let (stream1, stream2) = error_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = error_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), Some(0));
     assert_eq!(reader2.read().await.unwrap(), Some(0));
@@ -175,12 +175,12 @@ async fn supports_nested_tee_operations() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (stream1a, stream1b) = stream1.tee().spawn(tokio::task::spawn_local).unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let (stream1a, stream1b) = stream1.tee().spawn(tokio::task::spawn_local);
 
-    let (_, reader1a) = stream1a.get_reader().unwrap();
-    let (_, reader1b) = stream1b.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let reader1a = stream1a.get_reader();
+    let reader1b = stream1b.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1a.read().await.unwrap(), Some(1));
     assert_eq!(reader1b.read().await.unwrap(), Some(1));
@@ -201,9 +201,9 @@ async fn works_with_different_data_types() {
     let source_stream =
         ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
 
-    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local).unwrap();
-    let (_, reader1) = stream1.get_reader().unwrap();
-    let (_, reader2) = stream2.get_reader().unwrap();
+    let (stream1, stream2) = source_stream.tee().spawn(tokio::task::spawn_local);
+    let reader1 = stream1.get_reader();
+    let reader2 = stream2.get_reader();
 
     assert_eq!(reader1.read().await.unwrap(), Some("hello".to_string()));
     assert_eq!(reader2.read().await.unwrap(), Some("hello".to_string()));

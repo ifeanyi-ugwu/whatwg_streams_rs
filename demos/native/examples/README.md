@@ -51,11 +51,11 @@ Build each piece with `::builder(..).spawn(spawn_fn)`, then compose:
 ```rust
 let source = ReadableStream::builder(MySource).spawn(tokio::spawn);
 let transform = TransformStream::builder(MyTransform).spawn(tokio::spawn);
-let sink = WritableStream::builder(MySink).spawn(tokio::spawn);
+let mut sink = WritableStream::builder(MySink).spawn(tokio::spawn);
 
 // pipe_through hands back the transform's readable side; pipe_to drives it to the sink.
-let out = source.pipe_through(transform, None).spawn(tokio::spawn);
-out.pipe_to(&sink, None).await?;
+let mut out = source.pipe_through(transform, None).spawn(tokio::spawn);
+out.pipe_to(&mut sink, None).await?;
 ```
 
 For byte streams, build with `builder_bytes(..)` and read via `get_byob_reader()`.

@@ -8,7 +8,7 @@ use whatwg_streams::ReadableStream;
 
 async fn reads_every_chunk() {
     let stream = ReadableStream::from_vec(vec![1, 2, 3]).spawn(support::spawn);
-    let (_, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let mut result = Vec::new();
     while let Some(val) = support::timeout(reader.read()).await.unwrap() {

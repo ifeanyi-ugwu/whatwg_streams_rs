@@ -14,10 +14,9 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    BackpressureMode, ByteStream, CountQueuingStrategy, DefaultStream, QueuingStrategy,
-    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult, TransformStream,
-    TransformStreamDefaultController, Transformer,
+    BackpressureMode, ByteStream, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamResult, TransformStream, TransformStreamDefaultController, Transformer,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -148,7 +147,7 @@ mod sizes {
             let stream = ReadableStream::from_vec(vec![1u32, 2, 3])
                 .strategy(Growing(AtomicUsize::new(0)))
                 .spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             settle().await;
             for expected in [Some(1), Some(2), Some(3), None] {
                 assert_eq!(timeout(reader.read()).await, Ok(expected));
@@ -187,7 +186,7 @@ mod sizes {
             source.controller().enqueue(1).unwrap();
             assert_eq!(source.controller().desired_size(), Some(3));
 
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.read()).await, Ok(Some(99)));
             assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
         });
@@ -208,7 +207,7 @@ mod sizes {
             settle().await;
             assert_eq!(controller.desired_size(), Some(3));
 
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
             assert_eq!(controller.desired_size(), Some(0));
         });
@@ -231,7 +230,7 @@ mod sizes {
             let stream = ReadableStream::builder(source.clone())
                 .strategy(Weightless)
                 .spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             settle().await;
             source.controller().enqueue(1).unwrap();
             assert_eq!(timeout(reader.ready()).await, Ok(()));
@@ -276,7 +275,7 @@ mod controller_order {
             script,
         })
         .spawn(spawn);
-        let (_locked, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
         let mut read = Box::pin(reader.read());
         assert!(poll!(&mut read).is_pending());
         settle().await;
@@ -338,7 +337,7 @@ mod cancel {
     fn cancel_resolves_pending_reads_as_done() {
         run(|| async {
             let stream = ReadableStream::builder(Push::default()).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let (first, second, cancelled) = timeout(async {
                 futures::join!(reader.read(), reader.read(), reader.cancel(None))
             })
@@ -395,7 +394,7 @@ mod cancel {
             for _ in 0..50 {
                 let source = Stuck::default();
                 let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-                let (_locked, reader) = stream.get_reader().unwrap();
+                let reader = stream.get_reader();
                 settle().await;
                 source.fail.notify_one();
                 assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
@@ -440,7 +439,7 @@ mod dead_task {
                     go: go.clone(),
                 })
                 .prepare();
-                let (_locked, reader) = stream.get_reader().unwrap();
+                let reader = stream.get_reader();
 
                 let mut closed = Box::pin(reader.closed());
                 let mut ready = Box::pin(reader.ready());
@@ -484,7 +483,7 @@ mod dead_task {
             let stream = ReadableStream::from_vec(Vec::<u32>::new())
                 .strategy(CountQueuingStrategy::new(1))
                 .spawn(|task| handle = Some(spawn(task)));
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.closed()).await, Ok(()));
             let handle = handle.unwrap();
             handle.abort();
@@ -497,9 +496,8 @@ mod dead_task {
 mod dropped_handles {
     use super::*;
     use std::future::Future;
-    use whatwg_streams::streams::readable::TeeSource;
 
-    type TeeBranch = ReadableStream<u32, TeeSource<u32>, DefaultStream>;
+    type TeeBranch = ReadableStream<u32>;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Stage {
@@ -558,11 +556,7 @@ mod dropped_handles {
             observed: observed.clone(),
         })
         .spawn(|future| task = Some(spawn(future)));
-        let (locked, reader) = stream.get_reader().unwrap();
-        settle().await;
-
-        drop(stream);
-        drop(locked);
+        let reader = stream.get_reader();
         settle().await;
         let controller = observed.controller.lock().unwrap().clone().unwrap();
         assert!(!controller.is_closed_or_errored(), "a reader is a handle");
@@ -638,10 +632,9 @@ mod dropped_handles {
                 .spawn(spawn)
                 .tee()
                 .backpressure_mode(BackpressureMode::SlowestConsumer)
-                .spawn(spawn)
-                .unwrap();
+                .spawn(spawn);
             drop(dropped);
-            let (_locked, reader) = kept.get_reader().unwrap();
+            let reader = kept.get_reader();
             for expected in [Some(1), Some(2), Some(3), None] {
                 assert_eq!(timeout(reader.read()).await, Ok(expected));
             }
@@ -661,8 +654,7 @@ mod dropped_handles {
         .spawn(spawn)
         .tee()
         .strategy(CountQueuingStrategy::new(0))
-        .spawn(spawn)
-        .unwrap();
+        .spawn(spawn);
         settle().await;
         end(first, second).await;
         timeout(observed.dropped.notified()).await;
@@ -716,7 +708,7 @@ mod dropped_handles {
 
         run(|| async {
             let (readable, writable) = TransformStream::builder(Identity).spawn(spawn).split();
-            let (_locked, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let mut write = Box::pin(writer.write(1));
             assert!(poll!(&mut write).is_pending());
             settle().await;
@@ -737,7 +729,7 @@ mod cancelled_reads {
         run(|| async {
             let source = Push::default();
             let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = Box::pin(reader.read());
                 assert!(poll!(&mut read).is_pending());
@@ -754,7 +746,7 @@ mod cancelled_reads {
     fn read_dropped_after_delivery_keeps_chunk() {
         run(|| async {
             let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = Box::pin(reader.read());
                 assert!(poll!(&mut read).is_pending());
@@ -771,7 +763,7 @@ mod cancelled_reads {
         run(|| async {
             let source = Push::default();
             let stream = ReadableStream::builder(source.clone()).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut first = Box::pin(reader.read());
             let mut second = Box::pin(reader.read());
             assert!(poll!(&mut first).is_pending());
@@ -790,7 +782,7 @@ mod cancelled_reads {
             let stream = ReadableStream::from_vec(vec![1u32])
                 .strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut read = Box::pin(reader.read());
             assert!(poll!(&mut read).is_pending());
             assert_eq!(timeout(reader.closed()).await, Ok(()));
@@ -804,7 +796,7 @@ mod cancelled_reads {
     fn an_unread_chunk_is_discarded_by_cancel() {
         run(|| async {
             let stream = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut read = Box::pin(reader.read());
             assert!(poll!(&mut read).is_pending());
             settle().await;
@@ -821,7 +813,7 @@ mod cancelled_reads {
                 let stream = ReadableStream::from_vec(vec![1u32])
                     .strategy(CountQueuingStrategy::new(1))
                     .spawn(spawn);
-                let (_locked, reader) = stream.get_reader().unwrap();
+                let reader = stream.get_reader();
                 let mut read = Some(Box::pin(reader.read()));
                 assert!(poll!(read.as_mut().unwrap()).is_pending());
                 assert_eq!(timeout(reader.closed()).await, Ok(()));
@@ -855,7 +847,7 @@ mod cancelled_reads {
             let stream = ReadableStream::builder(source.clone())
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 // The second read arrives during the pull, which arms the next one.
                 let mut first = Box::pin(reader.read());
@@ -876,11 +868,10 @@ mod cancelled_reads {
         run(|| async {
             let mut stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
             assert!(poll!(stream.next()).is_pending());
-            {
-                let (_locked, reader) = stream.get_reader().unwrap();
-                assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
-                assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
-            }
+            let reader = stream.get_reader();
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+            let mut stream = reader.release_lock();
             assert_eq!(timeout(stream.next()).await, Some(Ok(3)));
             assert_eq!(timeout(stream.next()).await, None);
         });
@@ -902,7 +893,7 @@ mod cancelled_reads {
 
     fn byte_stream(
         chunks: Vec<&'static [u8]>,
-    ) -> ReadableStream<whatwg_streams::Bytes, Chunks, ByteStream> {
+    ) -> ReadableStream<whatwg_streams::Bytes, ByteStream> {
         ReadableStream::builder_bytes(Chunks(chunks.into_iter()))
             .strategy(CountQueuingStrategy::new(4))
             .spawn(spawn)
@@ -912,7 +903,7 @@ mod cancelled_reads {
     fn byte_read_dropped_after_delivery_keeps_chunk() {
         run(|| async {
             let stream = byte_stream(vec![b"ab", b"cd", b"ef"]);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = Box::pin(reader.read());
                 assert!(poll!(&mut read).is_pending());
@@ -930,7 +921,7 @@ mod cancelled_reads {
     fn byte_unread_chunk_is_served_after_the_stream_closed() {
         run(|| async {
             let stream = byte_stream(vec![b"ab"]);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut read = Box::pin(reader.read());
             assert!(poll!(&mut read).is_pending());
             assert_eq!(timeout(reader.closed()).await, Ok(()));
@@ -947,7 +938,7 @@ mod cancelled_reads {
             for chunks in [vec![&b"ab"[..]], vec![b"ab", b"cd", b"ef"]] {
                 for unread_first in [true, false] {
                     let stream = byte_stream(chunks.clone());
-                    let (_locked, reader) = stream.get_reader().unwrap();
+                    let reader = stream.get_reader();
                     let mut read = Some(Box::pin(reader.read()));
                     assert!(poll!(read.as_mut().unwrap()).is_pending());
                     settle().await;
@@ -980,7 +971,7 @@ mod cancelled_reads {
             let stream = ReadableStream::builder_bytes(CloseThenFail)
                 .strategy(CountQueuingStrategy::new(8))
                 .spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             // Too small for the chunk, so the queue still holds a byte.
             let _ = timeout(reader.read(&mut [0u8; 1])).await;
             settle().await;
@@ -1001,7 +992,7 @@ mod cancelled_reads {
             .unwrap();
         let received = runtime.block_on(async {
             let stream = ReadableStream::from_iterator(0..CHUNKS).spawn(tokio::spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let consumer = tokio::spawn(async move {
                 let mut received = Vec::new();
                 for round in 0u32.. {

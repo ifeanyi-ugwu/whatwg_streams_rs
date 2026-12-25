@@ -1,11 +1,12 @@
+use super::handle::ReadableHandle;
 use super::reader::PendingRead;
 use super::{
     ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
 };
 use crate::platform::{PlatformBoxFuture, SharedPtr};
+use crate::streams::QueuingStrategy;
 use crate::streams::byte_state::ByteRead;
 use crate::streams::shared::StreamResult;
-use crate::streams::{Locked, QueuingStrategy, Unlocked};
 use bytes::{Bytes, BytesMut};
 use futures::{
     channel::{
@@ -16,20 +17,17 @@ use futures::{
     pin_mut,
     stream::StreamExt,
 };
-use parking_lot::RwLock;
 use std::{
     future::Future,
-    marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
-// ----------- Stream Handle -----------
-/// What a stream handle needs to read from a byte stream's state.
+/// What a [`ReadableHandle`] needs to read from a byte stream's state.
 pub(super) struct ByteStreamHandle<T> {
     state: SharedPtr<ByteStreamState>,
     /// A `ReadableStream` is generic over its chunks, but a byte stream's are always `Bytes`.
     into_chunk: fn(Bytes) -> T,
+    into_bytes: fn(T) -> Bytes,
 }
 
 impl<T> ByteStreamHandle<T> {
@@ -40,18 +38,12 @@ impl<T> ByteStreamHandle<T> {
     pub(super) fn begin_read(&self) -> PendingRead<T> {
         PendingRead::Byte(ByteRead::new(self.state.clone()), self.into_chunk)
     }
-}
 
-impl<T> Clone for ByteStreamHandle<T> {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            into_chunk: self.into_chunk,
-        }
+    pub(super) fn unread(&self, chunk: T) {
+        self.state.unread((self.into_bytes)(chunk));
     }
 }
 
-// ----------- Controller -----------
 /// How a [`ReadableByteSource`] puts bytes into its stream, and closes or errors it.
 ///
 /// Each call takes effect before it returns. A clone can be kept outside the source, to push bytes
@@ -85,7 +77,7 @@ impl ReadableByteStreamController {
     /// Adds bytes to the stream, for a waiting read or for the queue. An empty chunk is ignored.
     ///
     /// `Bytes`, `Vec<u8>` and `&'static [u8]` move in without a copy. Fails once the stream is
-    /// closing, closed or errored. Dropping the reader and every stream handle closes it too, which
+    /// closing, closed or errored. Dropping the stream, or the reader it became, closes it too, which
     /// is how a source that pushes from outside `pull()` finds out that nobody is left to read.
     pub fn enqueue(&self, chunk: impl Into<Bytes>) -> StreamResult<()> {
         self.byte_state.enqueue(chunk.into())
@@ -166,133 +158,47 @@ impl Drop for ByobRequest {
     }
 }
 
-// ----------- Constructor Implementation  -----------
-
-impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
-where
-    Source: ReadableByteSource,
-{
-    pub(crate) fn new_bytes_inner(
+impl ReadableStream<Bytes, ByteStream> {
+    pub(crate) fn new_bytes_inner<Source: ReadableByteSource>(
         source: Source,
         strategy: Box<dyn QueuingStrategy<Bytes> + 'static>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let queue_total_size = SharedPtr::new(AtomicUsize::new(0));
-        let closed = SharedPtr::new(AtomicBool::new(false));
-        let errored = SharedPtr::new(AtomicBool::new(false));
-        let locked = SharedPtr::new(AtomicBool::new(false));
-        let stored_error = SharedPtr::new(RwLock::new(None));
-
-        let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
-
         let state = ByteStreamState::new(strategy.high_water_mark());
         let controller = ReadableByteStreamController::new(state.clone());
         let task = ByteStreamTask::new(source, state.clone(), command_rx);
 
-        let stream = Self {
+        let stream = Self::from_handle(ReadableHandle {
             command_tx,
-            queue_total_size,
-            high_water_mark,
-            closed,
-            errored,
-            locked,
-            stored_error,
             controller: SharedPtr::new(controller),
             byte_state: Some(ByteStreamHandle {
                 state,
                 into_chunk: std::convert::identity,
+                into_bytes: std::convert::identity,
             }),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        };
+        });
 
         (stream, task.run())
     }
-}
 
-// ----------- Reader Methods for Byte Streams -----------
-impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
-where
-    Source: ReadableByteSource,
-{
-    #[allow(clippy::type_complexity)]
-    pub fn get_byob_reader(
-        &self,
-    ) -> Result<
-        (
-            ReadableStream<Bytes, Source, ByteStream, Locked>,
-            ReadableStreamBYOBReader<Source, Locked>,
-        ),
-        StreamError,
-    > {
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(StreamError::from("Stream already locked"));
-        }
-        self.abandon_poll_read();
-
-        let locked_stream = ReadableStream {
-            command_tx: self.command_tx.clone(),
-            queue_total_size: SharedPtr::clone(&self.queue_total_size),
-            high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            closed: SharedPtr::clone(&self.closed),
-            errored: SharedPtr::clone(&self.errored),
-            locked: SharedPtr::clone(&self.locked),
-            stored_error: SharedPtr::clone(&self.stored_error),
-            controller: self.controller.clone(),
-            byte_state: self.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        };
-
-        let reader = ReadableStreamBYOBReader::new(ReadableStream {
-            command_tx: self.command_tx.clone(),
-            queue_total_size: self.queue_total_size.clone(),
-            high_water_mark: self.high_water_mark.clone(),
-            closed: self.closed.clone(),
-            errored: self.errored.clone(),
-            locked: self.locked.clone(),
-            stored_error: self.stored_error.clone(),
-            controller: self.controller.clone(),
-            byte_state: self.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        });
-
-        Ok((locked_stream, reader))
+    /// Turns the stream into a reader that reads into buffers of the caller's.
+    /// [`release_lock`](ReadableStreamBYOBReader::release_lock) gives the stream back.
+    pub fn get_byob_reader(self) -> ReadableStreamBYOBReader {
+        ReadableStreamBYOBReader(self.into_handle())
     }
 }
 
-// ----------- BYOB Reader (preserving original structure) -----------
-pub struct ReadableStreamBYOBReader<Source, LockState>(
-    ReadableStream<Bytes, Source, ByteStream, LockState>,
-);
+/// The one reader of a byte stream, which it holds until [`release_lock`](Self::release_lock). It
+/// reads into buffers of the caller's. Dropping the reader drops the stream with it.
+pub struct ReadableStreamBYOBReader(ReadableHandle<Bytes, ByteStream>);
 
-impl<Source, LockState> ReadableStreamBYOBReader<Source, LockState>
-where
-    Source: ReadableByteSource,
-{
-    pub fn new(stream: ReadableStream<Bytes, Source, ByteStream, LockState>) -> Self {
-        ReadableStreamBYOBReader(stream)
-    }
-
+impl ReadableStreamBYOBReader {
     pub async fn closed(&self) -> Result<(), StreamError> {
         self.0.byte_stream().closed().await
     }
 
     pub async fn cancel(&self, reason: Option<StreamError>) -> Result<(), StreamError> {
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .command_tx
-            .unbounded_send(StreamCommand::Cancel {
-                reason,
-                completion: tx,
-            })
-            .map_err(|_| StreamError::TaskDropped)?;
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.0.cancel(reason).await
     }
 
     /// Read into the front of `buf`, and return how many bytes were written. With a non-empty
@@ -331,31 +237,12 @@ where
         self.0.byte_stream().read_owned(buf).await
     }
 
-    pub fn release_lock(self) -> ReadableStream<Bytes, Source, ByteStream, Unlocked> {
-        self.0.locked.store(false, Ordering::Release);
-        ReadableStream {
-            command_tx: self.0.command_tx.clone(),
-            queue_total_size: self.0.queue_total_size.clone(),
-            high_water_mark: self.0.high_water_mark.clone(),
-            closed: self.0.closed.clone(),
-            errored: self.0.errored.clone(),
-            locked: self.0.locked.clone(),
-            stored_error: self.0.stored_error.clone(),
-            controller: self.0.controller.clone(),
-            byte_state: self.0.byte_state.clone(),
-            poll_read_rx: None,
-            _phantom: PhantomData,
-        }
+    /// Gives the stream back, for another reader, a pipe or a tee.
+    pub fn release_lock(self) -> ReadableStream<Bytes, ByteStream> {
+        ReadableStream::from_handle(self.0)
     }
 }
 
-impl<Source, LockState> Drop for ReadableStreamBYOBReader<Source, LockState> {
-    fn drop(&mut self) {
-        self.0.locked.store(false, Ordering::Release);
-    }
-}
-
-// ----------- Byte Stream Task Implementation -----------
 struct CancelRequest {
     reason: Option<StreamError>,
     completion: oneshot::Sender<StreamResult<()>>,

@@ -1,6 +1,6 @@
 use super::{WritableSink, WritableStream};
 use crate::platform::MaybeSend;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
+use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -32,12 +32,12 @@ where
     }
 
     /// Return stream + future without spawning
-    pub fn prepare(self) -> (WritableStream<T, Sink, Unlocked>, impl Future<Output = ()>) {
+    pub fn prepare(self) -> (WritableStream<T>, impl Future<Output = ()>) {
         WritableStream::new_inner(self.sink, self.strategy)
     }
 
     /// Spawn with an owned spawner function
-    pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T, Sink, Unlocked>
+    pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -47,7 +47,7 @@ where
     }
 
     /// Spawn using a static spawner function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> WritableStream<T, Sink, Unlocked>
+    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> WritableStream<T>
     where
         F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
@@ -57,13 +57,9 @@ where
     }
 }
 
-impl<T, Sink> WritableStream<T, Sink, Unlocked>
-where
-    T: MaybeSend + 'static,
-    Sink: WritableSink<T> + 'static,
-{
+impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Returns a builder for this writable stream
-    pub fn builder(sink: Sink) -> WritableStreamBuilder<T, Sink> {
+    pub fn builder<Sink: WritableSink<T>>(sink: Sink) -> WritableStreamBuilder<T, Sink> {
         WritableStreamBuilder::new(sink)
     }
 }

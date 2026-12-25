@@ -56,7 +56,7 @@ impl Probe {
         self.close_gate.as_ref().unwrap().notify_one();
     }
 
-    fn stream(&self, high_water_mark: usize) -> WritableStream<u32, ProbeSink> {
+    fn stream(&self, high_water_mark: usize) -> WritableStream<u32> {
         WritableStream::builder(ProbeSink(self.clone()))
             .strategy(CountQueuingStrategy::new(high_water_mark))
             .spawn(spawn)
@@ -135,14 +135,14 @@ impl WritableSink<u32> for Capture {
 async fn idle_stream(
     high_water_mark: usize,
 ) -> (
-    WritableStreamDefaultWriter<u32, Capture>,
+    WritableStreamDefaultWriter<u32>,
     WritableStreamDefaultController,
 ) {
     let (captured, controller) = oneshot::channel();
     let stream = WritableStream::builder(Capture(Some(captured)))
         .strategy(CountQueuingStrategy::new(high_water_mark))
         .spawn(spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     (writer, timeout(controller).await.unwrap())
 }
 
@@ -155,7 +155,7 @@ mod ending {
         run(|| async {
             let reason = StreamError::from("stop");
             let probe = Probe::holding_writes();
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             let write = writer.write(1);
             let mut close = Box::pin(writer.close());
@@ -180,7 +180,7 @@ mod ending {
     fn abort_with_queued_write_and_close_runs_sink_abort() {
         run(|| async {
             let probe = Probe::default();
-            let (_locked, writer) = probe.stream(4).get_writer().unwrap();
+            let writer = probe.stream(4).get_writer();
 
             let (write, close, abort) = timeout(async {
                 futures::join!(writer.write(1), writer.close(), writer.abort(None))
@@ -201,7 +201,7 @@ mod ending {
                 controller_error: Some("boom"),
                 ..Probe::holding_writes()
             };
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             let _write = writer.write(1);
             let mut close = Box::pin(writer.close());
@@ -222,7 +222,7 @@ mod ending {
                 controller_error: Some("boom"),
                 ..Probe::default()
             };
-            let (_locked, writer) = probe.stream(4).get_writer().unwrap();
+            let writer = probe.stream(4).get_writer();
 
             let (in_flight, queued) =
                 timeout(async { futures::join!(writer.write(1), writer.write(2)) }).await;
@@ -239,7 +239,7 @@ mod ending {
                 write_error: Some("disk full"),
                 ..Probe::default()
             };
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             writer.enqueue(1).unwrap();
             assert_eq!(message(timeout(writer.flush()).await), "disk full");
@@ -270,7 +270,7 @@ mod ending {
     fn flush_rejects_on_abort() {
         run(|| async {
             let probe = Probe::holding_writes();
-            let (_locked, writer) = probe.stream(4).get_writer().unwrap();
+            let writer = probe.stream(4).get_writer();
             writer.enqueue(1).unwrap();
             writer.enqueue(2).unwrap();
 
@@ -290,7 +290,7 @@ mod ending {
     fn inflight_close_wins_over_abort() {
         run(|| async {
             let probe = Probe::holding_close();
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
@@ -316,7 +316,7 @@ mod ending {
                 close_error: Some("sync failed"),
                 ..Probe::holding_close()
             };
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
@@ -377,7 +377,7 @@ mod ending {
         }
     }
 
-    fn hanging(hangs_in: &'static str) -> (Arc<Notify>, WritableStream<u32, HangingSink>) {
+    fn hanging(hangs_in: &'static str) -> (Arc<Notify>, WritableStream<u32>) {
         let entered = Arc::new(Notify::new());
         let stream = WritableStream::builder(HangingSink {
             hangs_in,
@@ -392,7 +392,7 @@ mod ending {
     fn abort_signal_releases_hung_close() {
         run(|| async {
             let (entered, stream) = hanging("close");
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
 
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
@@ -420,7 +420,7 @@ mod ending {
         run(|| async {
             let reason = StreamError::from("second");
             let (entered, stream) = hanging("write after error");
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let write = writer.write(1);
             timeout(entered.notified()).await;
 
@@ -471,10 +471,10 @@ mod abandoned {
         run(|| async {
             let probe = Probe::default();
             let stream = probe.stream(1);
-            let (locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             writer.enqueue(1).unwrap();
             writer.enqueue(2).unwrap();
-            drop((writer, locked, stream));
+            drop(writer);
 
             wait_until_dropped(&probe).await;
             assert_eq!(probe.calls(), ["write 1", "write 2", "dropped"]);
@@ -492,10 +492,10 @@ mod abandoned {
             assert_eq!(probe.calls(), ["close", "dropped"]);
 
             let probe = Probe::default();
-            let (locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
             writer.enqueue(1).unwrap();
             writer.close().now_or_never();
-            drop((writer, locked));
+            drop(writer);
             wait_until_dropped(&probe).await;
             assert_eq!(probe.calls(), ["write 1", "close", "dropped"]);
         });
@@ -528,8 +528,9 @@ mod abandoned {
     #[test]
     fn waiters_get_task_dropped_after_sink_panic() {
         run(|| async {
-            let mut stream = WritableStream::builder(PanickingSink).spawn(spawn);
-            let (locked, writer) = stream.get_writer().unwrap();
+            let writer = WritableStream::builder(PanickingSink)
+                .spawn(spawn)
+                .get_writer();
 
             let (write, ready, closed, close) = timeout(async {
                 futures::join!(
@@ -554,7 +555,7 @@ mod abandoned {
             );
             assert_eq!(writer.enqueue(vec![2]), Err(StreamError::TaskDropped));
             assert_eq!(writer.desired_size(), None);
-            drop((writer, locked));
+            let mut stream = writer.release_lock();
             assert_eq!(
                 timeout(SinkExt::flush(&mut stream)).await,
                 Err(StreamError::TaskDropped)
@@ -572,7 +573,7 @@ mod abandoned {
             let (stream, task) = WritableStream::builder(ProbeSink(Probe::default()))
                 .strategy(CountQueuingStrategy::new(0))
                 .prepare();
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let mut ready = Box::pin(writer.ready());
             let mut closed = Box::pin(writer.closed());
             assert!(ready.as_mut().now_or_never().is_none());
@@ -582,7 +583,7 @@ mod abandoned {
             assert_eq!(timeout(ready).await, Err(StreamError::TaskDropped));
             assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
 
-            let mut stream = WritableStream::<u32, _>::builder(ProbeSink(Probe::default()))
+            let mut stream = WritableStream::<u32>::builder(ProbeSink(Probe::default()))
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(drop);
             assert_eq!(
@@ -597,9 +598,9 @@ mod abandoned {
         run(|| async {
             let probe = Probe::default();
             let stream = probe.stream(1);
-            let (locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let closed = writer.closed();
-            drop((writer, locked, stream));
+            drop(writer);
 
             assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
             assert_eq!(probe.calls(), ["dropped"]);
@@ -612,6 +613,7 @@ mod accepting {
     use futures::{AsyncWriteExt, SinkExt, StreamExt};
     use std::{
         cell::RefCell,
+        rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
@@ -645,7 +647,7 @@ mod accepting {
                 timeout(futures::future::poll_fn(|cx| stream.poll_ready_unpin(cx)))
                     .await
                     .unwrap();
-                // Fills the queue between the two halves of a send, as a second handle can.
+                // Fills the queue between the two halves of a send, as a writer can.
                 tokio::task::yield_now().await;
                 stream.start_send_unpin(item).unwrap();
             }
@@ -659,9 +661,10 @@ mod accepting {
                     .now_or_never()
                     .is_some()
             );
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             writer.enqueue(1).unwrap();
             timeout(probe.started.notified()).await;
+            let mut stream = writer.release_lock();
             stream.start_send_unpin(2).unwrap();
         });
     }
@@ -670,7 +673,7 @@ mod accepting {
     fn desired_size_drops_synchronously() {
         run(|| async {
             let probe = Probe::default();
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
 
             let write = writer.write(1);
             assert_eq!(writer.desired_size(), Some(0));
@@ -685,16 +688,18 @@ mod accepting {
     fn enqueue_while_closing_is_rejected() {
         run(|| async {
             let probe = Probe::holding_close();
-            let mut stream = probe.stream(4);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let stream = probe.stream(4);
+            let writer = stream.get_writer();
             let mut close = Box::pin(writer.close());
             assert!(close.as_mut().now_or_never().is_none());
 
             assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
+            drop(close);
+            let mut stream = writer.release_lock();
             assert_eq!(stream.start_send_unpin(2), Err(StreamError::Closing));
 
             probe.release_close();
-            assert_eq!(timeout(close).await, Ok(()));
+            assert_eq!(timeout(stream.get_writer().closed()).await, Ok(()));
         });
     }
 
@@ -703,11 +708,12 @@ mod accepting {
         run(|| async {
             let probe = Probe::holding_close();
             let mut stream = probe.stream(4);
-            let (_locked, writer) = stream.get_writer().unwrap();
             assert!(SinkExt::close(&mut stream).now_or_never().is_none());
 
+            let writer = stream.get_writer();
             assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
             assert!(timeout(writer.close()).await.is_err());
+            let mut stream = writer.release_lock();
 
             probe.release_close();
             assert_eq!(timeout(SinkExt::close(&mut stream)).await, Ok(()));
@@ -791,14 +797,15 @@ mod accepting {
     }
 
     #[test]
-    fn flush_after_cancelled_flush_covers_another_handles_write() {
+    fn flush_after_cancelled_flush_covers_a_writers_write() {
         run(|| async {
             let probe = Probe::holding_writes();
             let mut stream = probe.stream(4);
             timeout(stream.feed(1)).await.unwrap();
             assert!(SinkExt::flush(&mut stream).now_or_never().is_none());
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             writer.enqueue(2).unwrap();
+            let mut stream = writer.release_lock();
 
             timeout(probe.started.notified()).await;
             probe.release_write();
@@ -830,11 +837,11 @@ mod accepting {
             let stream = WritableStream::builder(ProbeSink(probe.clone()))
                 .strategy(Huge)
                 .spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let (first, second) = (writer.write(1), writer.write(2));
             probe.release_write();
             timeout(first).await.unwrap();
-            assert_eq!(writer.desired_size(), Some(0));
+            assert_eq!(writer.desired_size(), Some(isize::MIN));
 
             probe.release_write();
             timeout(second).await.unwrap();
@@ -862,7 +869,7 @@ mod accepting {
             let stream = WritableStream::builder(ProbeSink(probe.clone()))
                 .strategy(Growing(AtomicUsize::new(0)))
                 .spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let (first, second, third) = (writer.write(1), writer.write(2), writer.write(3));
             tokio::task::yield_now().await;
             assert_eq!(writer.desired_size(), Some(10 - (1 + 2 + 3)));
@@ -879,7 +886,7 @@ mod accepting {
     }
 
     thread_local! {
-        static REENTRANT_WRITER: RefCell<Option<WritableStreamDefaultWriter<u32, ProbeSink>>> =
+        static REENTRANT_WRITER: RefCell<Option<Rc<WritableStreamDefaultWriter<u32>>>> =
             const { RefCell::new(None) };
     }
 
@@ -906,7 +913,7 @@ mod accepting {
             let stream = WritableStream::builder(ProbeSink(probe.clone()))
                 .strategy(Reentrant)
                 .spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = Rc::new(stream.get_writer());
             REENTRANT_WRITER.set(Some(writer.clone()));
 
             timeout(writer.write(2)).await.unwrap();
@@ -922,11 +929,11 @@ mod controller_futures {
     fn writer_futures_are_spawnable() {
         run(|| async {
             let probe = Probe::holding_writes();
-            let (locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = probe.stream(1).get_writer();
             let write = spawn(writer.write(1));
             let ready = spawn(writer.ready());
             let closed = spawn(writer.closed());
-            drop((writer, locked));
+            drop(writer);
             probe.release_write();
 
             assert_eq!(timeout(write).await.unwrap(), Ok(()));
@@ -970,7 +977,7 @@ mod controller_futures {
                 entered: entered.clone(),
             })
             .spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let write = writer.write(1);
             timeout(entered.notified()).await;
 
@@ -1010,7 +1017,7 @@ mod controller_futures {
         run(|| async {
             let entered = Arc::new(Notify::new());
             let stream = WritableStream::builder(Watching(entered.clone())).spawn(spawn);
-            let (_locked, writer) = stream.get_writer().unwrap();
+            let writer = stream.get_writer();
             let write = writer.write(1);
             timeout(entered.notified()).await;
 
@@ -1131,7 +1138,7 @@ mod waking {
     fn waking_may_poll_inline() {
         run(|| async {
             let probe = Probe::default();
-            let (_locked, writer) = probe.stream(1).get_writer().unwrap();
+            let writer = std::rc::Rc::new(probe.stream(1).get_writer());
             let producer = writer.clone();
             INLINE_TASK.set(Some(Box::pin(async move {
                 for chunk in 0..3 {

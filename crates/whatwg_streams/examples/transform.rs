@@ -46,7 +46,7 @@ async fn main() {
     let (readable, writable) = transform.split();
 
     // Producer: feed lines into the writable side on its own task, then close.
-    let (_wlock, writer) = writable.get_writer().expect("a fresh stream is unlocked");
+    let writer = writable.get_writer();
     let producer = tokio::spawn(async move {
         for line in ["hello", "from", "a transform"] {
             writer
@@ -58,7 +58,7 @@ async fn main() {
     });
 
     // Consumer: read the transformed output from the readable side.
-    let (_rlock, reader) = readable.get_reader().expect("a fresh stream is unlocked");
+    let reader = readable.get_reader();
     while let Some(out) = reader.read().await.expect("read should not error") {
         println!("{out}");
     }

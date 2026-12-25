@@ -8,8 +8,8 @@ async fn test_builder_spawn() {
         .spawn(tokio::task::spawn_local);
 
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(1).await.unwrap();
     writer.write(2).await.unwrap();
@@ -31,8 +31,8 @@ async fn test_builder_spawn_parts() {
         );
 
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(3).await.unwrap();
     writer.write(4).await.unwrap();
@@ -55,8 +55,8 @@ async fn test_builder_prepare() {
     tokio::task::spawn_local(tfut);
 
     let (readable, writable) = stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(2).await.unwrap();
     writer.close().await.unwrap();
@@ -76,8 +76,8 @@ async fn test_builder_spawn_ref() {
         .spawn_ref(&spawn_local_fn);
 
     let (readable, writable) = stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(3).await.unwrap();
     writer.close().await.unwrap();
@@ -93,8 +93,8 @@ async fn test_builder_spawn_parts_ref() {
         .spawn_parts_ref(&spawn_local_fn, &spawn_local_fn, &spawn_local_fn);
 
     let (readable, writable) = stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write(4).await.unwrap();
     writer.close().await.unwrap();

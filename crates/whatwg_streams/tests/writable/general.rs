@@ -1,6 +1,7 @@
 // WPT: streams/writable-streams/general.any.js
 
 use crate::helpers::LifecycleSink;
+use futures::FutureExt;
 use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
 
 struct FailingStartSink;
@@ -34,50 +35,12 @@ impl WritableSink<u32> for FailingWriteSink {
     }
 }
 
-// "WritableStream: initial state should be writable (not locked)"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn initial_state_is_not_locked() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    assert!(!stream.locked());
-}
-
-// "WritableStream: get_writer() on an unlocked stream succeeds"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn get_writer_succeeds_when_unlocked() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, _writer) = stream.get_writer().expect("get_writer should succeed");
-    assert!(stream.locked());
-}
-
-// "WritableStream: get_writer() on an already-locked stream returns an error"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn get_writer_fails_when_locked() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, _writer1) = stream.get_writer().unwrap();
-    assert!(stream.get_writer().is_err());
-}
-
-// "WritableStream: dropping the writer releases the lock"
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn dropping_writer_releases_lock() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    {
-        let (_locked, _writer) = stream.get_writer().unwrap();
-        assert!(stream.locked());
-    }
-    assert!(!stream.locked());
-}
-
 // "WritableStream: if start() rejects, writes are rejected"
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn start_rejection_rejects_writes() {
     let stream = WritableStream::builder(FailingStartSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(writer.write(1u32).await.is_err());
 }
 
@@ -89,7 +52,7 @@ async fn start_rejection_rejects_writes() {
 #[tokio::test]
 async fn desired_size_initial_value() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert_eq!(
         writer.desired_size(),
         Some(1),
@@ -103,7 +66,7 @@ async fn desired_size_initial_value() {
 #[tokio::test]
 async fn desired_size_is_zero_on_closed_stream() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     assert_eq!(
         writer.desired_size(),
@@ -113,20 +76,16 @@ async fn desired_size_is_zero_on_closed_stream() {
 }
 
 // "ws.getWriter() on a closing WritableStream"
-// After release_lock() (JS: writer.releaseLock()), getWriter() must succeed
-// even when a close was previously initiated. The lock is tied to the writer's
-// lifetime in Rust, so release_lock() is the idiomatic equivalent.
+// A close that has been requested does not stop release_lock() from giving back a stream
+// that yields a new writer.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn get_writer_on_closing_stream_succeeds() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
-    // release_lock() explicitly frees the lock (matches JS writer.releaseLock())
-    writer.release_lock().unwrap();
-    assert!(
-        stream.get_writer().is_ok(),
-        "get_writer() must succeed after release_lock()"
-    );
+    let writer = stream.get_writer();
+    let _ = writer.close().now_or_never();
+    let writer = writer.release_lock().get_writer();
+    writer.closed().await.unwrap();
 }
 
 // "ws.getWriter() on a closed WritableStream"
@@ -135,15 +94,10 @@ async fn get_writer_on_closing_stream_succeeds() {
 #[tokio::test]
 async fn get_writer_on_closed_stream_succeeds() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    {
-        let (_locked, writer) = stream.get_writer().unwrap();
-        writer.close().await.unwrap();
-        // _locked drops → lock released
-    }
-    assert!(
-        stream.get_writer().is_ok(),
-        "get_writer() must succeed on an already-closed stream"
-    );
+    let writer = stream.get_writer();
+    writer.close().await.unwrap();
+    let writer = writer.release_lock().get_writer();
+    assert_eq!(writer.closed().await, Ok(()));
 }
 
 // "desiredSize on a writer for an errored stream"
@@ -153,7 +107,7 @@ async fn get_writer_on_closed_stream_succeeds() {
 #[tokio::test]
 async fn desired_size_is_none_on_errored_stream() {
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(
         writer.write(1u32).await.is_err(),
         "the write should error the stream"
@@ -166,53 +120,33 @@ async fn desired_size_is_none_on_errored_stream() {
 }
 
 // "ws.getWriter() on an aborted WritableStream"
-// Acquiring a writer is gated only on the lock, not on stream state: an aborted
-// stream still yields a writer once the prior lock is freed. (The acquired writer's
-// closed()/ready() then reject — that rejection is covered in abort.rs.)
+// Acquiring a writer does not depend on the stream's state: an aborted stream still
+// yields one, and its closed() reports the abort.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn get_writer_on_aborted_stream_succeeds() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(Some("boom".into())).await.unwrap();
-    writer.release_lock().unwrap();
-    assert!(
-        stream.get_writer().is_ok(),
-        "get_writer() must succeed on an aborted stream once the lock is freed"
-    );
+    let writer = writer.release_lock().get_writer();
+    let error = writer.closed().await.unwrap_err();
+    assert_eq!(error.to_string(), "boom");
 }
 
 // "ws.getWriter() on an errored WritableStream"
-// Same gating as the aborted case: an errored stream still yields a writer.
+// As in the aborted case, an errored stream still yields a writer.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn get_writer_on_errored_stream_succeeds() {
     let stream = WritableStream::builder(FailingWriteSink).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert!(
         writer.write(1u32).await.is_err(),
         "the write should error the stream"
     );
-    writer.release_lock().unwrap();
-    assert!(
-        stream.get_writer().is_ok(),
-        "get_writer() must succeed on an errored stream once the lock is freed"
-    );
-}
-
-// "the locked getter should return true if the stream has a writer"
-// Positive counterpart to get_writer_fails_when_locked: locked() flips true the
-// moment a writer is acquired.
-#[cfg(feature = "send")]
-#[tokio::test]
-async fn locked_getter_true_when_writer_held() {
-    let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    assert!(!stream.locked(), "fresh stream is unlocked");
-    let (_locked, _writer) = stream.get_writer().unwrap();
-    assert!(
-        stream.locked(),
-        "locked() must be true while a writer is held"
-    );
+    let writer = writer.release_lock().get_writer();
+    let error = writer.closed().await.unwrap_err();
+    assert_eq!(error.to_string(), "sink write failed");
 }
 
 // Skipped from general.any.js — untranslatable to the Rust API, not coverage gaps:

@@ -30,7 +30,7 @@ impl WritableSink<String> for ConsoleSink {
 #[tokio::main]
 async fn main() {
     let stream = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
-    let (_lock, writer) = stream.get_writer().expect("a fresh stream is unlocked");
+    let writer = stream.get_writer();
 
     for line in ["first line", "second line", "third line"] {
         writer

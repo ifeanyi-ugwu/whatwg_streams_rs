@@ -74,8 +74,8 @@ async fn test_basic_transform() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_stream, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Write some data
     writer.write("hello".to_string()).await.unwrap();
@@ -109,8 +109,8 @@ async fn test_numeric_transform() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Write numbers
     writer.write(5).await.unwrap();
@@ -132,8 +132,8 @@ async fn test_filtering_transform() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Write mix of odd and even numbers
     writer.write(1).await.unwrap(); // odd - should pass
@@ -157,8 +157,8 @@ async fn test_transform_error_handling() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Write data that will cause an error
     writer.write(1).await.unwrap();
@@ -182,8 +182,8 @@ async fn test_empty_stream() {
     let transformer = UppercaseTransformer;
     let transform_stream = TransformStream::builder(transformer).spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Close immediately without writing
     writer.close().await.unwrap();
@@ -199,8 +199,8 @@ async fn test_multiple_writes_before_read() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     // Write multiple items before reading any
     writer.write(1).await.unwrap();
@@ -222,8 +222,8 @@ async fn test_abort_stream() {
         .readable_strategy(CountQueuingStrategy::new(1)) // buffer to await write before read
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     writer.write("hello".to_string()).await.unwrap();
 
@@ -245,8 +245,8 @@ async fn test_identity_transform_default() {
         .readable_strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::task::spawn_local);
     let (readable, writable) = transform_stream.split();
-    let (_stream, writer) = writable.get_writer().unwrap();
-    let (_, reader) = readable.get_reader().unwrap();
+    let writer = writable.get_writer();
+    let reader = readable.get_reader();
 
     let numbers = [1, 2, 3, 4, 5];
 
@@ -300,7 +300,7 @@ async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
             let writable = WritableStream::builder(Discard).spawn(tokio::task::spawn_local);
             let shared = SharedPtr::new(Shared {
                 backpressure: Backpressure::new(1),
-                writable_controller: writable.controller.clone(),
+                writable_controller: writable.controller().clone(),
                 writable_error: std::sync::Mutex::new(None),
                 finished: std::sync::Mutex::new(None),
                 writable_task_ended: AtomicBool::new(false),
@@ -313,7 +313,7 @@ async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
 
             assert_eq!(source.cancel(Some(reason.clone())).await, Ok(()));
 
-            let (_lock, writer) = writable.get_writer().unwrap();
+            let writer = writable.get_writer();
             let closed = timeout(Duration::from_secs(5), writer.closed()).await;
             assert_eq!(closed.unwrap(), Err(reason));
         })

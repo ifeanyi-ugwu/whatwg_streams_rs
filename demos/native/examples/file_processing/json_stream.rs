@@ -132,12 +132,12 @@ async fn main() {
     let input = NdjsonFileSource::open(path, 16).await.expect("open ndjson");
     let source = ReadableStream::builder(input).spawn(tokio::spawn);
     let parser = TransformStream::builder(PersonParser::default()).spawn(tokio::spawn);
-    let sink = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
 
     println!("streaming people from {path}:");
-    let people = source.pipe_through(parser, None).spawn(tokio::spawn);
+    let mut people = source.pipe_through(parser, None).spawn(tokio::spawn);
     people
-        .pipe_to(&sink, None)
+        .pipe_to(&mut sink, None)
         .await
         .expect("pipe should complete");
 }

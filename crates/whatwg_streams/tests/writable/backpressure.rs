@@ -11,7 +11,7 @@ async fn desired_size_equals_hwm_when_queue_empty() {
     let stream = WritableStream::builder(LifecycleSink::default())
         .strategy(CountQueuingStrategy::new(4))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     assert_eq!(writer.desired_size(), Some(4));
 }
 
@@ -20,7 +20,7 @@ async fn desired_size_equals_hwm_when_queue_empty() {
 #[tokio::test]
 async fn desired_size_is_none_after_close() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.close().await.unwrap();
     assert_eq!(writer.desired_size(), Some(0)); // spec: closed → 0, not null
 }
@@ -30,7 +30,7 @@ async fn desired_size_is_none_after_close() {
 #[tokio::test]
 async fn desired_size_is_none_after_abort() {
     let stream = WritableStream::builder(LifecycleSink::default()).spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.abort(None).await.unwrap();
     assert_eq!(writer.desired_size(), None);
 }
@@ -42,7 +42,7 @@ async fn ready_resolves_immediately_with_no_backpressure() {
     let stream = WritableStream::builder(LifecycleSink::default())
         .strategy(CountQueuingStrategy::new(4))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     writer.ready().await.unwrap();
 }
 
@@ -60,7 +60,7 @@ async fn ready_is_pending_during_backpressure() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(1))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
     let writer = Arc::new(writer);
 
     let w = writer.clone();
@@ -101,7 +101,7 @@ async fn flush_resolves_after_prior_writes() {
     let stream = WritableStream::builder(sink)
         .strategy(CountQueuingStrategy::new(10))
         .spawn(tokio::spawn);
-    let (_locked, writer) = stream.get_writer().unwrap();
+    let writer = stream.get_writer();
 
     drop(writer.write(10u32));
     drop(writer.write(20u32));

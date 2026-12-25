@@ -10,7 +10,7 @@ async fn reads_items_sequentially_from_iterator() {
     let stream = ReadableStream::from_iterator(data.clone().into_iter()).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     for expected in data {
         assert_eq!(reader.read().await.unwrap(), Some(expected));
@@ -23,15 +23,36 @@ async fn reads_items_sequentially_from_iterator() {
 async fn transitions_to_closed_state_after_exhaustion() {
     let data = vec![1, 2, 3];
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
-    assert!(!reader.0.closed.load(std::sync::atomic::Ordering::Acquire));
-    assert!(!reader.0.errored.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        !reader
+            .0
+            .controller
+            .shared
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        !reader
+            .0
+            .controller
+            .shared
+            .errored
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
 
     while reader.read().await.unwrap().is_some() {}
 
     reader.closed().await.unwrap();
-    assert!(reader.0.closed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        reader
+            .0
+            .controller
+            .shared
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
 }
 
 #[tokio_localset_test::localset_test]
@@ -40,42 +61,17 @@ async fn handles_empty_stream_immediately() {
     let stream = ReadableStream::from_iterator(empty.into_iter()).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), None);
     reader.closed().await.unwrap();
 }
 
 #[tokio_localset_test::localset_test]
-async fn enforces_stream_locking_correctly() {
-    let data = vec![1, 2, 3];
-    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-
-    assert!(!stream.locked());
-
-    let (_locked_stream, reader) = stream.get_reader().unwrap();
-    let unlocked_stream = reader.release_lock();
-    assert!(!unlocked_stream.locked());
-}
-
-#[tokio_localset_test::localset_test]
-async fn auto_unlocks_on_reader_drop() {
-    let data = vec![1, 2, 3];
-    let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let locked_ref = SharedPtr::clone(&stream.locked);
-
-    {
-        let (_locked_stream, _reader) = stream.get_reader().unwrap();
-    } // Reader drops here
-
-    assert!(!locked_ref.load(std::sync::atomic::Ordering::Acquire));
-}
-
-#[tokio_localset_test::localset_test]
 async fn cancels_stream_and_stops_reading() {
     let data = vec![1, 2, 3, 4, 5];
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));
 
@@ -91,7 +87,7 @@ async fn cancels_stream_and_stops_reading() {
 async fn cancels_without_reason() {
     let data = vec![1, 2, 3];
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     reader.cancel(None).await.unwrap();
     assert_eq!(reader.read().await.unwrap(), None);
@@ -127,13 +123,20 @@ async fn propagates_source_errors() {
     let stream = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(42));
 
     let read_result = reader.read().await;
     assert!(read_result.is_err(), "Second read should propagate error");
-    assert!(reader.0.errored.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        reader
+            .0
+            .controller
+            .shared
+            .errored
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
 }
 
 #[tokio_localset_test::localset_test]
@@ -142,7 +145,7 @@ async fn integrates_with_async_streams() {
     let async_stream = stream::iter(items.clone());
 
     let readable_stream = ReadableStream::from_stream(async_stream).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = readable_stream.get_reader().unwrap();
+    let reader = readable_stream.get_reader();
 
     for expected in items {
         assert_eq!(reader.read().await.unwrap(), Some(expected));
@@ -232,7 +235,7 @@ async fn handles_byte_stream_operations() {
     };
 
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let mut all_data = Vec::new();
     while let Some(chunk) = reader.read().await.unwrap() {
@@ -273,7 +276,7 @@ async fn supports_byob_reader_operations() {
     };
 
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::task::spawn_local);
-    let (_locked, byob_reader) = stream.get_byob_reader().unwrap();
+    let byob_reader = stream.get_byob_reader();
 
     let mut buffer = [0u8; 20];
     let bytes_read = byob_reader.read(&mut buffer).await.unwrap();
@@ -318,7 +321,7 @@ async fn read_owned_direct_fill_single_threaded() {
         sent: std::cell::RefCell::new(false),
     };
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::task::spawn_local);
-    let (_locked, byob) = stream.get_byob_reader().unwrap();
+    let byob = stream.get_byob_reader();
 
     let (buf, n) = byob.read_owned(BytesMut::zeroed(32)).await.unwrap();
     assert_eq!(&buf[..n], b"owned bytes");
@@ -360,7 +363,7 @@ async fn controller_closes_stream_properly() {
     let stream = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));
     assert_eq!(reader.read().await.unwrap(), Some(2));
@@ -397,7 +400,7 @@ async fn controller_errors_stream_correctly() {
     let stream = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("valid item".to_string()));
 
@@ -409,7 +412,7 @@ async fn controller_errors_stream_correctly() {
 async fn handles_concurrent_read_attempts() {
     let data: Vec<i32> = (0..10).collect();
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let read1 = reader.read();
     let read2 = reader.read();
@@ -425,7 +428,7 @@ async fn handles_concurrent_read_attempts() {
 async fn notifies_when_closed() {
     let data = vec![1];
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let close_future = reader.closed();
 
@@ -446,7 +449,7 @@ async fn processes_large_streams_efficiently() {
     let stream = ReadableStream::from_iterator(large_data.into_iter()).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let mut actual_sum = 0;
     while let Some(item) = reader.read().await.unwrap() {
@@ -502,7 +505,7 @@ async fn supports_push_based_sources() {
     let stream = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked_stream, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(10));
     assert_eq!(reader.read().await.unwrap(), Some(20));
@@ -536,7 +539,7 @@ async fn errors_when_start_method_fails() {
     let stream = ReadableStream::builder(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked_stream, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
@@ -612,7 +615,7 @@ async fn start_blocks_read_operations() {
     let stream = ReadableStream::builder_bytes(source).spawn(|fut| {
         tokio::task::spawn_local(fut);
     });
-    let (_locked, reader) = stream.get_reader().unwrap();
+    let reader = stream.get_reader();
 
     let read_future = reader.read();
     assert!(!start_completed.load(Ordering::Acquire));

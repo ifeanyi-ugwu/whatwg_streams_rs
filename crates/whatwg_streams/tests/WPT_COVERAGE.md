@@ -44,10 +44,14 @@ error, not a runtime `TypeError`. Every WPT test that observes a writer *after*
 unrepresentable in Rust. The move-by-value signature makes the stale-writer state
 unreachable — a stronger guarantee than JS's runtime rejection, not a missing one.
 
-The lock itself is real and tested: the stream is a shared handle (`Clone` over
-`SharedPtr`), so ownership alone cannot enforce single-writer exclusivity — the
-runtime `locked` flag does, checked in `get_writer()`. What is gone is only the
-*post-release observation*, not the lock.
+The lock is ownership too. `get_reader(self)`, `get_byob_reader(self)` and
+`get_writer(self)` consume the stream, and `pipe_to(&mut self, &mut destination, ..)`
+borrows both ends for as long as the pipe runs. A second reader or writer, a `cancel()`,
+`abort()` or `close()` on a locked stream, and a pipe between locked ones are compile
+errors, where the spec throws or rejects. There is no `locked` getter, because code that
+holds a stream holds an unlocked one. The `compile_fail` doctests of `get_reader`,
+`get_writer` and `pipe_to` pin this, each beside a version that compiles.
+[ADR 0003](../../../docs/adr/0003-consuming-readers-and-writers.md) has the reasons.
 
 ### 3. AbortSignal / DOM types
 
@@ -84,7 +88,7 @@ generics. No public constructor or prototype chain exists to misuse.
 ### `readable-streams/general.any.js` + `default-reader.any.js` + `cancel.any.js` + `bad-underlying-sources.any.js`
 
 Covered in `readable/`: single and repeated reads, close/error/cancel propagation, the
-controller `desired_size`/`close`/`enqueue`/`error` guards, and reader-lock exclusivity.
+controller `desired_size`/`close`/`enqueue`/`error` guards. Reader-lock exclusivity is a compile-time property (§2).
 Added behaviours: two concurrently-pending `read()`s resolve together with `None` on close
 and reject with the same error on error (`two_pending_reads_*`); cancelling before `start()`
 finishes prevents `pull()` from ever running (`cancel_before_start_finishes_prevents_pull`);
@@ -188,8 +192,10 @@ function with no stream access.
 ### `writable-streams/general.any.js`
 
 Covered in `writable/general.rs`, including desiredSize on errored streams,
-`get_writer()` on aborted/errored streams, and the positive `locked` getter.
-Skipped: released-writer observations (§2), sink-as-method / `.apply`-`.call` (§5),
+and `get_writer()` on closing, closed, aborted and errored streams.
+`desired_size()` goes negative past the high-water mark, as in the spec
+(`writer_desired_size_goes_negative` in `stream_handles.rs`).
+Skipped: the `locked` getter and `getWriter()` on a locked stream (§2), released-writer observations (§2), sink-as-method / `.apply`-`.call` (§5),
 and subclassing (§6).
 
 ### `writable-streams/write.any.js`
@@ -210,13 +216,9 @@ A `controller.error()` on an otherwise idle stream still settles a waiting `clos
 
 ### `piping/general.any.js`
 
-Covered in `piping/mod.rs`: `pipe_to` locks the destination for the pipe's duration
-and unlocks on completion, and fails when the destination is already locked.
-
-A note on locking, because the Rust shape differs from JS: `pipe_to(self, &dest)`
-consumes the readable by value and borrows the writable. The readable is therefore
-locked by *move* — "pipeTo must fail if the RS is locked" is compile-enforced, not a
-runtime check — while the writable keeps a runtime lock that the tests observe.
+Locking both ends for the pipe's duration, unlocking them afterwards and refusing a locked
+end are borrow checks here (§2). That both ends can be used again after a pipe is covered by
+`prevent_cancel_returns_a_usable_source` in `stream_handles.rs`.
 
 Skipped: brand checks on the `this`/argument types (Rust generics fix types at
 compile time); the option-getter side-effect test (`StreamPipeOptions` is a plain
@@ -287,9 +289,10 @@ unprocessed and `closed()`/`ready()` never settled. The task now polls `ctrl_rx`
 waker, fixing that whole class (also pinned directly, independent of piping, by
 `controller_error_while_idle_rejects_closed_promptly`).
 
-Once the pipe has begun to shut down, a signal changes nothing: one that fires while the
+Once the pipe has begun to shut down, a signal does not change its result: one that fires while the
 destination runs its final `close()` leaves the pipe's result to that close
-(`signal_during_final_close_is_ignored` in `regress_c.rs`).
+(`signal_during_final_close_is_ignored` in `regress_c.rs`). If the destination has failed and is still
+writing, the sink is told of the abort (`late_signal_ends_a_stuck_write` in `stream_handles.rs`).
 
 Skipped: the teed-byte-stream priority case (byte sources are a separate area), and
 the JS getter/duck-typing checks shared with pipe-through.
@@ -403,7 +406,7 @@ transferable buffers, view element types (`Uint16Array`/`Uint32Array`),
 `respondWithNewView`, invalidated requests, and direct BYOBReader construction.
 
 Covered behaviours (existing suite plus additions): default and BYOB reads, EOF,
-cancel with reason, start/pull rejection erroring reads, reader-lock exclusivity, a
+cancel with reason, start/pull rejection erroring reads, a
 BYOB read with a view smaller than the queued data serving the remainder on the next
 read, and the controller's post-close guards. The last surfaced a fix: `close()` now
 rejects on an already-closed stream (it had returned Ok), matching `enqueue()`.
@@ -430,7 +433,7 @@ already skipped (byobRequest/respond/autoAllocate), and its validation assertion
 solely to satisfy them.
 
 `tee.any.js` for byte streams: `tee()` on a byte stream yields two **byte** branches
-(`ReadableStream<Vec<u8>, _, ByteStream>`), so a consumer can take a BYOB reader on a
+(`ReadableStream<Bytes, ByteStream>`), so a consumer can take a BYOB reader on a
 branch and read into their own buffer — pinned by `byte_tee_branch_supports_byob_reader`.
 The branches default to a high-water mark of 0, as in the spec, so the source is read only while a branch
 is (`byte_tee_reads_nothing_before_a_branch_is_read`).
@@ -442,7 +445,7 @@ branch's controller, which serves a parked read at once).
 
 This was previously a divergence (byte tee yielded *default* branches). It is now
 implemented: `tee()` stays universal, and the `TeeBuilder` terminal methods are split by
-pinning `S` to a concrete type (`DefaultStream` vs `ByteStream`), so no specialization is
+pinning `K` to a concrete type (`DefaultStream` vs `ByteStream`), so no specialization is
 needed. The handing of an owned `Vec<u8>` to each branch is exactly the spec's
 `CloneAsUint8Array` — the spec copies for branch 2 precisely because BYOB reads detach the
 buffer, so branches cannot share one. The only genuinely untranslatable part is the
@@ -455,7 +458,7 @@ prevent-option cases reduce to the `pipe_to` prevent tests (`pipe_through` pipes
 source into the transform's writable). Skipped: duck-typed pass-through (JS structural
 typing of `{readable, writable}`); unhandled-rejection accounting; not-calling-`pipeTo`
 on the prototype; getter rethrow / option-getter side effects; and the locked-`this`
-check (the readable is consumed by move).
+check (§2).
 
 `piping/transform-streams.any.js` (identity-transform close propagation) reduces to the
 covered `pipe_through_close_propagates`. `piping/general-addition.any.js` (enqueue must not
@@ -629,7 +632,7 @@ deferred until a read empties the queue, and the controller's `error()` no longe
 - `async-iterator.any.js` — `ReadableStream` implements `futures::Stream`, whose `next()` is the
   counterpart. Covered in `regress25_readable.rs`: chunks, then the error once, then the end
   (`default_stream_iteration_ends_after_the_error`, `byte_stream_iteration_ends_after_the_error`).
-  Iterating does not lock the stream, so a reader taken meanwhile gets the chunks instead
+  Iterating does not lock the stream, so a reader taken after an abandoned `next()` gets its chunk
   (`abandoned_next_does_not_steal` in `regress_R.rs`). Skipped: overlapping `next()` calls (`next()`
   borrows the stream mutably), `return()` and `preventCancel` (leaving a loop calls nothing, and
   dropping the stream drops its source without `cancel()`), and the iterator's prototype.

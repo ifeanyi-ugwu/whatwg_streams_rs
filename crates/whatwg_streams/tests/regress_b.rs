@@ -17,7 +17,7 @@ use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
     ByobRequest, ByteLengthQueuingStrategy, ByteStream, Bytes, BytesMut, CountQueuingStrategy,
-    Locked, ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
+    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
     ReadableStreamBYOBReader, ReadableStreamDefaultController, StreamError, StreamResult,
 };
 
@@ -122,7 +122,7 @@ where
     }
 }
 
-async fn push_stream(hwm: usize) -> (ReadableStream<Bytes, Push, ByteStream>, Push) {
+async fn push_stream(hwm: usize) -> (ReadableStream<Bytes, ByteStream>, Push) {
     let source = Push::default();
     let stream = ReadableStream::builder_bytes(source.clone())
         .strategy(ByteLengthQueuingStrategy::new(hwm))
@@ -139,7 +139,7 @@ mod demand {
         run(|| async {
             let source = Push::default();
             let stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
 
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
@@ -159,8 +159,8 @@ mod demand {
             let stream = ReadableStream::builder_bytes(source.clone())
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(spawn);
-            let (branch, _other) = stream.tee().spawn(spawn).unwrap();
-            let (_locked, reader) = branch.get_byob_reader().unwrap();
+            let (branch, _other) = stream.tee().spawn(spawn);
+            let reader = branch.get_byob_reader();
 
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
@@ -182,7 +182,7 @@ mod demand {
             });
             let pulls = source.pulls.clone();
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
 
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
@@ -213,17 +213,17 @@ mod demand {
 
     #[test]
     fn byte_read_at_hwm_zero() {
-        fn stream() -> ReadableStream<Bytes, impl ReadableByteSource, ByteStream> {
+        fn stream() -> ReadableStream<Bytes, ByteStream> {
             ReadableStream::builder_bytes(OnPull::new(|_, controller| controller.enqueue("ab")))
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(spawn)
         }
 
         run(|| async {
-            let (_locked, reader) = stream().get_reader().unwrap();
+            let reader = stream().get_reader();
             assert_eq!(timeout(reader.read()).await.unwrap().unwrap(), "ab");
 
-            let (_locked, reader) = stream().get_byob_reader().unwrap();
+            let reader = stream().get_byob_reader();
             assert_eq!(timeout(reader.read(&mut [0; 8])).await, Ok(2));
             let (_, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
@@ -346,7 +346,7 @@ mod demand {
             let stream = ReadableStream::builder_bytes(Counted(AtomicUsize::new(0)))
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(tokio::spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let consumer = tokio::spawn(async move {
                 let mut read = 0;
                 loop {
@@ -402,7 +402,7 @@ mod pull_in_progress {
             let source = StuckPull::default();
             let cancels = source.cancels.clone();
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut read = pin!(reader.read());
             assert!(poll!(&mut read).is_pending());
             settle().await;
@@ -423,7 +423,7 @@ mod pull_in_progress {
                 ..Default::default()
             };
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.read()).await.unwrap().unwrap(), "ab");
         });
     }
@@ -440,7 +440,7 @@ mod pull_in_progress {
 
         run(|| async {
             let stream = ReadableStream::builder_bytes(HoldsRequest).spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
             settle().await;
@@ -455,7 +455,7 @@ mod pull_in_progress {
     fn cancel_does_not_wait_for_a_request_kept_outside_the_pull() {
         run(|| async {
             let (stream, source) = push_stream(0).await;
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
             let request = source.controller().byob_request().unwrap();
@@ -482,7 +482,7 @@ mod ending {
             assert!(controller.enqueue("c").is_err());
             assert!(controller.close().is_err());
 
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut closed = pin!(reader.closed());
             assert!(poll!(&mut closed).is_pending());
             assert_eq!(timeout(reader.read()).await.unwrap().unwrap(), "ab");
@@ -501,14 +501,14 @@ mod ending {
                 Err("third".into())
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(message(timeout(reader.read()).await), "first");
             settle().await;
             assert_eq!(message(timeout(reader.closed()).await), "first");
 
             // Data still queued at close() leaves the stream open to an error.
             let (stream, source) = push_stream(8).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             source.controller().enqueue("ab").unwrap();
             source.controller().close().unwrap();
             source.controller().error("late".into()).unwrap();
@@ -525,7 +525,7 @@ mod ending {
                 Err("later".into())
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.read()).await, Ok(None));
             settle().await;
             assert_eq!(timeout(reader.closed()).await, Ok(()));
@@ -540,7 +540,7 @@ mod ending {
                 Err("after".into())
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.read()).await.unwrap().unwrap(), "ab");
             assert_eq!(message(timeout(reader.read()).await), "after");
         });
@@ -552,7 +552,7 @@ mod ending {
             let (stream, source) = push_stream(8).await;
             source.controller().enqueue("ab").unwrap();
             source.controller().close().unwrap();
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(timeout(reader.cancel(Some("stop".into()))).await, Ok(()));
             assert_eq!(*source.cancels.lock().unwrap(), [Some("stop".to_string())]);
             assert_eq!(timeout(reader.read()).await, Ok(None));
@@ -576,7 +576,7 @@ mod ending {
                 request.respond(2)
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
 
             let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
@@ -600,7 +600,7 @@ mod ending {
                     Ok(())
                 });
                 let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let reader = stream.get_byob_reader();
 
                 let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
                     .await
@@ -620,7 +620,7 @@ mod abandoned_reads {
         run(|| async {
             let (stream, source) = push_stream(0).await;
             let controller = source.controller();
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
 
             // Dropped before the bytes came.
             {
@@ -676,7 +676,7 @@ mod abandoned_reads {
     fn cancelled_byte_read_keeps_chunk() {
         run(|| async {
             let (stream, source) = push_stream(0).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = pin!(reader.read());
                 assert!(poll!(&mut read).is_pending());
@@ -692,7 +692,7 @@ mod abandoned_reads {
     fn abandoned_read_keeps_order_for_the_next_reader() {
         run(|| async {
             let (stream, source) = push_stream(0).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = pin!(reader.read());
                 assert!(poll!(&mut read).is_pending());
@@ -701,7 +701,7 @@ mod abandoned_reads {
                 settle().await;
                 source.controller().enqueue("cd").unwrap();
             }
-            let (_locked, reader) = reader.release_lock().get_byob_reader().unwrap();
+            let reader = reader.release_lock().get_byob_reader();
             let mut buf = [0; 4];
             assert_eq!(timeout(reader.read(&mut buf)).await, Ok(4));
             assert_eq!(&buf, b"abcd");
@@ -709,18 +709,17 @@ mod abandoned_reads {
     }
 
     #[test]
-    fn abandoned_next_does_not_steal_from_other_readers() {
+    fn abandoned_next_does_not_steal_from_a_reader() {
         run(|| async {
             let (mut stream, source) = push_stream(0).await;
             assert!(poll!(stream.next()).is_pending());
             settle().await;
-            {
-                let (_locked, reader) = stream.get_byob_reader().unwrap();
-                settle().await;
-                source.controller().enqueue("ab").unwrap();
-                settle().await;
-                assert_eq!(timeout(reader.read(&mut [0; 8])).await, Ok(2));
-            }
+            let reader = stream.get_byob_reader();
+            settle().await;
+            source.controller().enqueue("ab").unwrap();
+            settle().await;
+            assert_eq!(timeout(reader.read(&mut [0; 8])).await, Ok(2));
+            let mut stream = reader.release_lock();
 
             assert!(poll!(stream.next()).is_pending());
             settle().await;
@@ -752,7 +751,7 @@ mod abandoned_reads {
         run(|| async {
             let (stream, source) = push_stream(0).await;
             let controller = source.controller();
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let read = |max| reader.read_owned(BytesMut::zeroed(max)).boxed_local();
             let mut reads = [read(2), read(2), read(8), read(8)];
             for read in &mut reads {
@@ -781,7 +780,7 @@ mod abandoned_reads {
         run(|| async {
             let (stream, source) = push_stream(0).await;
             let controller = source.controller();
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let read = |max| reader.read_owned(BytesMut::zeroed(max)).boxed_local();
             // It holds up the reads behind it, until it is dropped.
             let mut lent = read(8);
@@ -840,7 +839,7 @@ mod abandoned_reads {
                 controller.close().unwrap();
             });
 
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let consumer = tokio::spawn(async move {
                 let mut received = Vec::new();
                 for round in 0u32.. {
@@ -881,7 +880,7 @@ mod outstanding_request {
         run(|| async {
             for respond in [true, false] {
                 let (stream, source) = push_stream(0).await;
-                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let reader = stream.get_byob_reader();
                 let mut first = pin!(reader.read_owned(BytesMut::zeroed(8)));
                 let mut second = pin!(reader.read_owned(BytesMut::zeroed(8)));
                 assert!(poll!(&mut first).is_pending());
@@ -911,7 +910,7 @@ mod outstanding_request {
     fn returning_the_buffer_refills_the_queue() {
         run(|| async {
             let (stream, source) = push_stream(4).await;
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
             let request = source.controller().byob_request().unwrap();
@@ -935,7 +934,7 @@ mod outstanding_request {
                 task = Some(spawn(future));
             });
             settle().await;
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut read = pin!(reader.read_owned(BytesMut::zeroed(8)));
             assert!(poll!(&mut read).is_pending());
             let _request = source.controller().byob_request().unwrap();
@@ -949,17 +948,14 @@ mod outstanding_request {
 
     type ReadOwned<'a> = LocalBoxFuture<'a, StreamResult<(BytesMut, usize)>>;
 
-    fn read_owned<'a>(
-        reader: &'a ReadableStreamBYOBReader<Push, Locked>,
-        fill: &'static [u8],
-    ) -> ReadOwned<'a> {
+    fn read_owned<'a>(reader: &'a ReadableStreamBYOBReader, fill: &'static [u8]) -> ReadOwned<'a> {
         reader.read_owned(BytesMut::from(fill)).boxed_local()
     }
 
     /// Closes the stream with "a" delivered to the first read, and the second read's buffer lent.
     /// Dropping the first read then queues "a" behind the second.
     async fn close_behind_a_lent_buffer<'a>(
-        reader: &'a ReadableStreamBYOBReader<Push, Locked>,
+        reader: &'a ReadableStreamBYOBReader,
         source: &Push,
     ) -> (ReadOwned<'a>, ReadOwned<'a>, ByobRequest) {
         let mut delivered = read_owned(reader, b"....");
@@ -997,7 +993,7 @@ mod outstanding_request {
             let source = Offload::default();
             let (pulls, lent) = (source.pulls.clone(), source.lent.clone());
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut first = pin!(reader.read_owned(BytesMut::zeroed(4)));
             assert!(poll!(&mut first).is_pending());
             settle().await;
@@ -1050,7 +1046,7 @@ mod outstanding_request {
                     _alive: alive.clone(),
                 })
                 .spawn(spawn);
-                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let reader = stream.get_byob_reader();
                 let mut read = pin!(reader.read_owned(BytesMut::from(&b"mine"[..])));
                 assert!(poll!(&mut read).is_pending());
                 settle().await;
@@ -1072,7 +1068,7 @@ mod outstanding_request {
         run(|| async {
             for cancel in [false, true] {
                 let (stream, source) = push_stream(0).await;
-                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let reader = stream.get_byob_reader();
                 let (delivered, lent, _request) =
                     close_behind_a_lent_buffer(&reader, &source).await;
                 drop(delivered);
@@ -1108,7 +1104,7 @@ mod outstanding_request {
                 task = Some(spawn(future));
             });
             settle().await;
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let (delivered, lent, _request) = close_behind_a_lent_buffer(&reader, &source).await;
             drop(delivered);
 
@@ -1128,7 +1124,7 @@ mod outstanding_request {
                 task = Some(spawn(future));
             });
             settle().await;
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let (delivered, lent, _request) = close_behind_a_lent_buffer(&reader, &source).await;
 
             task.unwrap().abort();
@@ -1147,7 +1143,7 @@ mod waiters {
     fn byte_reader_ready_resolves() {
         run(|| async {
             let (stream, source) = push_stream(8).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut ready = pin!(reader.ready());
                 assert!(poll!(&mut ready).is_pending());
@@ -1161,7 +1157,7 @@ mod waiters {
             assert_eq!(timeout(ready).await, Ok(()));
 
             let (stream, source) = push_stream(8).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let mut ready = pin!(reader.ready());
             assert!(poll!(&mut ready).is_pending());
             source.controller().error("boom".into()).unwrap();
@@ -1181,7 +1177,7 @@ mod waiters {
     fn byte_waiters_get_task_dropped() {
         run(|| async {
             let stream = ReadableStream::builder_bytes(PanicsOnPull).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             let (read, ready, closed) =
                 timeout(async { futures::join!(reader.read(), reader.ready(), reader.closed()) })
                     .await;
@@ -1191,7 +1187,7 @@ mod waiters {
 
             // The same for a task that never ran at all.
             let (stream, task) = ReadableStream::builder_bytes(PanicsOnPull).prepare();
-            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let reader = stream.get_byob_reader();
             let mut buf = [0; 8];
             let mut read = pin!(reader.read(&mut buf));
             let mut read_owned = pin!(reader.read_owned(BytesMut::zeroed(8)));
@@ -1226,7 +1222,7 @@ mod waiters {
 
         run(|| async {
             let stream = ReadableStream::builder(Idle).spawn(spawn);
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(wakers_left_by(reader.closed()), 0, "default closed()");
             assert_eq!(wakers_left_by(reader.ready()), 0, "default ready()");
         });
@@ -1236,12 +1232,12 @@ mod waiters {
     fn dropped_byte_waiters_leave_no_waker() {
         run(|| async {
             let (stream, _source) = push_stream(0).await;
-            let (_locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             assert_eq!(wakers_left_by(reader.closed()), 0, "byte closed()");
             assert_eq!(wakers_left_by(reader.ready()), 0, "byte ready()");
             assert_eq!(wakers_left_by(reader.read()), 0, "byte read()");
 
-            let (_locked, reader) = reader.release_lock().get_byob_reader().unwrap();
+            let reader = reader.release_lock().get_byob_reader();
             assert_eq!(wakers_left_by(reader.closed()), 0, "BYOB closed()");
             assert_eq!(wakers_left_by(reader.read(&mut [0; 4])), 0, "BYOB read()");
             let read = reader.read_owned(BytesMut::zeroed(4));
@@ -1261,13 +1257,13 @@ mod dropped_handles {
             let stream = ReadableStream::builder_bytes(source.clone()).spawn(|future| {
                 task = Some(spawn(future));
             });
-            let (locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = pin!(reader.read());
                 assert!(poll!(&mut read).is_pending());
                 settle().await;
             }
-            drop((stream, locked, reader));
+            drop(reader);
             timeout(task.unwrap()).await.unwrap();
             assert_eq!(Arc::strong_count(&source.alive), 1, "the source is dropped");
             assert!(source.cancels.lock().unwrap().is_empty());
@@ -1289,13 +1285,13 @@ mod dropped_handles {
             let stream = ReadableStream::builder_bytes(Stuck(alive.clone()))
                 .strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn);
-            let (locked, reader) = stream.get_reader().unwrap();
+            let reader = stream.get_reader();
             {
                 let mut read = pin!(reader.read());
                 assert!(poll!(&mut read).is_pending());
                 settle().await;
             }
-            drop((stream, locked, reader));
+            drop(reader);
             settle().await;
             assert_eq!(Arc::strong_count(&alive), 1);
         });

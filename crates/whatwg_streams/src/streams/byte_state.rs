@@ -41,7 +41,7 @@ struct ByteInner {
     state: State,
     high_water_mark: usize,
     /// Bytes that came back from abandoned reads, by `place`, and then bytes that no read has been
-    /// given yet.
+    /// given yet. A chunk from [`unread`](Self::unread) comes before them all.
     queue: VecDeque<Chunk>,
     /// The bytes in `queue`. Chunks can share memory, so the sum can exceed a `usize`.
     queued: u64,
@@ -277,10 +277,29 @@ impl ByteInner {
             return;
         }
         self.queued += chunk.bytes.len() as u64;
+        debug_assert!(
+            self.queue
+                .iter()
+                .is_sorted_by_key(|queued| queued.place.is_none())
+        );
         let earlier = |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
         let index = self.queue.partition_point(earlier);
         self.queue.insert(index, chunk);
         self.serve(effects);
+    }
+
+    /// Puts back the bytes that were taken last. No read may be in line or have bytes delivered.
+    fn unread(&mut self, bytes: Bytes, effects: &mut Effects) {
+        if self.cancelled || matches!(self.state, State::Errored(_)) {
+            effects.discarded.push(bytes);
+            return;
+        }
+        // This chunk has no place, and may now be ahead of chunks that do. Places matter only to
+        // `put_back`, for reads that waited, and none will wait until the queue has been emptied.
+        debug_assert!(self.waiting.is_empty() && self.delivered.is_empty());
+        self.queued += bytes.len() as u64;
+        self.queue.push_front(Chunk { bytes, place: None });
+        effects.ready = true;
     }
 
     /// Gives a read back the buffer it lent to the source.
@@ -383,9 +402,10 @@ impl ByteStreamState {
         match inner.state {
             State::Errored(_) => None,
             State::Closed => Some(0),
-            State::Readable | State::Closing => {
-                Some(remaining_capacity(inner.high_water_mark, inner.queued))
-            }
+            State::Readable | State::Closing => Some(remaining_capacity(
+                inner.high_water_mark,
+                inner.queued.into(),
+            )),
         }
     }
 
@@ -571,6 +591,10 @@ impl ByteStreamState {
 
     pub(crate) fn ready_waiter(&self) -> WakerSlot {
         self.ready_wakers.slot()
+    }
+
+    pub(crate) fn unread(&self, bytes: Bytes) {
+        self.update(|inner, effects| inner.unread(bytes, effects));
     }
 
     pub(crate) fn poll_ready(

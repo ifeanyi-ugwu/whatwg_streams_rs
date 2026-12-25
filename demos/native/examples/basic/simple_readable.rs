@@ -44,7 +44,7 @@ async fn main() {
     let source = SimpleReadableSource::new(vec!["alpha", "bravo", "charlie"]);
     let stream = ReadableStream::builder(source).spawn(tokio::spawn);
 
-    let (_lock, reader) = stream.get_reader().expect("a fresh stream is unlocked");
+    let reader = stream.get_reader();
 
     println!("reading until the stream closes:");
     while let Some(chunk) = reader.read().await.expect("read should not error") {
@@ -61,7 +61,7 @@ mod tests {
     async fn yields_each_item_then_closes() {
         let source = SimpleReadableSource::new(vec!["one", "two", "three"]);
         let stream = ReadableStream::builder(source).spawn(tokio::spawn);
-        let (_lock, reader) = stream.get_reader().unwrap();
+        let reader = stream.get_reader();
 
         let mut seen = Vec::new();
         while let Some(s) = reader.read().await.unwrap() {
