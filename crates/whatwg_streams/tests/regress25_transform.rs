@@ -35,13 +35,24 @@ mod stuck_call {
     }
 
     /// What happened to the transformer, in order.
-    type Events = Arc<Mutex<Vec<String>>>;
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+    impl Events {
+        fn record(&self, event: impl Into<String>) {
+            self.0.lock().unwrap().push(event.into());
+        }
+
+        /// A copy, so that a failed assertion does not hold the lock.
+        fn seen(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
 
     /// Records the end of the call it was created in.
     struct InCall(Events);
     impl Drop for InCall {
         fn drop(&mut self) {
-            self.0.lock().unwrap().push("call dropped".into());
+            self.0.record("call dropped");
         }
     }
 
@@ -49,6 +60,12 @@ mod stuck_call {
     struct Stuck {
         stuck_in: Call,
         events: Events,
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.events.record("transformer dropped");
+        }
     }
 
     impl Stuck {
@@ -72,8 +89,8 @@ mod stuck_call {
         }
 
         async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            let event = format!("cancel({})", reason.unwrap_or_default());
-            self.events.lock().unwrap().push(event);
+            self.events
+                .record(format!("cancel({})", reason.unwrap_or_default()));
             Ok(())
         }
     }
@@ -100,7 +117,11 @@ mod stuck_call {
 
             let cancelled = timeout(reader.cancel(Some("enough".into()))).await;
             assert_eq!(cancelled, Ok(()));
-            assert_eq!(*events.lock().unwrap(), ["call dropped", "cancel(enough)"]);
+            settle().await;
+            assert_eq!(
+                events.seen(),
+                ["call dropped", "cancel(enough)", "transformer dropped"]
+            );
             assert_eq!(message(timeout(write).await), "enough");
             assert_eq!(message(timeout(writer.closed()).await), "enough");
         });
@@ -132,13 +153,173 @@ mod stuck_call {
             assert!(futures::poll!(&mut abort).is_pending());
             settle().await;
             assert!(futures::poll!(&mut abort).is_pending());
-            assert!(events.lock().unwrap().is_empty(), "abort() interrupted it");
+            assert!(events.seen().is_empty(), "abort() interrupted it");
 
             assert_eq!(timeout(reader.cancel(Some("enough".into()))).await, Ok(()));
             assert_eq!(timeout(abort).await, Ok(()));
             assert!(timeout(write).await.is_err());
-            assert_eq!(*events.lock().unwrap(), ["call dropped", "cancel(enough)"]);
+            settle().await;
+            assert_eq!(
+                events.seen(),
+                ["call dropped", "cancel(enough)", "transformer dropped"]
+            );
         });
+    }
+
+    #[test]
+    fn dropping_both_sides_drops_a_stuck_transformer() {
+        run(|| async {
+            for call in [Call::Start, Call::Transform] {
+                for with_a_write in [true, false] {
+                    for writable_first in [true, false] {
+                        let (stream, events) = stuck_in(call);
+                        let (readable, writable) = stream.split();
+                        if with_a_write {
+                            let (_locked, writer) = writable.get_writer().unwrap();
+                            writer.enqueue(1).unwrap();
+                        }
+                        settle().await;
+                        if writable_first {
+                            drop(writable);
+                            settle().await;
+                            drop(readable);
+                        } else {
+                            drop(readable);
+                            settle().await;
+                            drop(writable);
+                        }
+                        settle().await;
+                        let mut expected = vec!["call dropped", "transformer dropped"];
+                        if call == Call::Transform && !with_a_write {
+                            expected.remove(0);
+                        }
+                        assert_eq!(
+                            events.seen(),
+                            expected,
+                            "{call:?}, write: {with_a_write}, writable first: {writable_first}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_one_side_leaves_a_stuck_call_alone() {
+        run(|| async {
+            for call in [Call::Start, Call::Transform] {
+                for keep_readable in [true, false] {
+                    let (stream, events) = stuck_in(call);
+                    let (readable, writable) = stream.split();
+                    {
+                        let (_locked, writer) = writable.get_writer().unwrap();
+                        writer.enqueue(1).unwrap();
+                    }
+                    settle().await;
+                    let _kept = if keep_readable {
+                        drop(writable);
+                        (Some(readable), None)
+                    } else {
+                        drop(readable);
+                        (None, Some(writable))
+                    };
+                    settle().await;
+                    assert!(
+                        events.seen().is_empty(),
+                        "{call:?}, readable kept: {keep_readable}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// The writable side still owes the transformer an `abort()` that was requested before the
+    /// handles went.
+    #[test]
+    fn dropping_both_sides_still_delivers_a_requested_abort() {
+        run(|| async {
+            for call in [Call::Start, Call::Transform] {
+                let (stream, events) = stuck_in(call);
+                let (readable, writable) = stream.split();
+                {
+                    let (_locked, writer) = writable.get_writer().unwrap();
+                    writer.enqueue(1).unwrap();
+                    settle().await;
+                    let mut abort = Box::pin(writer.abort(Some("stop".into())));
+                    assert!(futures::poll!(&mut abort).is_pending());
+                }
+                drop(readable);
+                drop(writable);
+                settle().await;
+                assert_eq!(
+                    events.seen(),
+                    ["call dropped", "cancel(stop)", "transformer dropped"],
+                    "{call:?}"
+                );
+            }
+        });
+    }
+
+    /// The transform task learns of the last writable handle from the writable side's task, which
+    /// can run while that handle is still being dropped.
+    #[cfg(feature = "send")]
+    #[test]
+    fn dropping_both_sides_in_parallel_drops_a_stuck_transformer() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let start = std::time::Instant::now();
+            for round in 0..5000 {
+                if start.elapsed() > std::time::Duration::from_secs(5) {
+                    break;
+                }
+                let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+                let (readable, writable) = TransformStream::builder(Signals(entered_tx))
+                    .readable_strategy(CountQueuingStrategy::new(1))
+                    .spawn_parts(spawn, spawn, spawn)
+                    .split();
+                let (locked, writer) = writable.get_writer().unwrap();
+                writer.enqueue(1).unwrap();
+                assert_eq!(timeout(entered.recv()).await, Some(()));
+
+                let barrier = Arc::new(std::sync::Barrier::new(3));
+                let dropper = |handles: Box<dyn Send>| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        drop(handles);
+                    })
+                };
+                let droppers = [
+                    dropper(Box::new((locked, writer))),
+                    dropper(Box::new(writable)),
+                ];
+                // The transform task has to be waiting for the writable side already.
+                drop(readable);
+                tokio::task::yield_now().await;
+                barrier.wait();
+                assert_eq!(
+                    timeout(entered.recv()).await,
+                    None,
+                    "transformer still alive in round {round}"
+                );
+                for dropper in droppers {
+                    dropper.join().unwrap();
+                }
+            }
+        });
+
+        /// Reports that it is stuck. The channel closes when it drops.
+        struct Signals(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Transformer<u32, u32> for Signals {
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                self.0.send(()).unwrap();
+                std::future::pending().await
+            }
+        }
     }
 
     /// The failure travels up a `pipe_through` as a cancel, past the stuck call, to the source.
@@ -185,9 +366,10 @@ mod stuck_call {
             .await;
             assert_eq!(message(piped), "disk full");
             assert_eq!(message(timeout(upstream).await.unwrap()), "disk full");
+            settle().await;
             assert_eq!(
-                *events.lock().unwrap(),
-                ["call dropped", "cancel(disk full)"]
+                events.seen(),
+                ["call dropped", "cancel(disk full)", "transformer dropped"]
             );
         });
     }
