@@ -196,8 +196,14 @@ impl ByteInner {
     }
 
     fn close_if_drained(&mut self, effects: &mut Effects) {
-        if matches!(self.state, State::Closing) && self.queue.is_empty() {
-            self.end(State::Closed, effects);
+        if !self.queue.is_empty() {
+            return;
+        }
+        match self.state {
+            State::Closing => self.end(State::Closed, effects),
+            // Bytes that came back kept these reads from their end of stream.
+            State::Closed => self.wake_waiting(effects),
+            State::Readable | State::Errored(_) => {}
         }
     }
 
@@ -239,9 +245,6 @@ impl ByteInner {
             read.buffer = ReadBuffer::Held(buffer);
             if self.serve(effects) {
                 self.request_pull(effects);
-            }
-            if !self.is_open() {
-                self.wake_waiting(effects);
             }
         }
     }
@@ -464,7 +467,10 @@ impl ByteStreamState {
             inner.cancelled = true;
             inner.clear_queue(effects);
             match &inner.state {
-                State::Closed => Some(Ok(())),
+                State::Closed => {
+                    inner.wake_waiting(effects);
+                    Some(Ok(()))
+                }
                 State::Errored(err) => Some(Err(err.clone())),
                 State::Readable | State::Closing => {
                     inner.end(State::Closed, effects);

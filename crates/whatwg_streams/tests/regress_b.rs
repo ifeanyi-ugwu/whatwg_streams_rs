@@ -3,7 +3,7 @@
 
 mod support;
 
-use futures::{AsyncReadExt, StreamExt, poll};
+use futures::{AsyncReadExt, FutureExt, StreamExt, future::LocalBoxFuture, poll};
 use std::{
     future::{Future, pending},
     pin::pin,
@@ -16,9 +16,9 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    ByteLengthQueuingStrategy, ByteStream, Bytes, BytesMut, CountQueuingStrategy,
-    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamResult,
+    ByobRequest, ByteLengthQueuingStrategy, ByteStream, Bytes, BytesMut, CountQueuingStrategy,
+    Locked, ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
+    ReadableStreamBYOBReader, ReadableStreamDefaultController, StreamError, StreamResult,
 };
 
 type Controller = ReadableByteStreamController;
@@ -41,6 +41,15 @@ fn message<T: std::fmt::Debug>(result: StreamResult<T>) -> String {
 async fn count_pull(pulls: &AtomicUsize) {
     if pulls.fetch_add(1, SeqCst) >= SPINNING {
         pending::<()>().await;
+    }
+}
+
+#[derive(Default)]
+struct CountWakes(AtomicUsize);
+
+impl Wake for CountWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
     }
 }
 
@@ -866,6 +875,63 @@ mod outstanding_request {
             assert_eq!(timeout(read).await.unwrap().1, 0);
         });
     }
+
+    type ReadOwned<'a> = LocalBoxFuture<'a, StreamResult<(BytesMut, usize)>>;
+
+    fn read_owned<'a>(
+        reader: &'a ReadableStreamBYOBReader<Push, Locked>,
+        fill: &'static [u8],
+    ) -> ReadOwned<'a> {
+        reader.read_owned(BytesMut::from(fill)).boxed_local()
+    }
+
+    /// Closes the stream with "a" delivered to the first read, and the second read's buffer lent.
+    /// Dropping the first read then queues "a" behind the second.
+    async fn close_behind_a_lent_buffer<'a>(
+        reader: &'a ReadableStreamBYOBReader<Push, Locked>,
+        source: &Push,
+    ) -> (ReadOwned<'a>, ReadOwned<'a>, ByobRequest) {
+        let mut delivered = read_owned(reader, b"....");
+        let mut lent = read_owned(reader, b"....");
+        assert!(poll!(&mut delivered).is_pending());
+        assert!(poll!(&mut lent).is_pending());
+        source.controller().enqueue("a").unwrap();
+        let request = source.controller().byob_request().unwrap();
+        source.controller().close().unwrap();
+        (delivered, lent, request)
+    }
+
+    #[test]
+    fn reads_left_at_end_of_stream_are_woken() {
+        run(|| async {
+            for cancel in [false, true] {
+                let (stream, source) = push_stream(0).await;
+                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let (delivered, lent, _request) =
+                    close_behind_a_lent_buffer(&reader, &source).await;
+                drop(delivered);
+                let mut next = read_owned(&reader, b"....");
+                let mut last = read_owned(&reader, b"....");
+                let wakes = Arc::new(CountWakes::default());
+                let waker = Waker::from(wakes.clone());
+                assert!(poll!(&mut next).is_pending());
+                assert!(
+                    last.poll_unpin(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+
+                if cancel {
+                    assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+                } else {
+                    drop(lent);
+                    assert_eq!(timeout(next).await.unwrap().1, 1);
+                }
+                settle().await;
+                assert_eq!(wakes.0.load(SeqCst), 1, "after cancel: {cancel}");
+                assert_eq!(timeout(last).await.unwrap().1, 0);
+            }
+        });
+    }
 }
 
 mod waiters {
@@ -933,15 +999,6 @@ mod waiters {
             assert_eq!(read_owned.unwrap_err(), StreamError::TaskDropped);
             assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
         });
-    }
-
-    #[derive(Default)]
-    struct CountWakes(AtomicUsize);
-
-    impl Wake for CountWakes {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, SeqCst);
-        }
     }
 
     /// How many references to its waker a future leaves behind when it is dropped unfinished.
