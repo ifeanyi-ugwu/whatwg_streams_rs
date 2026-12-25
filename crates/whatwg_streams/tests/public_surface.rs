@@ -389,6 +389,30 @@ mod bytes {
         });
     }
 
+    /// Only the second branch is left unread, so its mark alone bounds what is pulled.
+    #[test]
+    fn a_byte_tee_gives_each_branch_its_own_mark() {
+        run(|| async {
+            for (marks, pulls) in [([4, 7], 3), ([7, 4], 2)] {
+                let source = Threes::default();
+                let (first, _second) = ReadableStream::builder_bytes(source.clone())
+                    .spawn(spawn)
+                    .tee()
+                    .backpressure_mode(BackpressureMode::SlowestConsumer)
+                    .high_water_mark(100)
+                    .branch1_high_water_mark(marks[0])
+                    .branch2_high_water_mark(marks[1])
+                    .spawn(spawn);
+                let reader = first.get_reader();
+                spawn(Box::pin(async move {
+                    while let Ok(Some(_)) = reader.read().await {}
+                }));
+                settle().await;
+                assert_eq!(source.pulls.load(SeqCst), pulls, "marks: {marks:?}");
+            }
+        });
+    }
+
     #[test]
     fn a_byte_tee_takes_a_mark_for_each_branch() {
         run(|| async {
