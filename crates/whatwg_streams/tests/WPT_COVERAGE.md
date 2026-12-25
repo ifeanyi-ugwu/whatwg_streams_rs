@@ -512,6 +512,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
   counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
   `a_chunk_for_a_waiting_read_is_measured`.
+- **A byte `tee` does not lend a branch's BYOB buffer to the source.** The spec does. Here the source
+  sees no `byob_request()`, and the branches share one chunk. Pinned by
+  `a_byte_tee_lends_its_source_no_buffer`.
 - **`readable.cancel()` stops a transformer's `start()` or `transform()` in progress.** The spec lets the
   call run on beside `cancel()`. Here its future is dropped first, and the write in progress rejects
   with the cancel reason. Pinned by `cancel_does_not_wait_for_a_stuck_transform` and
