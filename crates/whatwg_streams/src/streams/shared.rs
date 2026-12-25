@@ -2,6 +2,7 @@ use super::error::StreamError;
 use crate::platform::SharedPtr;
 use futures::future::{Either, poll_fn, select};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,6 +93,19 @@ impl Drop for WakerSlot {
         let _removed = self.set.0.lock().by_key.remove(&self.key);
     }
 }
+
+/// Implements `Debug` with the name of the type alone. A derive would ask for `Debug` of the chunk, the
+/// source or the sink, and few of those have it.
+macro_rules! debug_by_name {
+    ($([$($generics:tt)*])? $name:ident $($rest:tt)*) => {
+        impl $(<$($generics)*>)? std::fmt::Debug for $name $($rest)* {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+pub(crate) use debug_by_name;
 
 #[derive(Default)]
 struct AbortInner {
@@ -204,6 +218,15 @@ impl AbortSignal {
     }
 }
 
+impl fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbortSignal")
+            .field("aborted", &self.aborted())
+            .field("reason", &self.reason())
+            .finish()
+    }
+}
+
 /// Trigger side of an abort.
 ///
 /// Hand the paired [`AbortSignal`] (from [`signal()`]) to an abortable
@@ -212,7 +235,7 @@ impl AbortSignal {
 ///
 /// [`signal()`]: AbortController::signal
 /// [`abort()`]: AbortController::abort
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AbortController {
     signal: AbortSignal,
 }

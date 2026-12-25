@@ -5,7 +5,7 @@ use super::{
 };
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use crate::streams::byte_state::ByteStreamState;
-use crate::streams::shared::StreamResult;
+use crate::streams::shared::{StreamResult, debug_by_name};
 use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::{
@@ -553,6 +553,8 @@ where
     branch1_strategy: Option<crate::platform::BoxedStrategy<T>>,
     branch2_strategy: Option<crate::platform::BoxedStrategy<T>>,
 }
+
+debug_by_name!([T: MaybeSend + Clone + 'static, K: StreamTypeMarker] TeeBuilder<T, K>);
 
 impl<T, K> TeeBuilder<T, K>
 where

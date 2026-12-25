@@ -3,7 +3,7 @@ use super::{
     handle::ReadableHandle,
 };
 use crate::platform::MaybeSend;
-use crate::streams::shared::{AbortSignal, StreamResult};
+use crate::streams::shared::{AbortSignal, StreamResult, debug_by_name};
 use crate::streams::writable::{WritableHandle, WritableObserver};
 use futures::{
     FutureExt, StreamExt,
@@ -385,6 +385,8 @@ where
     options: Option<StreamPipeOptions>,
 }
 
+debug_by_name!([T: MaybeSend + 'static, O: MaybeSend + 'static, K: StreamTypeMarker] PipeBuilder<T, O, K>);
+
 impl<T, O, K> PipeBuilder<T, O, K>
 where
     T: MaybeSend + 'static,
@@ -459,7 +461,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 ///
 /// let options = StreamPipeOptions { prevent_close: true, ..Default::default() };
 /// ```
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct StreamPipeOptions {
     /// Leaves the destination open when the source closes.

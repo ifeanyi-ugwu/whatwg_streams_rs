@@ -5,7 +5,7 @@ use super::{
 };
 use crate::platform::{PlatformBoxFuture, SharedPtr};
 use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::StreamResult;
+use crate::streams::shared::{StreamResult, debug_by_name};
 use bytes::{Bytes, BytesMut};
 use futures::{
     channel::{
@@ -51,6 +51,8 @@ impl<T> ByteStreamHandle<T> {
 pub struct ReadableByteStreamController {
     byte_state: SharedPtr<ByteStreamState>,
 }
+
+debug_by_name!(ReadableByteStreamController);
 
 impl ReadableByteStreamController {
     fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
@@ -124,6 +126,8 @@ pub struct ByobRequest {
     byte_state: SharedPtr<ByteStreamState>,
 }
 
+debug_by_name!(ByobRequest);
+
 impl ByobRequest {
     /// Hand the filled buffer back to the waiting reader; `n` is the number of
     /// bytes written into it.
@@ -192,6 +196,8 @@ impl ReadableStream<Bytes, ByteStream> {
 /// The one reader of a byte stream, which it holds until [`release_lock`](Self::release_lock). It
 /// reads into buffers of the caller's. Dropping the reader drops the stream with it.
 pub struct ReadableStreamBYOBReader(ReadableHandle<Bytes, ByteStream>);
+
+debug_by_name!(ReadableStreamBYOBReader);
 
 impl ReadableStreamBYOBReader {
     pub async fn closed(&self) -> Result<(), StreamError> {

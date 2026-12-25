@@ -29,6 +29,8 @@
 //! whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
 //! ```
 
+#![warn(missing_debug_implementations)]
+
 // Ensure mutual exclusion of features
 #[cfg(all(feature = "send", feature = "local"))]
 compile_error!(

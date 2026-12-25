@@ -1,6 +1,8 @@
 use super::StreamError;
 use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
-use crate::streams::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
+use crate::streams::shared::{
+    StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
+};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -311,6 +313,8 @@ impl<T> SharedState<T> {
 pub struct ReadableStreamDefaultController<T: MaybeSend + 'static> {
     pub(super) shared: SharedPtr<SharedState<T>>,
 }
+
+debug_by_name!([T: MaybeSend + 'static] ReadableStreamDefaultController<T>);
 
 impl<T: MaybeSend + 'static> Clone for ReadableStreamDefaultController<T> {
     fn clone(&self) -> Self {

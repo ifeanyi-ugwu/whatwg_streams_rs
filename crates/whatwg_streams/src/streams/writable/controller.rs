@@ -1,7 +1,7 @@
 use super::Completion;
 use crate::platform::SharedPtr;
 use crate::streams::error::StreamError;
-use crate::streams::shared::{AbortController, AbortSignal, StreamResult};
+use crate::streams::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use futures::channel::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,6 +46,8 @@ pub struct WritableStreamDefaultController {
     requests: Requests,
     abort: AbortController,
 }
+
+debug_by_name!(WritableStreamDefaultController);
 
 impl WritableStreamDefaultController {
     pub(super) fn new(sender: UnboundedSender<ControllerMsg>, requests: Requests) -> Self {

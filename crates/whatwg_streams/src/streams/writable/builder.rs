@@ -1,5 +1,6 @@
 use super::{WritableSink, WritableStream};
 use crate::platform::{MaybeSend, MaybeSync};
+use crate::streams::shared::debug_by_name;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -13,6 +14,8 @@ where
     strategy: crate::platform::BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> T>,
 }
+
+debug_by_name!([T: MaybeSend + 'static, Sink: WritableSink<T> + 'static] WritableStreamBuilder<T, Sink>);
 
 impl<T: MaybeSend + 'static, Sink> WritableStreamBuilder<T, Sink>
 where

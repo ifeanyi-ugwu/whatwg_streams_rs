@@ -4,6 +4,7 @@ use super::{
     sources::{AsyncStreamSource, IteratorSource, TryAsyncStreamSource},
 };
 use crate::platform::{MaybeSend, MaybeSync};
+use crate::streams::shared::debug_by_name;
 use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::stream::{Stream, TryStream};
@@ -19,6 +20,8 @@ where
     strategy: crate::platform::BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> (T, StreamType)>,
 }
+
+debug_by_name!([T: MaybeSend + 'static, Source, K: StreamTypeMarker] ReadableStreamBuilder<T, Source, K>);
 
 impl<T: MaybeSend + 'static, Source> ReadableStreamBuilder<T, Source, DefaultStream>
 where

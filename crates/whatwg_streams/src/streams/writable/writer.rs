@@ -1,7 +1,7 @@
 use super::WritableStream;
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::error::StreamError;
-use crate::streams::shared::StreamResult;
+use crate::streams::shared::{StreamResult, debug_by_name};
 use futures::future::poll_fn;
 use std::future::Future;
 
@@ -33,6 +33,8 @@ use std::future::Future;
 pub struct WritableStreamDefaultWriter<T: MaybeSend + 'static> {
     stream: WritableStream<T>,
 }
+
+debug_by_name!([T: MaybeSend + 'static] WritableStreamDefaultWriter<T>);
 
 impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     pub(super) fn new(stream: WritableStream<T>) -> Self {

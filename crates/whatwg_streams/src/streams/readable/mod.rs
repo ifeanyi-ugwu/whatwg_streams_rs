@@ -24,7 +24,7 @@ use super::{
 use self::{
     controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
-use super::shared::StreamResult;
+use super::shared::{StreamResult, debug_by_name};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
@@ -45,7 +45,12 @@ enum StreamState {
     Errored,
 }
 
+/// The kind of a stream of any chunks.
+#[derive(Debug)]
 pub struct DefaultStream;
+
+/// The kind of a stream of bytes, which can be read into buffers of the reader's.
+#[derive(Debug)]
 pub struct ByteStream;
 
 mod sealed {
@@ -167,6 +172,8 @@ pub struct ReadableStream<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultS
     handle: ReadableHandle<T, K>,
     poll_read: PollRead<T>,
 }
+
+debug_by_name!([T: MaybeSend + 'static, K: StreamTypeMarker] ReadableStream<T, K>);
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn from_handle(handle: ReadableHandle<T, K>) -> Self {

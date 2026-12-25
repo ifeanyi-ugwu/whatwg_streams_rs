@@ -4,7 +4,7 @@ use super::{
 };
 use crate::platform::MaybeSend;
 use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::{StreamResult, WakerSlot};
+use crate::streams::shared::{StreamResult, WakerSlot, debug_by_name};
 use bytes::Bytes;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 use std::{
@@ -155,6 +155,8 @@ impl<T> Drop for ReadyWait<'_, T> {
 pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream>(
     pub(super) ReadableHandle<T, K>,
 );
+
+debug_by_name!([T: MaybeSend + 'static, K: StreamTypeMarker] ReadableStreamDefaultReader<T, K>);
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T, K> {
     pub(super) fn new(handle: ReadableHandle<T, K>) -> Self {

@@ -249,6 +249,20 @@ mod abort_signal {
     }
 
     #[test]
+    fn debug_shows_whether_it_fired_and_why() {
+        let controller = AbortController::new();
+        assert_eq!(
+            format!("{:?}", controller.signal()),
+            "AbortSignal { aborted: false, reason: None }"
+        );
+        controller.abort(Some(StreamError::Closed));
+        assert_eq!(
+            format!("{:?}", controller.signal()),
+            "AbortSignal { aborted: true, reason: Some(Closed) }"
+        );
+    }
+
+    #[test]
     fn with_abort_returns_the_reason_or_the_result() {
         run(|| async {
             let controller = AbortController::new();

@@ -23,7 +23,7 @@ pub trait QueuingStrategy<T> {
 }
 
 /// Counts chunks: the size of each is 1.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CountQueuingStrategy {
     high_water_mark: usize,
 }
@@ -48,7 +48,7 @@ impl<T> QueuingStrategy<T> for CountQueuingStrategy {
 ///
 /// A byte stream counts bytes already, and takes a mark through
 /// [`high_water_mark`](crate::ReadableStreamBuilder::high_water_mark) instead.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ByteLengthQueuingStrategy {
     high_water_mark: usize,
 }

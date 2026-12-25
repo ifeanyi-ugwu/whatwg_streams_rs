@@ -21,7 +21,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use super::shared::{StreamResult, remaining_capacity};
+use super::shared::{StreamResult, debug_by_name, remaining_capacity};
 
 /// Commands sent from the writable side to the transform task
 #[derive(Debug)]
@@ -73,6 +73,8 @@ pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O>,
     writable: WritableStream<I>,
 }
+
+debug_by_name!([I: MaybeSend + 'static, O: MaybeSend + 'static] TransformStream<I, O>);
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     /// Internal builder that wires everything up but does not spawn anything.
@@ -160,6 +162,8 @@ pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     // not readable synchronously.
     errored_with: SharedPtr<std::sync::Mutex<Option<StreamError>>>,
 }
+
+debug_by_name!([O: MaybeSend + 'static] TransformStreamDefaultController<O>);
 
 // Hand-written rather than derived so it does not require `O: Clone` — every field is a
 // `SharedPtr`, so cloning shares the same controllers. A transformer can capture a clone in
@@ -1052,6 +1056,8 @@ pub struct IdentityTransformer<T> {
     _phantom: PhantomData<fn(T) -> T>,
 }
 
+debug_by_name!([T] IdentityTransformer<T>);
+
 impl<T> IdentityTransformer<T> {
     pub fn new() -> Self {
         Self {
@@ -1082,6 +1088,8 @@ pub struct TransformStreamBuilder<I, O, T> {
     writable_strategy: crate::platform::BoxedStrategy<I>,
     readable_strategy: crate::platform::BoxedStrategy<O>,
 }
+
+debug_by_name!([I, O, T] TransformStreamBuilder<I, O, T>);
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'static>
     TransformStreamBuilder<I, O, T>

@@ -12,7 +12,7 @@ pub use self::{
 use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
+use super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
 use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
@@ -479,6 +479,8 @@ pub struct WritableStream<T: MaybeSend + 'static> {
     /// Where this stream waits as a `Sink` or an `AsyncWrite`.
     ready_waiter: WakerSlot,
 }
+
+debug_by_name!([T: MaybeSend + 'static] WritableStream<T>);
 
 impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Abort the stream: it takes no more chunks, and the sink's [`abort`](WritableSink::abort)
