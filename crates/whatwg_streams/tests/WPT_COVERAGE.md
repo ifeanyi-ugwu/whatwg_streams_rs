@@ -417,6 +417,8 @@ solely to satisfy them.
 `tee.any.js` for byte streams: `tee()` on a byte stream yields two **byte** branches
 (`ReadableStream<Vec<u8>, _, ByteStream>`), so a consumer can take a BYOB reader on a
 branch and read into their own buffer — pinned by `byte_tee_branch_supports_byob_reader`.
+The branches default to a high-water mark of 0, as in the spec, so the source is read only while a branch
+is (`byte_tee_reads_nothing_before_a_branch_is_read`).
 Both branches drain the full content independently (each owns its `Vec<u8>`), cancel-one
 keeps the other live, and canceling both fires the source's `cancel()` exactly once —
 covered by the byte-tee tests plus the generic tee suite in `readable/tee.rs` (the

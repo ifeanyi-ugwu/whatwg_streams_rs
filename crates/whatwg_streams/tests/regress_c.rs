@@ -14,9 +14,10 @@ use tokio::{
     task::yield_now,
 };
 use whatwg_streams::{
-    AbortController, BackpressureMode, CountQueuingStrategy, DefaultStream, ReadableSource,
-    ReadableStream, ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult,
-    WritableSink, WritableStream, WritableStreamDefaultController,
+    AbortController, BackpressureMode, CountQueuingStrategy, DefaultStream, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamPipeOptions, StreamResult, WritableSink, WritableStream,
+    WritableStreamDefaultController,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -556,7 +557,7 @@ mod tee {
     pub type Branch =
         ReadableStream<u32, whatwg_streams::streams::readable::TeeSource<u32>, DefaultStream>;
 
-    fn modes() -> [BackpressureMode; 4] {
+    pub fn modes() -> [BackpressureMode; 4] {
         [
             BackpressureMode::SpecCompliant,
             BackpressureMode::Unbounded,
@@ -796,6 +797,124 @@ mod tee {
             assert_eq!(timeout(read).await, Err(StreamError::TaskDropped));
             let (_locked, second) = second.get_reader().unwrap();
             assert_eq!(timeout(second.read()).await, Err(StreamError::TaskDropped));
+        });
+    }
+}
+
+/// The same tee over a byte stream, whose branches are byte streams too.
+mod byte_tee {
+    use super::*;
+
+    /// Never produces anything.
+    #[derive(Clone, Default)]
+    struct Idle {
+        pulls: Arc<AtomicUsize>,
+        log: Log,
+    }
+
+    impl ReadableByteSource for Idle {
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.pulls.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            self.log.push(format!("cancel {reason:?}"));
+            Ok(())
+        }
+    }
+
+    /// Produces the bytes 1, 2 and 3, one for each pull, and then closes.
+    #[derive(Clone, Default)]
+    struct ThreeBytes {
+        pulls: Arc<AtomicUsize>,
+    }
+
+    impl ReadableByteSource for ThreeBytes {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            match self.pulls.fetch_add(1, SeqCst) {
+                pull @ 0..3 => controller.enqueue(vec![pull as u8 + 1]),
+                _ => controller.close(),
+            }
+        }
+    }
+
+    #[test]
+    fn byte_tee_cancel_both_on_idle_source() {
+        run(|| async {
+            let idle = Idle::default();
+            let source = ReadableStream::builder_bytes(idle.clone())
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            let (first, second) = source.tee().spawn(spawn).unwrap();
+            let (_locked, first) = first.get_reader().unwrap();
+            let mut read = Box::pin(first.read());
+            assert!(poll!(&mut read).is_pending());
+            settle().await;
+            assert_eq!(idle.pulls.load(SeqCst), 1, "the tee is waiting for a chunk");
+
+            assert_eq!(timeout(first.cancel(Some("a".into()))).await, Ok(()));
+            assert_eq!(timeout(read).await, Ok(None));
+            assert_eq!(timeout(second.cancel(Some("b".into()))).await, Ok(()));
+            assert_eq!(idle.log.events(), [r#"cancel Some("a; b")"#]);
+        });
+    }
+
+    #[test]
+    fn byte_tee_hwm_zero_delivers_in_every_mode() {
+        run(|| async {
+            for mode in tee::modes() {
+                let name = format!("{mode:?}");
+                let source = ReadableStream::builder_bytes(ThreeBytes::default()).spawn(spawn);
+                let (first, second) = source
+                    .tee()
+                    .backpressure_mode(mode)
+                    .strategy(CountQueuingStrategy::new(0))
+                    .spawn(spawn)
+                    .unwrap();
+                // One branch through each kind of reader.
+                let (_locked, first) = first.get_reader().unwrap();
+                let (_locked, second) = second.get_byob_reader().unwrap();
+                for expected in [Some(1u8), Some(2), Some(3), None] {
+                    let mut buffer = [0u8; 4];
+                    let (chunk, count) =
+                        timeout(async { futures::join!(first.read(), second.read(&mut buffer)) })
+                            .await;
+                    let chunk = chunk.unwrap();
+                    let bytes = expected.as_ref().map(std::slice::from_ref);
+                    assert_eq!(chunk.as_deref(), bytes, "{name}");
+                    assert_eq!(&buffer[..count.unwrap()], expected.as_slice(), "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn byte_tee_reads_nothing_before_a_branch_is_read() {
+        run(|| async {
+            let bytes = ThreeBytes::default();
+            let source = ReadableStream::builder_bytes(bytes.clone())
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            let (first, second) = source.tee().spawn(spawn).unwrap();
+            settle().await;
+            assert_eq!(bytes.pulls.load(SeqCst), 0);
+
+            let (_locked, first) = first.get_reader().unwrap();
+            let read = timeout(first.read()).await.unwrap();
+            assert_eq!(read.as_deref(), Some(&[1u8][..]));
+            settle().await;
+            assert_eq!(bytes.pulls.load(SeqCst), 1, "one chunk for one read");
+
+            let (_locked, second) = second.get_reader().unwrap();
+            let read = timeout(second.read()).await.unwrap();
+            assert_eq!(read.as_deref(), Some(&[1u8][..]));
         });
     }
 }

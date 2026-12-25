@@ -475,8 +475,9 @@ where
 {
     mode: BackpressureMode,
     stream: ReadableStream<T, Source, S, Unlocked>,
-    branch1_strategy: crate::platform::BoxedStrategyStatic<T>,
-    branch2_strategy: crate::platform::BoxedStrategyStatic<T>,
+    /// `None` takes the default, which depends on the type of stream.
+    branch1_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
+    branch2_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
 }
 
 impl<T: MaybeSend + 'static, Source, S> TeeBuilder<T, Source, S>
@@ -489,9 +490,16 @@ where
         Self {
             stream,
             mode: BackpressureMode::SpecCompliant,
-            branch1_strategy: Box::new(CountQueuingStrategy::new(1)),
-            branch2_strategy: Box::new(CountQueuingStrategy::new(1)),
+            branch1_strategy: None,
+            branch2_strategy: None,
         }
+    }
+
+    fn strategy_or_default(
+        strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
+        high_water_mark: usize,
+    ) -> crate::platform::BoxedStrategyStatic<T> {
+        strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(high_water_mark)))
     }
 
     pub fn backpressure_mode(mut self, mode: BackpressureMode) -> Self {
@@ -504,7 +512,7 @@ where
         mut self,
         strategy: Strategy,
     ) -> Self {
-        self.branch1_strategy = Box::new(strategy);
+        self.branch1_strategy = Some(Box::new(strategy));
         self
     }
 
@@ -513,7 +521,7 @@ where
         mut self,
         strategy: Strategy,
     ) -> Self {
-        self.branch2_strategy = Box::new(strategy);
+        self.branch2_strategy = Some(Box::new(strategy));
         self
     }
 
@@ -522,8 +530,8 @@ where
         mut self,
         strategy: Strategy,
     ) -> Self {
-        self.branch1_strategy = Box::new(strategy.clone());
-        self.branch2_strategy = Box::new(strategy);
+        self.branch1_strategy = Some(Box::new(strategy.clone()));
+        self.branch2_strategy = Some(Box::new(strategy));
         self
     }
 }
@@ -548,8 +556,9 @@ where
         ),
         StreamError,
     > {
-        self.stream
-            .tee_inner(self.mode, self.branch1_strategy, self.branch2_strategy)
+        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 1);
+        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 1);
+        self.stream.tee_inner(self.mode, strategy1, strategy2)
     }
 
     /// Spawn the coordinator and both branches in a single task using owned closures
@@ -668,8 +677,9 @@ where
         ),
         StreamError,
     > {
-        self.stream
-            .tee_inner_bytes(self.mode, self.branch1_strategy, self.branch2_strategy)
+        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 0);
+        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 0);
+        self.stream.tee_inner_bytes(self.mode, strategy1, strategy2)
     }
 
     /// Spawn the coordinator and both branches in a single task using owned closures
@@ -823,6 +833,9 @@ where
     /// left, the source is cancelled if either branch was, with their reasons joined by `"; "`, the
     /// first branch's first. The branch that leaves last reports how that went. If both were
     /// dropped, the source is dropped too, without a call to its `cancel()`.
+    ///
+    /// By default each branch has a high-water mark of 1 chunk, or of 0 for a byte stream, which is
+    /// then read only while a branch is.
     pub fn tee(self) -> TeeBuilder<T, Source, S> {
         TeeBuilder::new(self)
     }
