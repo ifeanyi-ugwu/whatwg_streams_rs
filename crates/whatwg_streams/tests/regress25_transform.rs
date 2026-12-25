@@ -241,6 +241,31 @@ mod stuck_call {
         });
     }
 
+    #[test]
+    fn an_abandoned_write_reports_the_error_the_transformer_raised() {
+        struct ErrorsThenHangs;
+        impl Transformer<u32, u32> for ErrorsThenHangs {
+            async fn transform(&mut self, _: u32, controller: &mut Controller) -> StreamResult<()> {
+                controller.error("bad chunk".into())?;
+                std::future::pending().await
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(ErrorsThenHangs)
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let write = {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                writer.write(1)
+            };
+            settle().await;
+            drop(readable);
+            drop(writable);
+            assert_eq!(message(timeout(write).await), "bad chunk");
+        });
+    }
+
     /// The writable side still owes the transformer an `abort()` that was requested before the
     /// handles went.
     #[test]

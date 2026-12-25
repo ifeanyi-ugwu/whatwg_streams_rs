@@ -823,7 +823,8 @@ where
                     Err(Interrupt::Abandoned) => {
                         // An abort() requested before the handles went still has to reach the
                         // transformer.
-                        let _ = completion.send(Err(StreamError::Canceled));
+                        let error = shared.writable_error();
+                        let _ = completion.send(Err(error.unwrap_or(StreamError::Canceled)));
                         continue;
                     }
                 };
