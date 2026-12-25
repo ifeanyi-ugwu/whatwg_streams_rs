@@ -50,12 +50,14 @@ The kinds differ in how much they take:
 
 ## Dropping a read loses nothing
 
-A dropped read leaves the line. If bytes had already been set aside for it, they go back to
-the front of the queue, or straight to the next read in line. This is one step under the
-lock, so a read that starts afterwards cannot see later bytes first.
+A dropped read leaves the line. If bytes had already been set aside for it, they go back into
+the queue, or straight to the next read in line. This is one step under the lock, so a read that
+starts afterwards cannot see later bytes first.
 
-The one exception is several reads in flight at once: bytes that come back from the first can
-arrive after bytes the second already has.
+Bytes that come back go where they were in the stream, ahead of everything that came after
+them. So if several reads are dropped, the order they are dropped in does not matter. Bytes
+that another read already has are not taken away from it: with several reads in flight, bytes
+that come back from the first can arrive after bytes the second already has.
 
 `cancel()` and `error()` discard the queue, and bytes that come back after either are
 discarded with it.

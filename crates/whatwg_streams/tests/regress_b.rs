@@ -741,6 +741,71 @@ mod abandoned_reads {
         });
     }
 
+    #[test]
+    fn reads_dropped_oldest_first_keep_the_byte_order() {
+        run(|| async {
+            let (stream, source) = push_stream(0).await;
+            let controller = source.controller();
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let read = |max| reader.read_owned(BytesMut::zeroed(max)).boxed_local();
+            let mut reads = [read(2), read(2), read(8), read(8)];
+            for read in &mut reads {
+                assert!(poll!(read).is_pending());
+            }
+            controller.enqueue("abcde").unwrap();
+            let mut request = controller.clone().byob_request().unwrap();
+            request[..2].copy_from_slice(b"fg");
+            request.respond(2).unwrap();
+            controller.enqueue("hi").unwrap();
+            for read in reads {
+                drop(read);
+            }
+
+            // Part of what came back is handed out and comes back again.
+            let mut first = read(1);
+            let mut buf = [0; 16];
+            assert_eq!(timeout(&mut first).await.unwrap().0, "a");
+            assert_eq!(timeout(reader.read(&mut buf)).await, Ok(8));
+            assert_eq!(&buf[..8], b"bcdefghi");
+        });
+    }
+
+    #[test]
+    fn bytes_that_come_back_twice_keep_their_place() {
+        run(|| async {
+            let (stream, source) = push_stream(0).await;
+            let controller = source.controller();
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let read = |max| reader.read_owned(BytesMut::zeroed(max)).boxed_local();
+            // It holds up the reads behind it, until it is dropped.
+            let mut lent = read(8);
+            let mut whole = read(8);
+            assert!(poll!(&mut lent).is_pending());
+            assert!(poll!(&mut whole).is_pending());
+            let request = controller.clone().byob_request().unwrap();
+            controller.enqueue("abcd").unwrap();
+            controller.enqueue("ef").unwrap();
+            drop(lent);
+            let mut blocker = read(8);
+            let mut parts = [read(1), read(1), read(8)];
+            // "ef" went to nobody yet, so this read takes it at once.
+            assert_eq!(timeout(&mut blocker).await.unwrap().1, 2);
+            for part in &mut parts {
+                assert!(poll!(part).is_pending());
+            }
+            // "abcd" comes back, and goes out again in three parts.
+            drop(whole);
+            for part in parts {
+                drop(part);
+            }
+            controller.enqueue("gh").unwrap();
+            let mut buf = [0; 16];
+            assert_eq!(timeout(reader.read(&mut buf)).await, Ok(6));
+            assert_eq!(&buf[..6], b"abcdgh");
+            drop(request);
+        });
+    }
+
     // Enqueues, reads and abandoned reads race here, so this needs tasks on separate threads.
     #[cfg(feature = "send")]
     #[test]

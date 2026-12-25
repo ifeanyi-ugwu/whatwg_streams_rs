@@ -3,7 +3,7 @@ use super::{
     shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
 use crate::platform::SharedPtr;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures::future::poll_fn;
 use parking_lot::Mutex;
 use std::{
@@ -38,7 +38,9 @@ enum State {
 struct ByteInner {
     state: State,
     high_water_mark: usize,
-    queue: VecDeque<Bytes>,
+    /// Bytes that came back from abandoned reads, by `place`, and then bytes that no read has been
+    /// given yet.
+    queue: VecDeque<Chunk>,
     /// The bytes in `queue`. Chunks can share memory, so the sum can exceed a `usize`.
     queued: u64,
 
@@ -55,6 +57,27 @@ struct ByteInner {
     /// in a loop.
     needs_pull: bool,
     task: Option<Waker>,
+}
+
+struct Chunk {
+    bytes: Bytes,
+    /// The read the bytes were first given to, and how far into its bytes these begin. Reads are
+    /// given bytes in the order of their ids, so this is also the order of the stream.
+    place: Option<(u64, usize)>,
+}
+
+impl Chunk {
+    /// Takes the first `len` bytes off.
+    fn split_to(&mut self, len: usize) -> Self {
+        let first = Self {
+            bytes: self.bytes.split_to(len),
+            place: self.place,
+        };
+        if let Some((_, offset)) = &mut self.place {
+            *offset += len;
+        }
+        first
+    }
 }
 
 struct WaitingRead {
@@ -85,18 +108,29 @@ impl ReadBuffer {
 enum Delivery {
     /// Bytes out of the queue, which the read copies into its buffer if it has one.
     Queued {
-        bytes: Bytes,
+        chunk: Chunk,
         buffer: Option<BytesMut>,
     },
-    /// The read's own buffer, with the first `len` bytes filled by the source.
-    Filled { buffer: BytesMut, len: usize },
+    /// The buffer of the read `id`, with the first `len` bytes filled by the source.
+    Filled {
+        id: u64,
+        buffer: BytesMut,
+        len: usize,
+    },
 }
 
 impl Delivery {
-    fn into_bytes(self) -> Bytes {
+    fn into_chunk(self) -> Chunk {
         match self {
-            Self::Queued { bytes, .. } => bytes,
-            Self::Filled { mut buffer, len } => buffer.split_to(len).freeze(),
+            Self::Queued { chunk, .. } => chunk,
+            Self::Filled {
+                id,
+                mut buffer,
+                len,
+            } => Chunk {
+                bytes: buffer.split_to(len).freeze(),
+                place: Some((id, 0)),
+            },
         }
     }
 }
@@ -145,14 +179,14 @@ impl ByteInner {
     }
 
     /// Takes up to `max` bytes off the first chunk.
-    fn take_chunk(&mut self, max: usize) -> Option<Bytes> {
+    fn take_chunk(&mut self, max: usize) -> Option<Chunk> {
         let first = self.queue.front_mut()?;
-        let chunk = if first.len() > max {
+        let chunk = if first.bytes.len() > max {
             first.split_to(max)
         } else {
             self.queue.pop_front()?
         };
-        self.queued -= chunk.len() as u64;
+        self.queued -= chunk.bytes.len() as u64;
         Some(chunk)
     }
 
@@ -160,12 +194,12 @@ impl ByteInner {
     fn drain_into(&mut self, buffer: &mut [u8], effects: &mut Effects) -> usize {
         let mut filled = 0;
         while filled < buffer.len() {
-            let Some(chunk) = self.take_chunk(buffer.len() - filled) else {
+            let Some(Chunk { bytes, .. }) = self.take_chunk(buffer.len() - filled) else {
                 break;
             };
-            buffer[filled..filled + chunk.len()].copy_from_slice(&chunk);
-            filled += chunk.len();
-            effects.discarded.push(chunk);
+            buffer[filled..filled + bytes.len()].copy_from_slice(&bytes);
+            filled += bytes.len();
+            effects.discarded.push(bytes);
         }
         filled
     }
@@ -185,13 +219,14 @@ impl ByteInner {
             }
             let max = read.max;
             let (id, read) = oldest.remove_entry();
-            let Some(bytes) = self.take_chunk(max) else {
+            let Some(mut chunk) = self.take_chunk(max) else {
                 break;
             };
+            chunk.place.get_or_insert((id, 0));
             effects.wakers.extend(read.waker);
             let buffer = read.buffer.held();
             self.delivered
-                .insert(id, Delivery::Queued { bytes, buffer });
+                .insert(id, Delivery::Queued { chunk, buffer });
             served = true;
         }
         self.close_if_drained(effects);
@@ -224,19 +259,22 @@ impl ByteInner {
     }
 
     fn clear_queue(&mut self, effects: &mut Effects) {
-        effects.discarded.extend(self.queue.drain(..));
+        let chunks = self.queue.drain(..);
+        effects.discarded.extend(chunks.map(|chunk| chunk.bytes));
         self.queued = 0;
     }
 
-    /// Puts back bytes that an abandoned read had been given.
-    fn put_back(&mut self, bytes: Bytes, effects: &mut Effects) {
+    /// Puts back bytes that an abandoned read had been given, where they were in the stream.
+    fn put_back(&mut self, chunk: Chunk, effects: &mut Effects) {
         // cancel() and error() discard the queue, and these bytes belong to it.
         if self.cancelled || matches!(self.state, State::Errored(_)) {
-            effects.discarded.push(bytes);
+            effects.discarded.push(chunk.bytes);
             return;
         }
-        self.queued += bytes.len() as u64;
-        self.queue.push_front(bytes);
+        self.queued += chunk.bytes.len() as u64;
+        let earlier = |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
+        let index = self.queue.partition_point(earlier);
+        self.queue.insert(index, chunk);
         self.serve(effects);
     }
 
@@ -350,7 +388,10 @@ impl ByteStreamState {
                 return Ok(());
             };
             inner.queued += chunk.len() as u64;
-            inner.queue.push_back(chunk);
+            inner.queue.push_back(Chunk {
+                bytes: chunk,
+                place: None,
+            });
             inner.serve(effects);
             inner.request_pull(effects);
             Ok(())
@@ -404,7 +445,7 @@ impl ByteStreamState {
     }
 
     /// Spec ReadableByteStreamControllerRespond. A refused response leaves the read waiting.
-    pub(crate) fn respond(&self, id: u64, mut buffer: BytesMut, len: usize) -> StreamResult<()> {
+    pub(crate) fn respond(&self, id: u64, buffer: BytesMut, len: usize) -> StreamResult<()> {
         self.update(|inner, effects| {
             let result = match &inner.state {
                 State::Errored(err) => return Err(err.clone()),
@@ -419,13 +460,13 @@ impl ByteStreamState {
                     Err("respond() byte count exceeds the request buffer".into())
                 }
                 _ => {
+                    let delivery = Delivery::Filled { id, buffer, len };
                     if let Some(read) = inner.waiting.remove(&id) {
                         effects.wakers.extend(read.waker);
-                        let delivery = Delivery::Filled { buffer, len };
                         inner.delivered.insert(id, delivery);
                         inner.serve(effects);
                     } else {
-                        inner.put_back(buffer.split_to(len).freeze(), effects);
+                        inner.put_back(delivery.into_chunk(), effects);
                     }
                     inner.request_pull(effects);
                     return Ok(());
@@ -557,7 +598,7 @@ impl ByteStreamState {
 /// One read of a byte stream.
 ///
 /// It takes its place in line when it first has to wait. Dropping it gives that place up, and puts
-/// any bytes that had come for it back at the front of the queue.
+/// any bytes that had come for it back in the queue, ahead of all that came after them.
 pub(crate) struct ByteRead {
     stream: SharedPtr<ByteStreamState>,
     /// Its place in line, while it has one.
@@ -623,8 +664,8 @@ impl ByteRead {
             inner.take_chunk(usize::MAX)
         });
         Poll::Ready(Ok(match ready!(arrival)? {
-            Arrival::Taken(chunk) => chunk,
-            Arrival::Delivered(delivery) => Some(delivery.into_bytes()),
+            Arrival::Taken(chunk) => chunk.map(|chunk| chunk.bytes),
+            Arrival::Delivered(delivery) => Some(delivery.into_chunk().bytes),
             Arrival::Eof(_) => None,
         }))
     }
@@ -644,14 +685,13 @@ impl ByteRead {
         Poll::Ready(Ok(match ready!(arrival)? {
             Arrival::Taken(len) => len,
             Arrival::Delivered(delivery) => {
-                let mut bytes = delivery.into_bytes();
+                let mut chunk = delivery.into_chunk();
                 // An AsyncRead caller may come back with a smaller buffer than it waited with.
-                let len = bytes.len().min(buf.len());
-                buf[..len].copy_from_slice(&bytes[..len]);
-                bytes.advance(len);
-                if !bytes.is_empty() {
+                let len = chunk.bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(&chunk.split_to(len).bytes);
+                if !chunk.bytes.is_empty() {
                     self.stream
-                        .update(|inner, effects| inner.put_back(bytes, effects));
+                        .update(|inner, effects| inner.put_back(chunk, effects));
                 }
                 len
             }
@@ -673,7 +713,8 @@ impl ByteRead {
         });
         Poll::Ready(Ok(match ready!(arrival)? {
             Arrival::Taken(filled) => filled,
-            Arrival::Delivered(Delivery::Queued { bytes, buffer }) => {
+            Arrival::Delivered(Delivery::Queued { chunk, buffer }) => {
+                let bytes = chunk.bytes;
                 let len = bytes.len();
                 let buffer = match buffer {
                     Some(mut buffer) => {
@@ -684,7 +725,7 @@ impl ByteRead {
                 };
                 (buffer, len)
             }
-            Arrival::Delivered(Delivery::Filled { buffer, len }) => (buffer, len),
+            Arrival::Delivered(Delivery::Filled { buffer, len, .. }) => (buffer, len),
             Arrival::Eof(buffer) => (buffer.unwrap_or_default(), 0),
         }))
     }
@@ -698,7 +739,7 @@ impl Drop for ByteRead {
         // Bound to a name so that its waker drops after the lock is released.
         let _removed = self.stream.update(|inner, effects| {
             if let Some(delivery) = inner.delivered.remove(&id) {
-                inner.put_back(delivery.into_bytes(), effects);
+                inner.put_back(delivery.into_chunk(), effects);
                 return None;
             }
             let removed = inner.waiting.remove(&id);

@@ -298,7 +298,8 @@ where
     /// Read into the front of `buf`, and return how many bytes were written. With a non-empty
     /// `buf`, 0 is the end of the stream.
     ///
-    /// Dropping the future before it resolves loses nothing: the next read gets the bytes.
+    /// Dropping the future before it resolves loses nothing: the next read gets the bytes. With
+    /// several reads in flight, a read that already has later bytes keeps them.
     pub async fn read(&self, buf: &mut [u8]) -> StreamResult<usize> {
         self.0.byte_stream().read_into(buf).await
     }
@@ -320,9 +321,12 @@ where
     /// zero-copy onward use, or reuse the buffer across reads.
     ///
     /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
-    /// them. With several reads in flight, bytes returned this way can arrive after later ones. If
-    /// the reader cancels the stream while the source is still holding the buffer outside `pull`,
-    /// an empty buffer comes back in its place, whether or not the stream had already closed.
+    /// them. With several reads in flight, a read that already has later bytes keeps them, and the
+    /// bytes returned this way then arrive after those.
+    ///
+    /// If the reader cancels the stream while the source is still holding the buffer outside
+    /// `pull`, an empty buffer comes back in its place, whether or not the stream had already
+    /// closed.
     pub async fn read_owned(&self, buf: BytesMut) -> StreamResult<(BytesMut, usize)> {
         self.0.byte_stream().read_owned(buf).await
     }
