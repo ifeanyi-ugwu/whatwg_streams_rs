@@ -349,7 +349,9 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// [interrupted](Self#interrupted-calls).
     ///
     /// If this method returns `Err`, or errors a controller cloned in `start`, the `cancel()`
-    /// or `abort()` call returns that error.
+    /// or `abort()` call returns that error. A
+    /// [`terminate`](TransformStreamDefaultController::terminate) on that controller fails a
+    /// `cancel()` too, because it errors the writable side.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<String>,
@@ -395,9 +397,13 @@ impl Shared {
         self.backpressure.wake_all();
     }
 
+    /// The writable side's error, if it was raised from the transform's side.
+    fn raised_error(&self) -> Option<StreamError> {
+        self.writable_error.lock().unwrap().clone()
+    }
+
     fn writable_error(&self) -> Option<StreamError> {
-        let error = self.writable_error.lock().unwrap().clone();
-        error.or_else(|| {
+        self.raised_error().or_else(|| {
             let controller = &self.writable_controller;
             controller
                 .is_aborted()
@@ -1020,8 +1026,13 @@ async fn cancel<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
 where
     T: Transformer<I, O>,
 {
+    let failed_before = controller.shared.raised_error().is_some();
     let cancelled = transformer.cancel(reason.clone()).await;
-    let outcome = controller.outcome(cancelled).await;
+    let mut outcome = controller.outcome(cancelled).await;
+    if outcome.is_ok() && !failed_before {
+        // terminate() errors the writable side alone, which fails the cancel as error() does.
+        outcome = controller.shared.raised_error().map_or(Ok(()), Err);
+    }
     let error = match &outcome {
         Ok(()) => cancel_error(reason),
         Err(error) => error.clone(),

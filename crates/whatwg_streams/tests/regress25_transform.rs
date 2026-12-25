@@ -577,40 +577,59 @@ mod terminate {
         });
     }
 
+    /// Terminates in `cancel()`.
+    #[derive(Clone, Default)]
+    struct InCancel {
+        controller: Arc<Mutex<Option<Controller>>>,
+        terminated: Arc<AtomicBool>,
+    }
+    impl Transformer<u32, u32> for InCancel {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+            std::future::pending().await
+        }
+
+        async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+            let controller = self.controller.lock().unwrap().clone().unwrap();
+            self.terminated
+                .store(controller.terminate().is_ok(), SeqCst);
+            Ok(())
+        }
+    }
+
+    fn cancel_and_terminate(with_a_write: bool) {
+        run(move || async move {
+            let transformer = InCancel::default();
+            let (readable, writable) = TransformStream::builder(transformer.clone())
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let write = with_a_write.then(|| writer.write(1));
+            settle().await;
+            let cancelled = timeout(reader.cancel(Some("enough".into()))).await;
+            assert!(transformer.terminated.load(SeqCst), "terminate() failed");
+            assert_eq!(message(cancelled), "Terminated");
+            assert_eq!(message(timeout(writer.closed()).await), "Terminated");
+            if let Some(write) = write {
+                assert_eq!(message(timeout(write).await), "Terminated");
+            }
+        });
+    }
+
     /// A cancelled readable side is closed already, and the writable side still has to fail.
     #[test]
     fn terminate_during_cancel_errors_the_writable() {
-        #[derive(Default)]
-        struct InCancel {
-            controller: Option<Controller>,
-            terminated: Arc<AtomicBool>,
-        }
-        impl Transformer<u32, u32> for InCancel {
-            async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
-                self.controller = Some(controller.clone());
-                Ok(())
-            }
+        cancel_and_terminate(false);
+    }
 
-            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
-                Ok(())
-            }
-
-            async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
-                let result = self.controller.as_ref().unwrap().terminate();
-                self.terminated.store(result.is_ok(), SeqCst);
-                Ok(())
-            }
-        }
-        run(|| async {
-            let transformer = InCancel::default();
-            let terminated = transformer.terminated.clone();
-            let (readable, writable) = TransformStream::builder(transformer).spawn(spawn).split();
-            let (_locked, reader) = readable.get_reader().unwrap();
-            let (_locked, writer) = writable.get_writer().unwrap();
-            settle().await;
-            let _ = timeout(reader.cancel(Some("enough".into()))).await;
-            assert!(terminated.load(SeqCst), "terminate() failed");
-            assert_eq!(message(timeout(writer.closed()).await), "Terminated");
-        });
+    #[test]
+    fn terminate_during_cancel_rejects_it_during_a_write_too() {
+        cancel_and_terminate(true);
     }
 }

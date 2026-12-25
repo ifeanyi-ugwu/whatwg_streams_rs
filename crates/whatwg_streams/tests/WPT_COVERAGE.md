@@ -514,6 +514,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   call run on beside `cancel()`. Here its future is dropped first, and the write in progress rejects
   with the cancel reason. Pinned by `cancel_does_not_wait_for_a_stuck_transform` and
   `cancel_does_not_wait_for_a_stuck_start`.
+- **`readable.cancel()` rejects with an error that `transformer.cancel()` raised through the controller,
+  even during a write.** The spec fulfils then, because the writable is not yet "errored". Pinned by
+  `terminate_during_cancel_rejects_it_during_a_write_too`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came

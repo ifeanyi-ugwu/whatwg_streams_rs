@@ -259,3 +259,22 @@ spec.
 **Verdict:** `cancel()` is as prompt as in the spec. The cost is that a transformer can be
 interrupted at any `.await` in those two calls, which the docs of `Transformer` state. Pinned by
 `cancel_does_not_wait_for_a_stuck_transform` and `cancel_does_not_wait_for_a_stuck_start`.
+
+## 10. Transforms: an error raised in `cancel()` fails the cancel even during a write
+
+`Transformer::cancel()` can call `error()` or `terminate()` on a controller cloned in `start()`, and
+then return `Ok`. **What does `reader.cancel()` return?**
+
+| | writable side idle | write in progress |
+| --- | --- | --- |
+| Spec | rejects with that error | fulfils, because the writable side is still "erroring" |
+| This impl | rejects with that error | rejects with that error |
+
+**Why the write matters in the spec:** a failed writable side becomes "errored" only when the sink has
+no call running, and that is the state the spec looks at.
+
+**Why it does not here:** `Transformer::cancel()` runs in the transform's own task, some time after
+`reader.cancel()` was called. A write that starts in between would decide the result.
+
+**Verdict:** the error is reported in both cases. Pinned by `terminate_during_cancel_errors_the_writable`
+and `terminate_during_cancel_rejects_it_during_a_write_too`.
