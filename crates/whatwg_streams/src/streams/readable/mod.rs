@@ -13,7 +13,7 @@ pub use self::{
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},
     reader::ReadableStreamDefaultReader,
-    tee::{BackpressureMode, TeeBuilder, TeeConfig, TeeSource},
+    tee::{BackpressureMode, TeeBuilder, TeeSource},
 };
 pub use super::{
     byte_source_trait::ReadableByteSource,

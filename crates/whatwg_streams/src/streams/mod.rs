@@ -14,7 +14,7 @@ pub use readable::{
     AsyncStreamSource, BackpressureMode, ByobRequest, ByteStream, DefaultStream, IteratorSource,
     PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,
     ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
-    ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder, TeeConfig,
+    ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder,
     TryAsyncStreamSource,
 };
 pub use shared::{AbortController, AbortSignal, StreamResult};

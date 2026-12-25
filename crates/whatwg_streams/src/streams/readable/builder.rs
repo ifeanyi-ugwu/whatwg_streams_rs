@@ -64,16 +64,6 @@ where
         spawn_fn(Box::pin(fut));
         stream
     }
-
-    /// Spawn using a static function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> ReadableStream<T>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, fut) = self.prepare();
-        spawn_fn(Box::pin(fut));
-        stream
-    }
 }
 
 // Byte stream builder - specialized for Bytes
@@ -112,16 +102,6 @@ where
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, ByteStream>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, fut) = self.prepare();
-        spawn_fn(Box::pin(fut));
-        stream
-    }
-
-    /// Spawn using a static spawner function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> ReadableStream<Bytes, ByteStream>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));

@@ -57,9 +57,10 @@ fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
 }
 
 #[tokio_localset_test::localset_test]
-async fn builder_spawn_ref_works_with_function_pointer() {
+async fn builder_spawn_takes_a_function_by_reference() {
     let source = TestSource::new(vec!["reference".to_string()]);
-    let stream = ReadableStream::builder(source).spawn_ref(&spawn_local_fn);
+    let spawner = &spawn_local_fn;
+    let stream = ReadableStream::builder(source).spawn(spawner);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("reference".to_string()));

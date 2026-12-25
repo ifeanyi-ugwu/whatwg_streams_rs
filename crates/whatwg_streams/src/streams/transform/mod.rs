@@ -1126,19 +1126,6 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         stream
     }
 
-    /// Spawn using a static function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> TransformStream<I, O>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, rfut, wfut, tfut) = self.prepare();
-        let fut = async move {
-            futures::join!(rfut, wfut, tfut);
-        };
-        spawn_fn(Box::pin(fut));
-        stream
-    }
-
     /// Spawn each part separately
     pub fn spawn_parts<F1, F2, F3, R1, R2, R3>(
         self,
@@ -1151,20 +1138,6 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream, rfut, wfut, tfut) = self.prepare();
-        rf(Box::pin(rfut));
-        wf(Box::pin(wfut));
-        tf(Box::pin(tfut));
-        stream
-    }
-
-    /// Spawn each part separately using static function references
-    pub fn spawn_parts_ref<R1, R2, R3>(
-        self,
-        rf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        wf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        tf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
-    ) -> TransformStream<I, O> {
         let (stream, rfut, wfut, tfut) = self.prepare();
         rf(Box::pin(rfut));
         wf(Box::pin(wfut));

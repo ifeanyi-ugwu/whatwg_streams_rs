@@ -36,20 +36,14 @@ where
         WritableStream::new_inner(self.sink, self.strategy)
     }
 
-    /// Spawn with an owned spawner function
+    /// Hands the stream's task to `spawn_fn` and returns the stream.
+    ///
+    /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
+    /// drop, such as `smol::spawn`, has to detach it:
+    /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, fut) = self.prepare();
-        spawn_fn(Box::pin(fut));
-        stream
-    }
-
-    /// Spawn using a static spawner function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> WritableStream<T>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));

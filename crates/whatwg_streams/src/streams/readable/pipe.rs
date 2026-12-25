@@ -422,23 +422,11 @@ where
         (readable, pipe_future)
     }
 
-    /// Spawn the pipeline with an owned spawner closure
+    /// Hands the pipe's task to `spawn_fn` and returns the readable side of the transform. The result
+    /// of the pipe is dropped. [`prepare`](Self::prepare) gives access to it.
     pub fn spawn<SpawnFn, R>(self, spawn_fn: SpawnFn) -> ReadableStream<O>
     where
         SpawnFn: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (readable, pipe_future) = self.prepare();
-        let fut = Box::pin(async move {
-            let _ = pipe_future.await;
-        });
-        spawn_fn(fut);
-        readable
-    }
-
-    /// Spawn the pipeline with a static function reference
-    pub fn spawn_ref<SpawnFn, R>(self, spawn_fn: &'static SpawnFn) -> ReadableStream<O>
-    where
-        SpawnFn: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
         let (readable, pipe_future) = self.prepare();
         let fut = Box::pin(async move {
