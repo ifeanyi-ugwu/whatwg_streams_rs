@@ -87,7 +87,8 @@ that has not failed yet, and one that starts after it finds the failure complete
 
 **Verdict:** the remaining difference needs two broken streams piped together in the tick that created
 one of them, and only the error's label changes. The first row is pinned by
-`a_pipe_reports_the_error_of_a_destination_that_is_still_failing`.
+`a_pipe_reports_the_error_of_a_destination_that_is_still_failing`, and the second by
+`a_destination_that_has_failed_leaves_the_source_error_to_be_reported`.
 
 ## 3. Piping: an empty source into a closed destination errors, it doesn't shrug
 
@@ -189,6 +190,11 @@ way. With `prevent_abort` the destination stays open, so its queued chunks are s
 pipe waits for them. The source is cancelled at once in both cases. Pinned by
 `a_signal_rejects_queued_writes_at_once` and `a_signal_with_prevent_abort_waits_for_writes`.
 
+A destination that has already failed is the reverse case. The spec leaves it alone and rejects at
+once. This pipe always waits for its own writes, and one that is still in the sink may end only when
+the sink is told to abort. The pipe therefore passes the abort on, and ignores what comes of it.
+Pinned by `a_fired_signal_ends_the_write_of_a_destination_that_has_failed`.
+
 ## 7. `from_vec` and `from_iterator`: the stream closes along with its last item
 
 `ReadableStream.from` finds the end of its items by asking for one more. **When does the stream close?**
@@ -200,14 +206,18 @@ pipe waits for them. The source is cancelled at once in both cases. Pinned by
 | This impl, end not known | still readable | on the next pull |
 
 **Why it matters:** at a high-water mark of 0, that next pull happens only if somebody reads again. Here
-whoever waits on `closed()` learns with the last item that there are no more.
+whoever waits on `closed()` learns with the last item that there are no more. A `tee()` branch that has
+read every item also ends at once, even if the other one is full and its mode lets neither pull. When
+the end is not known, that branch waits until the other one has room.
 
 **Why not ask for the next item in every case:** `next()` can block, on a channel for instance, and the
 item already taken would wait for it. It would also advance the iterator ahead of the reads.
 
 **Verdict:** the chunks are the same, and `closed()` settles earlier. Pinned by
 `a_known_last_item_closes_the_stream_with_it` and
-`an_iterator_of_unknown_length_is_not_asked_ahead`.
+`an_iterator_of_unknown_length_is_not_asked_ahead`, and for a tee by
+`a_tee_branch_reaches_the_end_before_the_other_starts` and
+`an_end_that_takes_a_pull_to_find_waits_for_room`.
 
 ## 8. Default streams: a chunk for a waiting read is still measured
 

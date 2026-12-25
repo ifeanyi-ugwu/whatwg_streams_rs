@@ -4,15 +4,21 @@ use super::{
     StreamTypeMarker,
 };
 use crate::platform::{MaybeSend, SharedPtr};
+use crate::streams::byte_state::ByteStreamState;
 use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
 use bytes::Bytes;
 use futures::{
-    future::{Either, pending, poll_fn, select},
+    future::{Either, maybe_done, poll_fn, select},
     task::AtomicWaker,
 };
 use parking_lot::Mutex;
-use std::{future::Future, marker::PhantomData, pin::pin, task::Poll};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
 
 // ===== Tee implementation =====
 //
@@ -50,8 +56,12 @@ impl Default for TeeConfig {
 /// unlimited internal buffering?), #1235 (backpressure should follow the slowest
 /// branch), and #1186 (bounded/realtime buffering). The non-spec modes below address it.
 ///
-/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read is
-/// waiting on it, and that read counts as space for one chunk.
+/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read or a
+/// `ready()` is waiting on it, and that counts as space for one chunk.
+///
+/// The end of the stream needs no space. Once the source has closed, a branch that has taken every
+/// chunk ends even if the other one is full. A source that closes only when it is pulled again
+/// after its last chunk has not closed yet, and that pull waits for space like any other.
 #[derive(Debug, Clone)]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
@@ -85,7 +95,7 @@ pub enum BackpressureMode {
     /// - Balances throughput and safety by allowing temporary imbalance,
     ///   while preventing total buffer growth from exceeding the combined limit.
     /// - With high-water marks of 0, a branch that holds an unread chunk holds the other one back
-    ///   until it has taken that chunk and reads again.
+    ///   until it has taken that chunk.
     Aggregate,
 }
 
@@ -102,12 +112,15 @@ struct BranchState {
     left: Option<Departure>,
 }
 
+impl BranchState {
+    fn is_waiting(&self) -> bool {
+        self.wants_chunk && self.left.is_none()
+    }
+}
+
 #[derive(Default)]
 struct TeeState {
     branches: [BranchState; 2],
-    /// A branch has asked for a chunk or left since the coordinator last looked. Leaving counts
-    /// because a full branch may have been holding the other one back.
-    changed: bool,
     /// What the source's `cancel()` returned, or `Ok` if the tee ended without calling it.
     source_cancelled: Option<StreamResult<()>>,
 }
@@ -145,7 +158,6 @@ impl TeeShared {
     fn ask(&self, branch: usize) {
         let mut state = self.state.lock();
         state.branches[branch].wants_chunk = true;
-        state.changed = true;
         drop(state);
         self.coordinator.wake();
     }
@@ -154,7 +166,6 @@ impl TeeShared {
     fn leave(&self, branch: usize, departure: Departure) -> bool {
         let mut state = self.state.lock();
         state.branches[branch].left.get_or_insert(departure);
-        state.changed = true;
         let both_left = state.both_left();
         drop(state);
         self.coordinator.wake();
@@ -186,6 +197,8 @@ impl TeeShared {
 trait TeeBranch<T>: Clone {
     fn enqueue(&self, chunk: T) -> StreamResult<()>;
     fn desired_size(&self) -> Option<isize>;
+    /// Wakes `waker` once `desired_size()` has grown.
+    fn wake_on_room(&self, waker: &Waker);
     fn close(&self) -> StreamResult<()>;
     fn error(&self, error: StreamError) -> StreamResult<()>;
 }
@@ -197,6 +210,9 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     fn desired_size(&self) -> Option<isize> {
         ReadableStreamDefaultController::desired_size(self)
     }
+    fn wake_on_room(&self, waker: &Waker) {
+        self.shared.wake_on_shrink(waker);
+    }
     fn close(&self) -> StreamResult<()> {
         ReadableStreamDefaultController::close(self)
     }
@@ -205,18 +221,22 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     }
 }
 
-impl TeeBranch<Bytes> for ReadableByteStreamController {
+impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
     fn enqueue(&self, chunk: Bytes) -> StreamResult<()> {
-        ReadableByteStreamController::enqueue(self, chunk)
+        ByteStreamState::enqueue(self, chunk)
     }
     fn desired_size(&self) -> Option<isize> {
-        ReadableByteStreamController::desired_size(self)
+        ByteStreamState::desired_size(self)
+    }
+    fn wake_on_room(&self, waker: &Waker) {
+        self.wake_on_shrink(waker);
     }
     fn close(&self) -> StreamResult<()> {
-        ReadableByteStreamController::close(self)
+        ByteStreamState::close(self)
     }
     fn error(&self, error: StreamError) -> StreamResult<()> {
-        ReadableByteStreamController::error(self, error)
+        ByteStreamState::error(self, error);
+        Ok(())
     }
 }
 
@@ -285,6 +305,16 @@ impl ReadableByteSource for TeeSource<Bytes> {
     }
 }
 
+/// What the branches need from the coordinator.
+enum Demand {
+    /// A chunk, which there is room for.
+    Chunk,
+    /// The end of the stream, which needs no room. There is none for a chunk.
+    End,
+    /// Nothing more.
+    BothLeft,
+}
+
 struct TeeCoordinator<T, Source, StreamType, LockState, B>
 where
     T: MaybeSend + Clone + 'static,
@@ -332,7 +362,7 @@ where
             BackpressureMode::Unbounded => true,
             BackpressureMode::SpecCompliant => active.any(|room| room > 0),
             BackpressureMode::SlowestConsumer => active.all(|room| room > 0),
-            BackpressureMode::Aggregate => active.sum::<isize>() > 0,
+            BackpressureMode::Aggregate => active.map(|room| room as i128).sum::<i128>() > 0,
         }
     }
 
@@ -368,28 +398,32 @@ where
         }
     }
 
-    /// Waits until a chunk should be read. Returns false once both branches have left.
-    async fn wait_for_demand(&self) -> bool {
-        poll_fn(|cx| {
-            self.shared.coordinator.register(cx.waker());
-            let (changed, both_left) = {
-                let mut state = self.shared.state.lock();
-                (std::mem::take(&mut state.changed), state.both_left())
-            };
-            if both_left {
-                return Poll::Ready(false);
-            }
-            // Reading only after a branch has changed something — never looping straight back into
-            // another read — is what keeps the pull count exact: a branch just handed a chunk,
-            // its queue now full, does not ask. One that did ask may still have to wait, for
-            // example in SlowestConsumer mode while the other branch is full.
-            if changed && self.should_pull() {
-                Poll::Ready(true)
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
+    /// What to do next, or `None` if that is to wait. With `source_closed`, a branch that has asked
+    /// for a chunk is worth a read even if the mode has no room for one.
+    fn poll_demand(&self, cx: &mut Context<'_>, source_closed: bool) -> Option<Demand> {
+        self.shared.coordinator.register(cx.waker());
+        // A branch that asked may have to wait for the other one to make room, and one that is
+        // over its high-water mark takes a chunk without asking for the next.
+        for branch in &self.branches {
+            branch.wake_on_room(cx.waker());
+        }
+        let (waiting, both_left) = {
+            let state = self.shared.state.lock();
+            let waiting = state.branches.iter().any(BranchState::is_waiting);
+            (waiting, state.both_left())
+        };
+        if both_left {
+            return Some(Demand::BothLeft);
+        }
+        // Reading only for a branch that has asked since the last chunk went out is what keeps
+        // the pull count exact: one whose queue that chunk has filled does not ask.
+        if !waiting {
+            None
+        } else if self.should_pull() {
+            Some(Demand::Chunk)
+        } else {
+            source_closed.then_some(Demand::End)
+        }
     }
 
     async fn wait_until_both_left(&self) {
@@ -413,24 +447,37 @@ where
     /// Runs until the source ends or both branches leave. Returns what a branch `cancel()` that
     /// waits for the source should report.
     async fn run_inner(&self) -> StreamResult<()> {
-        let mut source_error = pin!(async {
-            match self.reader.closed().await {
-                Err(err) => err,
-                // Chunks may still have to go to the branches. The read after the last one closes
-                // them.
-                Ok(()) => pending().await,
-            }
-        });
+        let mut source_closed = pin!(maybe_done(self.reader.closed()));
+        // A chunk that was read in search of the end of stream, and waits for room.
+        let mut held = None;
         loop {
-            let demand = pin!(self.wait_for_demand());
-            match select(demand, source_error.as_mut()).await {
-                Either::Left((true, _)) => {}
-                Either::Left((false, _)) => break,
+            let holds_chunk = held.is_some();
+            let demand = poll_fn(|cx| {
+                let _ = source_closed.as_mut().poll(cx);
+                let closed = source_closed.as_mut().output_mut();
+                let look_for_end = matches!(closed, Some(Ok(()))) && !holds_chunk;
+                if let Some(demand) = self.poll_demand(cx, look_for_end) {
+                    return Poll::Ready(Ok(demand));
+                }
                 // The branches fail with the source, even while they are full and nothing is read.
-                Either::Right((err, _)) => {
+                match closed {
+                    Some(Err(err)) => Poll::Ready(Err(err.clone())),
+                    _ => Poll::Pending,
+                }
+            })
+            .await;
+            let has_room = match demand {
+                Ok(Demand::Chunk) => true,
+                Ok(Demand::End) => false,
+                Ok(Demand::BothLeft) => break,
+                Err(err) => {
                     self.error_branches(err);
                     return Ok(());
                 }
+            };
+            if let Some(chunk) = held.take() {
+                self.distribute_chunk(chunk);
+                continue;
             }
 
             // The source may have nothing for a long time, or ever.
@@ -438,7 +485,9 @@ where
             let read = pin!(self.reader.read());
             match select(both_left, read).await {
                 Either::Left(_) => break,
-                Either::Right((Ok(Some(chunk)), _)) => self.distribute_chunk(chunk),
+                Either::Right((Ok(Some(chunk)), _)) if has_room => self.distribute_chunk(chunk),
+                // A closed source can still hold a chunk that an abandoned read gave back.
+                Either::Right((Ok(Some(chunk)), _)) => held = Some(chunk),
                 Either::Right((Ok(None), _)) => {
                     self.close_branches();
                     return Ok(());
@@ -899,7 +948,7 @@ where
 
         let coordinator = TeeCoordinator {
             reader,
-            branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            branches: [stream1.byte_stream().clone(), stream2.byte_stream().clone()],
             high_water_marks,
             backpressure_mode: mode,
             shared,

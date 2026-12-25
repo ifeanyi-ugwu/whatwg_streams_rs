@@ -491,7 +491,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with the
   writable's error, because `start()` counts as finished only a microtask after the constructor. Here
   the stream's task runs `start()`, and the destination is *errored* as soon as it returns, so the pipe
-  rejects with the source's error. While `start()` is still running, the row matches WPT
+  rejects with the source's error
+  (`a_destination_that_has_failed_leaves_the_source_error_to_be_reported` in `regress25_pipe.rs`).
+  While `start()` is still running, the row matches WPT
   (`a_pipe_reports_the_error_of_a_destination_that_is_still_failing` in `regress25_writable.rs`).
 - **`piping` an empty source into a closed destination rejects** (WPT fulfils that row). Piping into an
   already-closed destination is an invalid target uniformly, whatever the source — consistent with

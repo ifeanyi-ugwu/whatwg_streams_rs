@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     mem,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 // ----------- Controller Messages -----------
@@ -75,6 +75,8 @@ pub(super) struct SharedState<T> {
     /// How many `ready()` futures are waiting.
     ready_waiting: AtomicUsize,
     closed_wakers: WakerSet,
+    /// Wakes a tee when its branch's queue gets smaller.
+    shrink_waker: AtomicWaker,
 }
 
 impl<T> SharedState<T> {
@@ -103,6 +105,7 @@ impl<T> SharedState<T> {
             ready_wakers: WakerSet::new(),
             ready_waiting: AtomicUsize::new(0),
             closed_wakers: WakerSet::new(),
+            shrink_waker: AtomicWaker::new(),
         }
     }
 
@@ -146,6 +149,12 @@ impl<T> SharedState<T> {
 
     pub(super) fn uncount(&self, size: usize) {
         self.inbox.lock().queued_size -= size as u128;
+        self.shrink_waker.wake();
+    }
+
+    /// Wakes `waker` once, the next time a chunk stops counting as queued.
+    pub(super) fn wake_on_shrink(&self, waker: &Waker) {
+        self.shrink_waker.register(waker);
     }
 
     pub(super) fn set_readable_chunks(&self, count: usize) {

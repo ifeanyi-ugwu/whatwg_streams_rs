@@ -11,9 +11,9 @@ use std::sync::{
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
-    CountQueuingStrategy, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
-    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamResult,
-    StreamTypeMarker,
+    BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamResult, StreamTypeMarker,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -422,6 +422,26 @@ mod ready_made_sources {
             assert_eq!(taken.load(SeqCst), 1);
             assert!(futures::poll!(Box::pin(reader.closed())).is_pending());
             assert_eq!(timeout(reader.read()).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_tee_branch_reaches_the_end_before_the_other_starts() {
+        run(|| async {
+            let (first, second) = ReadableStream::from_vec(vec![1u32, 2, 3])
+                .spawn(spawn)
+                .tee()
+                .backpressure_mode(BackpressureMode::SlowestConsumer)
+                .branch1_strategy(CountQueuingStrategy::new(3))
+                .branch2_strategy(CountQueuingStrategy::new(3))
+                .spawn(spawn)
+                .unwrap();
+            for branch in [first, second] {
+                let (_locked, reader) = branch.get_reader().unwrap();
+                for expected in [Some(1), Some(2), Some(3), None] {
+                    assert_eq!(timeout(reader.read()).await.unwrap(), expected);
+                }
+            }
         });
     }
 

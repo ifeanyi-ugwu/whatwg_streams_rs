@@ -4,7 +4,7 @@ use super::{
 };
 use crate::platform::SharedPtr;
 use bytes::{Bytes, BytesMut};
-use futures::future::poll_fn;
+use futures::{future::poll_fn, task::AtomicWaker};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
@@ -23,6 +23,8 @@ pub struct ByteStreamState {
     inner: Mutex<ByteInner>,
     ready_wakers: WakerSet,
     closed_wakers: WakerSet,
+    /// Wakes a tee when its branch's queue gets smaller.
+    shrink_waker: AtomicWaker,
 }
 
 enum State {
@@ -348,12 +350,20 @@ impl ByteStreamState {
             }),
             ready_wakers: WakerSet::new(),
             closed_wakers: WakerSet::new(),
+            shrink_waker: AtomicWaker::new(),
         })
     }
 
     fn update<R>(&self, change: impl FnOnce(&mut ByteInner, &mut Effects) -> R) -> R {
         let mut effects = Effects::default();
-        let result = change(&mut self.inner.lock(), &mut effects);
+        let mut inner = self.inner.lock();
+        let queued = inner.queued;
+        let result = change(&mut inner, &mut effects);
+        let shrank = inner.queued < queued;
+        drop(inner);
+        if shrank {
+            self.shrink_waker.wake();
+        }
         if effects.closed {
             self.closed_wakers.wake_all();
         }
@@ -377,6 +387,11 @@ impl ByteStreamState {
                 Some(remaining_capacity(inner.high_water_mark, inner.queued))
             }
         }
+    }
+
+    /// Wakes `waker` once, the next time an update leaves fewer bytes queued.
+    pub(crate) fn wake_on_shrink(&self, waker: &Waker) {
+        self.shrink_waker.register(waker);
     }
 
     pub(crate) fn enqueue(&self, chunk: Bytes) -> StreamResult<()> {
