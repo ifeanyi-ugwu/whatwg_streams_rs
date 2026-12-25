@@ -1,10 +1,7 @@
-use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
+use super::platform::{
+    DynError, MaybeSend, MaybeSync, SharedPtr, io_error, unwrap_stream_error, wrapped_error,
+};
 use std::{error::Error, fmt};
-
-#[cfg(feature = "send")]
-type DynError = dyn Error + Send + Sync;
-#[cfg(feature = "local")]
-type DynError = dyn Error;
 
 /// Why a stream, or a call on one, failed.
 ///
@@ -28,7 +25,7 @@ pub enum StreamError {
     /// the reader or the writer gets.
     Errored,
     /// The writable side of a transform fails with this once the transformer has called
-    /// [`terminate`](crate::TransformStreamDefaultController::terminate).
+    /// [`terminate`](super::TransformStreamDefaultController::terminate).
     Terminated,
     /// The readable side of a transform ends with this if the writable side was
     /// dropped without a `close()`.
@@ -46,7 +43,13 @@ pub enum StreamError {
 ///
 /// It displays, and reports a [`source`](Error::source), exactly as the wrapped error does.
 #[derive(Clone)]
-pub struct OtherError(SharedPtr<DynError>);
+pub struct OtherError(pub(crate) SharedPtr<DynError>);
+
+impl OtherError {
+    pub(crate) fn wrapped(&self) -> &(dyn Error + 'static) {
+        wrapped_error(&*self.0)
+    }
+}
 
 impl fmt::Debug for OtherError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,7 +72,7 @@ impl Error for OtherError {
 impl PartialEq for OtherError {
     fn eq(&self, other: &Self) -> bool {
         // Comparing messages would make different errors equal when they read the same.
-        SharedPtr::ptr_eq(&self.0, &other.0)
+        std::ptr::addr_eq(self.wrapped(), other.wrapped())
     }
 }
 
@@ -88,46 +91,14 @@ impl StreamError {
     }
 
     /// Wrap a boxed error. Treats a `StreamError` as [`other`](Self::other) does.
-    #[cfg(feature = "send")]
-    pub fn other_boxed(e: Box<dyn Error + Send + Sync>) -> Self {
-        let e = match e.downcast::<std::io::Error>() {
-            Ok(e) if e.get_ref().is_some_and(|inner| inner.is::<StreamError>()) => {
-                match e.into_inner() {
-                    Some(inner) => inner,
-                    None => unreachable!("get_ref() returned the inner error"),
-                }
-            }
-            Ok(e) => e,
-            Err(e) => e,
-        };
-        match e.downcast::<StreamError>() {
+    pub fn other_boxed(e: Box<DynError>) -> Self {
+        match unwrap_stream_error(e).downcast::<StreamError>() {
             Ok(e) => *e,
             Err(e) => match e.downcast::<OtherError>() {
                 Ok(e) => StreamError::Other(*e),
                 Err(e) => StreamError::Other(OtherError(e.into())),
             },
         }
-    }
-
-    /// Wrap a boxed error. Treats a `StreamError` as [`other`](Self::other) does.
-    #[cfg(feature = "local")]
-    pub fn other_boxed(e: Box<dyn Error>) -> Self {
-        match e.downcast::<StreamError>() {
-            Ok(e) => *e,
-            Err(e) => match e.downcast::<OtherError>() {
-                Ok(e) => StreamError::Other(*e),
-                Err(e) => StreamError::Other(OtherError(e.into())),
-            },
-        }
-    }
-
-    /// An `io::Error` of the given kind that holds this error, or its message under `local`.
-    pub(crate) fn into_io_error(self, kind: std::io::ErrorKind) -> std::io::Error {
-        #[cfg(feature = "send")]
-        let payload = self;
-        #[cfg(feature = "local")]
-        let payload = self.to_string();
-        std::io::Error::new(kind, payload)
     }
 
     /// The error inside [`Other`](Self::Other), if it is an `E`.
@@ -137,6 +108,7 @@ impl StreamError {
     /// [`source`](Error::source).
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// use std::io;
     /// use whatwg_streams::StreamError;
     ///
@@ -149,7 +121,7 @@ impl StreamError {
     /// ```
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
         match self {
-            StreamError::Other(OtherError(inner)) => inner.downcast_ref(),
+            StreamError::Other(e) => e.wrapped().downcast_ref(),
             _ => None,
         }
     }
@@ -187,10 +159,10 @@ impl From<std::io::Error> for StreamError {
 /// `Interrupted` and `WouldBlock` become `Other`: a stream stays errored, so a caller
 /// that retries on either would never stop.
 ///
-/// Under `send` the result holds the `StreamError`, which
+/// The result holds a `whatwg_streams::StreamError`, which
 /// [`get_ref`](std::io::Error::get_ref) returns, and converting it back gives that same
-/// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so only
-/// the kind and the message are kept.
+/// error. A `whatwg_streams::local::StreamError` is not `Send`, which `io::Error` requires, so
+/// only its kind and message are kept.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
         let kind = e
@@ -202,71 +174,14 @@ impl From<StreamError> for std::io::Error {
             }
             kind => kind,
         };
-        e.into_io_error(kind)
+        io_error(kind, e)
     }
 }
 
-#[cfg(feature = "send")]
-impl From<Box<dyn Error + Send + Sync>> for StreamError {
-    fn from(e: Box<dyn Error + Send + Sync>) -> Self {
+impl From<Box<DynError>> for StreamError {
+    fn from(e: Box<DynError>) -> Self {
         StreamError::other_boxed(e)
     }
-}
-
-#[cfg(feature = "local")]
-impl From<Box<dyn Error>> for StreamError {
-    fn from(e: Box<dyn Error>) -> Self {
-        StreamError::other_boxed(e)
-    }
-}
-
-/// Implements `From<E> for StreamError` for each listed error type, so `?` converts
-/// it inside a source, sink or transformer.
-///
-/// It takes only error types of your own crate, because Rust allows this implementation in no other.
-/// `std::io::Error` converts already. Convert the other errors of the standard library, and those of
-/// other crates, with [`StreamError::other`]:
-///
-/// ```
-/// use whatwg_streams::{StreamError, StreamResult};
-///
-/// fn parse(text: &str) -> StreamResult<u32> {
-///     text.parse().map_err(StreamError::other)
-/// }
-/// ```
-///
-/// With a type of your own:
-///
-/// ```
-/// use whatwg_streams::{StreamError, impl_stream_error_from};
-///
-/// #[derive(Debug)]
-/// struct ParseFailed;
-///
-/// impl std::fmt::Display for ParseFailed {
-///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-///         f.write_str("parse failed")
-///     }
-/// }
-///
-/// impl std::error::Error for ParseFailed {}
-///
-/// impl_stream_error_from!(ParseFailed);
-///
-/// let error = StreamError::from(ParseFailed);
-/// assert_eq!(error.to_string(), "parse failed");
-/// ```
-#[macro_export]
-macro_rules! impl_stream_error_from {
-    ($($error_type:ty),* $(,)?) => {
-        $(
-            impl From<$error_type> for $crate::StreamError {
-                fn from(e: $error_type) -> Self {
-                    $crate::StreamError::other(e)
-                }
-            }
-        )*
-    };
 }
 
 impl fmt::Display for StreamError {
@@ -339,39 +254,8 @@ mod tests {
     }
 
     #[test]
-    fn test_macro_usage_example() -> Result<(), Box<dyn Error>> {
-        #[derive(Debug)]
-        struct UserCustomError(String);
-        impl fmt::Display for UserCustomError {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "User error: {}", self.0)
-            }
-        }
-        impl Error for UserCustomError {}
-
-        impl_stream_error_from!(UserCustomError);
-
-        fn user_function() -> Result<(), StreamError> {
-            fn might_fail() -> Result<(), UserCustomError> {
-                Err(UserCustomError("something went wrong".to_string()))
-            }
-            might_fail()?; // works via macro
-            Ok(())
-        }
-
-        assert!(user_function().is_err());
-        Ok(())
-    }
-
-    #[test]
     fn test_mixed_error_handling() {
-        #[cfg(feature = "local")]
-        fn might_fail_json() -> Result<(), Box<dyn Error>> {
-            Err("json parse error".into())
-        }
-
-        #[cfg(feature = "send")]
-        fn might_fail_json() -> Result<(), Box<dyn Error + Send + Sync>> {
+        fn might_fail_json() -> Result<(), Box<DynError>> {
             Err("json parse error".into())
         }
 

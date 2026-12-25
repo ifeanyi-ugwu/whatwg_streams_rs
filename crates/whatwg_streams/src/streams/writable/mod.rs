@@ -5,15 +5,15 @@ mod task;
 mod writer;
 
 pub use self::{
-    builder::WritableStreamBuilder, controller::WritableStreamDefaultController, io::FromByteSlice,
+    builder::WritableStreamBuilder, controller::WritableStreamDefaultController,
     writer::WritableStreamDefaultWriter,
 };
 
 use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
+use super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
-use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
@@ -458,7 +458,7 @@ impl<T> WritableObserver<T> {
 ///
 /// - [`get_writer`](Self::get_writer) turns the stream into its writer, and
 ///   [`release_lock`](WritableStreamDefaultWriter::release_lock) turns that back into the stream.
-/// - [`pipe_to`](crate::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
+/// - [`pipe_to`](super::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
 ///
 /// Code that shares a stream shares the writer, in an `Arc` or an `Rc`: its methods take `&self`.
 ///
@@ -523,6 +523,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// gives the stream back, for example to close it:
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::{StreamResult, WritableStream};
     /// async fn write_one(stream: WritableStream<u32>) -> StreamResult<()> {
     ///     let writer = stream.get_writer();
@@ -535,6 +536,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Closing it while the writer has it does not compile:
     ///
     /// ```compile_fail,E0382
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::{StreamResult, WritableStream};
     /// async fn write_one(stream: WritableStream<u32>) -> StreamResult<()> {
     ///     let writer = stream.get_writer();
@@ -546,6 +548,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Neither does a second writer beside the first. With the `release_lock()` it does:
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::WritableStream;
     /// fn write_twice(stream: WritableStream<u32>) {
     ///     let first = stream.get_writer();
@@ -555,6 +558,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// ```
     ///
     /// ```compile_fail,E0382
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::WritableStream;
     /// fn write_twice(stream: WritableStream<u32>) {
     ///     let first = stream.get_writer();
@@ -568,7 +572,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Common constructor logic shared between spawn variants
     pub(crate) fn new_inner<Sink: WritableSink<T>>(
         sink: Sink,
-        strategy: crate::platform::BoxedStrategy<T>,
+        strategy: BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
         let (ctrl_tx, ctrl_rx): (

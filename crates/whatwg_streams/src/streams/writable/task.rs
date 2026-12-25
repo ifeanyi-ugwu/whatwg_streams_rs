@@ -1,11 +1,11 @@
+use super::super::error::StreamError;
+use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
+use super::super::shared::StreamResult;
 use super::controller::{ControllerMsg, Failure};
 use super::{
     Completion, PendingClose, PendingWrite, Shared, StreamCommand, StreamState, WritableSink,
     WritableStreamDefaultController,
 };
-use crate::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
-use crate::streams::error::StreamError;
-use crate::streams::shared::StreamResult;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::future::{MaybeDone, maybe_done, poll_fn};
 use futures::{FutureExt, StreamExt};
@@ -438,7 +438,7 @@ fn settle(completions: impl IntoIterator<Item = Completion>, result: StreamResul
 mod tests {
     use super::super::Requests;
     use super::*;
-    use crate::streams::CountQueuingStrategy;
+    use crate::common::CountQueuingStrategy;
     use futures::channel::{mpsc::unbounded, oneshot};
     use futures::future::pending;
 

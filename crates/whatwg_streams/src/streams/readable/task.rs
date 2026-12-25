@@ -1,9 +1,9 @@
+use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
+use super::super::shared::StreamResult;
 use super::controller::{ControllerMsg, SharedState, StreamEnd};
 use super::{
     ReadableSource, ReadableStreamDefaultController, StreamCommand, StreamError, StreamState,
 };
-use crate::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
-use crate::streams::shared::StreamResult;
 use futures::{
     channel::{mpsc::UnboundedReceiver, oneshot},
     future::{Either, poll_fn, select},

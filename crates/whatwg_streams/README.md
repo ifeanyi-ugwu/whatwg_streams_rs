@@ -49,8 +49,8 @@ or a writer hold it in an `Arc` or an `Rc`.
 
 Each stream is driven by a task. `.spawn(..)` takes a function that receives that
 task as a boxed future and runs it on an executor of your choice. The examples
-here use `spawn_local`, which works under both [feature flags](#feature-flags).
-With the default `send` feature, `tokio::spawn` works too.
+here use `spawn_local`, which takes the task of [either kind of stream](#send-and-local-streams).
+The streams at the root of the crate work with `tokio::spawn` too.
 
 `.spawn(..)` drops whatever the function returns. A handle that cancels its task
 on drop, such as `smol::Task`, has to be detached, or reads fail with
@@ -74,7 +74,7 @@ fn main() {
 }
 ```
 
-With the `send` feature, the global executor is
+The streams at the root of the crate can use the global executor,
 `.spawn(|task| smol::spawn(task).detach())`.
 
 ### futures `LocalPool`
@@ -468,7 +468,8 @@ code.
 The remaining variants name what happened to the stream, such as `Aborted`,
 `Closed` or `TaskDropped`, or a value that a call cannot take.
 
-`impl_stream_error_from!` lets `?` convert your own error types, and
+`impl_stream_error_from!` lets `?` convert your own error types
+(`impl_stream_error_from!(local: E)` does it for `local::StreamError`), and
 `try_from_stream` takes any stream of `Result`s whose error converts.
 `downcast_ref` gives such an error back with its own type, also at the far end of a
 pipeline:
@@ -527,28 +528,38 @@ async fn main() {
 
 `std::io::Error` converts into `StreamError` and back, keeping its
 `ErrorKind`. In the other direction, a `StreamError` that went through an
-`io::Error` or a boxed error comes back as the same error. Under `local` an
-`io::Error` keeps only its message.
+`io::Error` or a boxed error comes back as the same error. Made from a
+`local::StreamError`, an `io::Error` keeps only the kind and the message.
 
-## Feature flags
+## `Send` and `local` streams
 
-| Feature | Shared state | Use it for |
-|---|---|---|
-| `send` (default) | `Arc`; sources, sinks and chunks are `Send` | multi-threaded runtimes |
-| `local` | `Rc`; no `Send` bounds | single-threaded runtimes, including WebAssembly |
+The crate has two kinds of stream with the same names and the same behaviour. Each has a feature flag:
+
+| Feature | Import from | Shared state | Use it for |
+|---|---|---|---|
+| `send` (default) | `whatwg_streams` | `Arc`; sources, sinks and chunks are `Send` | multi-threaded runtimes |
+| `local` | `whatwg_streams::local` | `Rc`; no `Send` bounds | single-threaded runtimes, including WebAssembly |
+
+For the `local` streams alone:
 
 ```toml
 [dependencies]
 whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
 ```
 
-The two are mutually exclusive. A dependency graph that enables both does not
-build.
+The examples above work with these once their imports name `whatwg_streams::local`, and
+`impl_stream_error_from!(E)` is `impl_stream_error_from!(local: E)`.
+
+Both features can be on in one build, and a program can use both kinds. They are different types:
+a function that takes one `ReadableStream` does not take the other. The queuing strategies and
+`BackpressureMode` are the same for both, and a `StreamError` converts into a `local::StreamError`.
+
+A build with neither feature stops with an error that names the two.
 
 ## More
 
 - [API documentation](https://docs.rs/whatwg_streams), or `cargo doc --open`
-- [`examples/`](examples/), which use the `send` feature:
+- [`examples/`](examples/), which use the `Send` streams:
 
 ```sh
 cargo run --example readable_source   # implement a ReadableStream source

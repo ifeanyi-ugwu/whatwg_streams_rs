@@ -1,5 +1,5 @@
-use super::super::super::CountQueuingStrategy;
 use super::*;
+use crate::common::CountQueuingStrategy;
 use std::sync::Mutex;
 
 #[derive(Clone)]

@@ -147,7 +147,7 @@ is closed (`inflight_close_wins_over_abort`), or both reject with the close's er
 `closed()` rejects with the abort reason (`inflight_close_failure_rejects_abort`). An `abort()`
 while a write is still running on a stream that has already errored waits for that write and
 rejects with the first error (`abort_of_errored_stream_releases_running_write`). These are in
-`regress_W.rs`, which runs under both features.
+`regress_W.rs`, which runs on both kinds of stream.
 
 Abort/write error precedence is covered. A write already dispatched to the sink finishes with its
 own result even while an abort is pending — its promise carries the write's outcome, not the abort

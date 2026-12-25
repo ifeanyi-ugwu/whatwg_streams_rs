@@ -1,9 +1,9 @@
-/// Compile-time tests to verify Send/Sync bounds are correct for each feature
+/// Compile-time tests to verify Send/Sync bounds are correct for each kind of stream
 ///
 /// These tests don't run at runtime - they're designed to pass or fail at compile time.
 /// Run with:
-///   cargo test --features send  (default)
-///   cargo test --no-default-features --features local
+///   cargo test -p whatwg_streams
+///   cargo test -p whatwg_streams_local_tests
 use whatwg_streams::ReadableStream;
 
 // Helper trait to check if a type implements Send
@@ -28,7 +28,7 @@ fn test_send_feature_streams_are_send_sync() {
     assert_sync::<WritableStream<String>>();
 }
 
-#[cfg(feature = "local")]
+#[cfg(not(feature = "send"))]
 #[test]
 fn test_local_feature_streams_not_required_to_be_send() {
     // With 'local' feature, streams are NOT required to be Send or Sync

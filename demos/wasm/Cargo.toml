@@ -12,8 +12,7 @@ members = [
 ]
 
 [workspace.dependencies]
-# Single-threaded (Rc-based) build; the wasm demos run on one thread. Kept apart
-# from the root workspace so this never unifies with the native demo's `send`.
+# The demos run on one thread and use `whatwg_streams::local`, so the default `send` stays off.
 whatwg_streams = { path = "../../crates/whatwg_streams", default-features = false }
 
 # opt-level = "z" keeps the wasm output small. Lives here, not at the repo root,

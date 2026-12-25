@@ -1,65 +1,26 @@
+use super::super::platform::{PlatformFuture, SharedPtr};
 use super::*;
-use crate::streams::CountQueuingStrategy;
+use crate::common::CountQueuingStrategy;
 
-#[cfg(feature = "send")]
 pub struct TestSink {
-    pub written_data: crate::platform::SharedPtr<std::sync::Mutex<Vec<String>>>,
-}
-
-#[cfg(feature = "local")]
-pub struct TestSink {
-    pub written_data: crate::platform::SharedPtr<std::cell::RefCell<Vec<String>>>,
+    pub written_data: SharedPtr<Mutex<Vec<String>>>,
 }
 
 impl TestSink {
-    #[cfg(feature = "send")]
     pub fn new() -> Self {
         Self {
-            written_data: crate::platform::SharedPtr::new(std::sync::Mutex::new(Vec::new())),
+            written_data: SharedPtr::new(Mutex::new(Vec::new())),
         }
     }
-
-    #[cfg(feature = "local")]
-    pub fn new() -> Self {
-        Self {
-            written_data: crate::platform::SharedPtr::new(std::cell::RefCell::new(Vec::new())),
-        }
-    }
-}
-
-// Helper to access written data regardless of feature
-#[cfg(feature = "send")]
-macro_rules! get_written_data {
-    ($data:expr) => {
-        $data.lock().unwrap()
-    };
-}
-
-#[cfg(feature = "local")]
-macro_rules! get_written_data {
-    ($data:expr) => {
-        $data.borrow()
-    };
 }
 
 impl WritableSink<String> for TestSink {
-    #[cfg(feature = "send")]
     async fn write(
         &mut self,
         chunk: String,
         _controller: &mut super::WritableStreamDefaultController,
     ) -> Result<(), StreamError> {
-        self.written_data.lock().unwrap().push(chunk);
-        Ok(())
-    }
-
-    #[cfg(feature = "local")]
-    async fn write(
-        &mut self,
-        chunk: String,
-        _controller: &mut super::WritableStreamDefaultController,
-    ) -> Result<(), StreamError> {
-        self.written_data.borrow_mut().push(chunk);
+        self.written_data.lock().push(chunk);
         Ok(())
     }
 
@@ -75,7 +36,7 @@ impl WritableSink<String> for TestSink {
 #[tokio_localset_test::localset_test]
 async fn builder_spawn_creates_working_stream() {
     let sink = TestSink::new();
-    let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
+    let written_data = SharedPtr::clone(&sink.written_data);
 
     let stream = WritableStream::builder(sink).spawn(tokio::task::spawn_local);
     let writer = stream.get_writer();
@@ -84,14 +45,14 @@ async fn builder_spawn_creates_working_stream() {
     writer.write("world".to_string()).await.unwrap();
     writer.close().await.unwrap();
 
-    let data = get_written_data!(written_data);
+    let data = written_data.lock();
     assert_eq!(*data, vec!["hello".to_string(), "world".to_string()]);
 }
 
 #[tokio_localset_test::localset_test]
 async fn builder_prepare_allows_manual_spawning() {
     let sink = TestSink::new();
-    let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
+    let written_data = SharedPtr::clone(&sink.written_data);
 
     let (stream, fut) = WritableStream::builder(sink).prepare();
 
@@ -102,18 +63,18 @@ async fn builder_prepare_allows_manual_spawning() {
     writer.write("test".to_string()).await.unwrap();
     writer.close().await.unwrap();
 
-    let data = get_written_data!(written_data);
+    let data = written_data.lock();
     assert_eq!(*data, vec!["test".to_string()]);
 }
 
-fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
+fn spawn_local_fn(fut: PlatformFuture<'static, ()>) {
     tokio::task::spawn_local(fut);
 }
 
 #[tokio_localset_test::localset_test]
 async fn builder_spawn_takes_a_function_by_reference() {
     let sink = TestSink::new();
-    let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
+    let written_data = SharedPtr::clone(&sink.written_data);
 
     let spawner = &spawn_local_fn;
     let stream = WritableStream::builder(sink).spawn(spawner);
@@ -122,14 +83,14 @@ async fn builder_spawn_takes_a_function_by_reference() {
     writer.write("reference".to_string()).await.unwrap();
     writer.close().await.unwrap();
 
-    let data = get_written_data!(written_data);
+    let data = written_data.lock();
     assert_eq!(*data, vec!["reference".to_string()]);
 }
 
 #[tokio_localset_test::localset_test]
 async fn builder_accepts_custom_strategy() {
     let sink = TestSink::new();
-    let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
+    let written_data = SharedPtr::clone(&sink.written_data);
 
     let custom_strategy = CountQueuingStrategy::new(5);
     let stream = WritableStream::builder(sink)
@@ -141,6 +102,6 @@ async fn builder_accepts_custom_strategy() {
     writer.write("custom".to_string()).await.unwrap();
     writer.close().await.unwrap();
 
-    let data = get_written_data!(written_data);
+    let data = written_data.lock();
     assert_eq!(*data, vec!["custom".to_string()]);
 }

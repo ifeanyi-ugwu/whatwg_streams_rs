@@ -1,12 +1,14 @@
+use super::super::byte_state::ByteStreamState;
+use super::super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture, SharedPtr};
+use super::super::shared::{StreamResult, debug_by_name};
 use super::{
     ByteStream, DefaultStream, ReadableByteSource, ReadableByteStreamController, ReadableSource,
     ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError,
     StreamTypeMarker,
 };
-use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
-use crate::streams::byte_state::ByteStreamState;
-use crate::streams::shared::{StreamResult, debug_by_name};
-use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
+use crate::common::{
+    BackpressureMode, ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy,
+};
 use bytes::Bytes;
 use futures::{
     future::{Either, maybe_done, poll_fn, select},
@@ -28,58 +30,6 @@ use std::{
 // queue, so pulling is gated by the branches' real `desiredSize` — pull counts are
 // exact and backpressure is automatic. Each branch's `TeeSource` is a pure signal that
 // asks the coordinator for a chunk when the branch wants data.
-
-/// How the tee decides when to pull, when the two branches consume at different rates.
-///
-/// The spec tee backpressures to the *faster* branch, so a slower branch buffers
-/// without bound (in browsers, a pending slow branch can deadlock the faster one). This
-/// is a known, discussed limitation — see whatwg/streams #506 (does teeing assume
-/// unlimited internal buffering?), #1235 (backpressure should follow the slowest
-/// branch), and #1186 (bounded/realtime buffering). The non-spec modes below address it.
-///
-/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read or a
-/// `ready()` is waiting on it, and that counts as space for one chunk.
-///
-/// The end of the stream needs no space. Once the source has closed, a branch that has taken every
-/// chunk ends even if the other one is full. A source that closes only when it is pulled again
-/// after its last chunk has not closed yet, and that pull waits for space like any other.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum BackpressureMode {
-    /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
-    ///
-    /// - Pulls if *either branch* has demand (the faster consumer drives progress).  
-    /// - Every pulled chunk is cloned and enqueued into *both* branches.  
-    /// - The slower consumer buffers unboundedly (no backpressure limit applied).  
-    /// - ⚠️ This can lead to unbounded memory use if one branch lags indefinitely.
-    SpecCompliant,
-
-    /// Always pulls if at least one branch is active, ignoring per-branch limits.  
-    /// - Ignores backpressure entirely.  
-    /// - Every chunk is cloned and sent to all active branches.  
-    /// - Can quickly lead to runaway memory usage if consumers stall.  
-    /// - ⚠️ Not part of the WHATWG spec — this is a "push at all costs" mode.
-    Unbounded,
-
-    /// Both branches must have buffer space before a pull is made.  
-    /// - The slowest consumer throttles the entire stream.  
-    /// - Prevents unbounded buffering.  
-    /// - Sacrifices throughput if one branch is consistently slower.  
-    /// - Useful when strict fairness between consumers is required.
-    /// - With high-water marks of 0, a chunk is pulled only while both branches are being read.
-    SlowestConsumer,
-
-    /// Pulls based on the *combined demand* of both branches.
-    /// - A pull is allowed if the sum of buffered items across both branches
-    ///   is less than the sum of their individual high-water marks.
-    /// - This adapts to per-branch configuration instead of using a fixed
-    ///   multiple of a single buffer size.
-    /// - Balances throughput and safety by allowing temporary imbalance,
-    ///   while preventing total buffer growth from exceeding the combined limit.
-    /// - With high-water marks of 0, a branch that holds an unread chunk holds the other one back
-    ///   until it has taken that chunk.
-    Aggregate,
-}
 
 /// How a branch stopped taking chunks.
 enum Departure {
@@ -551,8 +501,8 @@ where
     mode: BackpressureMode,
     stream: ReadableStream<T, K>,
     /// `None` takes the default, which depends on the type of stream.
-    branch1_strategy: Option<crate::platform::BoxedStrategy<T>>,
-    branch2_strategy: Option<crate::platform::BoxedStrategy<T>>,
+    branch1_strategy: Option<BoxedStrategy<T>>,
+    branch2_strategy: Option<BoxedStrategy<T>>,
 }
 
 debug_by_name!([T: MaybeSend + Clone + 'static, K: StreamTypeMarker] TeeBuilder<T, K>);
@@ -627,7 +577,7 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     /// Spawn the coordinator and both branches in a single task
     pub fn spawn<F, R>(self, spawn_fn: F) -> (ReadableStream<T>, ReadableStream<T>)
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
@@ -645,9 +595,9 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
         branch2_spawn: F3,
     ) -> (ReadableStream<T>, ReadableStream<T>)
     where
-        F1: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
+        F1: FnOnce(PlatformFuture<'static, ()>) -> R1,
+        F2: FnOnce(PlatformFuture<'static, ()>) -> R2,
+        F3: FnOnce(PlatformFuture<'static, ()>) -> R3,
     {
         let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
@@ -702,7 +652,7 @@ impl TeeBuilder<Bytes, ByteStream> {
         ReadableStream<Bytes, ByteStream>,
     )
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         let fut = async move {
@@ -723,9 +673,9 @@ impl TeeBuilder<Bytes, ByteStream> {
         ReadableStream<Bytes, ByteStream>,
     )
     where
-        F1: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
+        F1: FnOnce(PlatformFuture<'static, ()>) -> R1,
+        F2: FnOnce(PlatformFuture<'static, ()>) -> R2,
+        F3: FnOnce(PlatformFuture<'static, ()>) -> R3,
     {
         let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
         coordinator_spawn(Box::pin(coord_fut));
@@ -739,8 +689,8 @@ impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn tee_inner(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategy<T>,
-        branch2_strategy: crate::platform::BoxedStrategy<T>,
+        branch1_strategy: BoxedStrategy<T>,
+        branch2_strategy: BoxedStrategy<T>,
     ) -> (
         ReadableStream<T>,
         ReadableStream<T>,

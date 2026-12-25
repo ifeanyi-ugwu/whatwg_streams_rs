@@ -1,0 +1,15 @@
+[package]
+name = "whatwg_streams_local_facade"
+version = "0.0.0"
+edition = "2024"
+description = "The `local` types of whatwg_streams at the root of a crate, for whatwg_streams_local_tests"
+license = "MIT"
+publish = false
+
+[lib]
+doc = false
+doctest = false
+test = false
+
+[dependencies]
+streams = { package = "whatwg_streams", path = "../whatwg_streams", default-features = false, features = ["local"] }

@@ -1,10 +1,10 @@
+use super::super::platform::{MaybeSend, PlatformFuture};
+use super::super::shared::{AbortSignal, StreamResult, debug_by_name};
+use super::super::writable::{WritableHandle, WritableObserver};
 use super::{
     DefaultStream, ReadableStream, StreamError, StreamTypeMarker, TransformStream, WritableStream,
     handle::ReadableHandle,
 };
-use crate::platform::MaybeSend;
-use crate::streams::shared::{AbortSignal, StreamResult, debug_by_name};
-use crate::streams::writable::{WritableHandle, WritableObserver};
 use futures::{
     FutureExt, StreamExt,
     future::{Either, join, join3, maybe_done, pending, poll_fn, select},
@@ -311,6 +311,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// accepted is still in the source, unless the source was cancelled or has failed.
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use futures::StreamExt;
     /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
     /// async fn append_and_close(
@@ -328,6 +329,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// [`signal`](StreamPipeOptions::signal). Closing the destination does not compile:
     ///
     /// ```compile_fail,E0502
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use futures::StreamExt;
     /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
     /// async fn append_and_close(
@@ -345,6 +347,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// Nor does reading from the source:
     ///
     /// ```compile_fail,E0499
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use futures::StreamExt;
     /// # use whatwg_streams::{ReadableStream, StreamPipeOptions, StreamResult, WritableStream};
     /// async fn append_and_close(
@@ -422,7 +425,7 @@ where
     /// of the pipe is dropped. [`prepare`](Self::prepare) gives access to it.
     pub fn spawn<SpawnFn, R>(self, spawn_fn: SpawnFn) -> ReadableStream<O>
     where
-        SpawnFn: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        SpawnFn: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (readable, pipe_future) = self.prepare();
         let fut = Box::pin(async move {
@@ -438,6 +441,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// pipe, and gives back the readable side.
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// use whatwg_streams::{IdentityTransformer, ReadableStream, TransformStream};
     /// # #[cfg(feature = "send")]
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -468,6 +472,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 /// and cancels the source when the destination fails.
 ///
 /// ```
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// use whatwg_streams::StreamPipeOptions;
 ///
 /// let options = StreamPipeOptions::new().prevent_close(true);
@@ -476,6 +481,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 /// More options may be added, so a struct literal does not compile outside this crate:
 ///
 /// ```compile_fail,E0639
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// use whatwg_streams::StreamPipeOptions;
 ///
 /// let options = StreamPipeOptions { prevent_close: true, ..Default::default() };

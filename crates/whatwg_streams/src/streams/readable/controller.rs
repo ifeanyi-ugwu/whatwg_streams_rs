@@ -1,8 +1,6 @@
+use super::super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
+use super::super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
 use super::StreamError;
-use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
-use crate::streams::shared::{
-    StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
-};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
 use parking_lot::{Mutex, RwLock};
 use std::{

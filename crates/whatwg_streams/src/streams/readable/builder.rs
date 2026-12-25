@@ -1,11 +1,11 @@
+use super::super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture};
+use super::super::shared::debug_by_name;
 use super::{
     ByteStream, DefaultStream, ReadableByteSource, ReadableSource, ReadableStream, StreamError,
     StreamTypeMarker,
     sources::{AsyncStreamSource, IteratorSource, TryAsyncStreamSource},
 };
-use crate::platform::{MaybeSend, MaybeSync};
-use crate::streams::shared::debug_by_name;
-use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
+use crate::common::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::stream::{Stream, TryStream};
 use std::{future::Future, marker::PhantomData};
@@ -21,7 +21,7 @@ where
     StreamType: StreamTypeMarker,
 {
     source: Source,
-    strategy: crate::platform::BoxedStrategy<T>,
+    strategy: BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> (T, StreamType)>,
 }
 
@@ -68,7 +68,7 @@ where
     /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<T>
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));
@@ -111,7 +111,7 @@ where
     /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, ByteStream>
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));

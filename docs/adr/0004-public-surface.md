@@ -34,6 +34,9 @@ same state under other names. A sink could not pass its abort on to a pipe.
 name. `tests/public_api.rs` names them all again, so an item cannot leave the list unnoticed. The
 modules stay free to change.
 
+[ADR 0005](0005-send-and-local-side-by-side.md) adds one public module, `whatwg_streams::local`, and moves the
+list of what both kinds of stream export to `streams/mod.rs`.
+
 **Nothing public names a type that a caller cannot use.** `ReadableStream::from_vec`, `from_iterator`,
 `from_stream` and `try_from_stream` return `ReadableStreamBuilder<T, impl ReadableSource<T>>`. The
 sources behind them, those of a tee and both ends of a transform are private. `PipeBuilder::new` and
@@ -108,7 +111,8 @@ Costs:
 - The future of `stream.flush()` is not `Unpin`, which `SinkExt::flush` was. A caller that passes it
   to `futures::future::select`, or to anything else that needs `Unpin`, pins it with `pin!` or calls
   `SinkExt::flush(&mut stream)`.
-- Each new export is added by hand to `lib.rs` and to the export test. A type without `Debug` fails a lint.
+- Each new export is added by hand to `streams/mod.rs`, or to `lib.rs`, and to the export test. A type without
+  `Debug` fails a lint.
 
 ## Alternatives rejected
 

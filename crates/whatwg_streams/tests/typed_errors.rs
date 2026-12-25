@@ -77,7 +77,7 @@ fn boxing_a_stream_error_does_not_hide_it() {
     fn boxed(error: StreamError) -> StreamError {
         #[cfg(feature = "send")]
         let result: Result<(), Box<dyn Error + Send + Sync>> = Err(error.into());
-        #[cfg(feature = "local")]
+        #[cfg(not(feature = "send"))]
         let result: Result<(), Box<dyn Error>> = Err(error.into());
         (|| -> StreamResult<()> { Ok(result?) })().unwrap_err()
     }
@@ -116,7 +116,7 @@ fn an_io_error_gives_back_the_stream_error_it_holds() {
 }
 
 /// `io::Error` requires `Send`, which a `StreamError` is not under `local`.
-#[cfg(feature = "local")]
+#[cfg(not(feature = "send"))]
 #[test]
 fn an_io_error_holds_only_the_message() {
     let error = StreamError::from(std::io::Error::from(StreamError::from(BadRecord(2))));

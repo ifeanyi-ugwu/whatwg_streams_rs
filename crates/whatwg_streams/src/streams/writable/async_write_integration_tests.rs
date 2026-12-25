@@ -1,5 +1,5 @@
 use super::*;
-use crate::streams::QueuingStrategy;
+use crate::common::QueuingStrategy;
 use futures::io::AsyncWriteExt;
 use std::io::ErrorKind;
 use std::sync::Mutex;

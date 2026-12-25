@@ -9,8 +9,11 @@ exclude = ["tests/", "examples/"]
 
 [features]
 default = ["send"]
-send = []          # Multi-threaded: Arc-based, requires Send+Sync
-local = []         # Single-threaded: Rc-based, no Send/Sync required
+send = []          # Arc-based streams at the root of the crate, which can move between threads
+local = []         # Rc-based streams in `whatwg_streams::local`, which stay on one thread
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 bytes = "1"
@@ -41,3 +44,85 @@ required-features = ["send"]
 [[example]]
 name = "writable_sink"
 required-features = ["send"]
+
+# The tests import from the root of the crate, which has streams only with `send`.
+# `crates/local_tests` runs the same files on the types of `whatwg_streams::local`.
+[[test]]
+name = "compile_tests"
+required-features = ["send"]
+
+[[test]]
+name = "error_macro"
+required-features = ["send"]
+
+[[test]]
+name = "helpers"
+required-features = ["send"]
+
+[[test]]
+name = "public_api"
+required-features = ["send"]
+
+[[test]]
+name = "public_surface"
+required-features = ["send"]
+
+[[test]]
+name = "regress25_pipe"
+required-features = ["send"]
+
+[[test]]
+name = "regress25_readable"
+required-features = ["send"]
+
+[[test]]
+name = "regress25_transform"
+required-features = ["send"]
+
+[[test]]
+name = "regress25_writable"
+required-features = ["send"]
+
+[[test]]
+name = "regress_E"
+required-features = ["send"]
+
+[[test]]
+name = "regress_R"
+required-features = ["send"]
+
+[[test]]
+name = "regress_T"
+required-features = ["send"]
+
+[[test]]
+name = "regress_W"
+required-features = ["send"]
+
+[[test]]
+name = "regress_b"
+required-features = ["send"]
+
+[[test]]
+name = "regress_c"
+required-features = ["send"]
+
+[[test]]
+name = "send_feature_test"
+required-features = ["send"]
+
+[[test]]
+name = "stream_handles"
+required-features = ["send"]
+
+[[test]]
+name = "typed_errors"
+required-features = ["send"]
+
+[[test]]
+name = "wpt"
+required-features = ["send"]
+
+[[test]]
+name = "both_flavours"
+required-features = ["send", "local"]

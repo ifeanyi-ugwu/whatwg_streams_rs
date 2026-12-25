@@ -1,0 +1,94 @@
+[package]
+name = "whatwg_streams_local_tests"
+version = "0.0.0"
+edition = "2024"
+description = "Runs the tests and the README examples of whatwg_streams on its `local` types"
+license = "MIT"
+publish = false
+autotests = false
+
+[lib]
+doc = false
+
+# The tests ask for the feature `send` where the two kinds of stream differ. This package does not have it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("send"))'] }
+
+[dev-dependencies]
+bytes = "1"
+futures = "0.3.31"
+smol = "2"
+tokio = { version = "1.44.2", features = ["full"] }
+# The tests import from `whatwg_streams`, so the package that exports the `local` types gets that name.
+whatwg_streams = { package = "whatwg_streams_local_facade", path = "../local_facade" }
+
+[[test]]
+name = "every_file_is_listed"
+
+[[test]]
+name = "compile_tests"
+path = "../whatwg_streams/tests/compile_tests.rs"
+
+[[test]]
+name = "error_macro"
+path = "../whatwg_streams/tests/error_macro.rs"
+
+[[test]]
+name = "public_api"
+path = "../whatwg_streams/tests/public_api.rs"
+
+[[test]]
+name = "public_surface"
+path = "../whatwg_streams/tests/public_surface.rs"
+
+[[test]]
+name = "regress25_pipe"
+path = "../whatwg_streams/tests/regress25_pipe.rs"
+
+[[test]]
+name = "regress25_readable"
+path = "../whatwg_streams/tests/regress25_readable.rs"
+
+[[test]]
+name = "regress25_transform"
+path = "../whatwg_streams/tests/regress25_transform.rs"
+
+[[test]]
+name = "regress25_writable"
+path = "../whatwg_streams/tests/regress25_writable.rs"
+
+[[test]]
+name = "regress_E"
+path = "../whatwg_streams/tests/regress_E.rs"
+
+[[test]]
+name = "regress_R"
+path = "../whatwg_streams/tests/regress_R.rs"
+
+[[test]]
+name = "regress_T"
+path = "../whatwg_streams/tests/regress_T.rs"
+
+[[test]]
+name = "regress_W"
+path = "../whatwg_streams/tests/regress_W.rs"
+
+[[test]]
+name = "regress_b"
+path = "../whatwg_streams/tests/regress_b.rs"
+
+[[test]]
+name = "regress_c"
+path = "../whatwg_streams/tests/regress_c.rs"
+
+[[test]]
+name = "send_feature_test"
+path = "../whatwg_streams/tests/send_feature_test.rs"
+
+[[test]]
+name = "stream_handles"
+path = "../whatwg_streams/tests/stream_handles.rs"
+
+[[test]]
+name = "typed_errors"
+path = "../whatwg_streams/tests/typed_errors.rs"
