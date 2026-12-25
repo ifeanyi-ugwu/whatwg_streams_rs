@@ -232,6 +232,40 @@ mod erroring {
     }
 
     #[test]
+    fn new_calls_reject_at_once_while_the_sink_aborts() {
+        run(|| async {
+            let probe = Probe::holding(&["abort"]);
+            let writer = probe.writer().await;
+            let mut abort = begin(writer.abort(Some("stop".into())));
+            settle().await;
+
+            assert_eq!(settled(&mut writer.close().boxed_local()), aborted());
+            assert_eq!(settled(&mut writer.write(1).boxed_local()), aborted());
+            assert_pending(&mut writer.closed().boxed_local());
+            assert_pending(&mut abort);
+        });
+    }
+
+    #[test]
+    fn writes_after_a_queued_close_report_the_abort_once_the_sink_aborts() {
+        run(|| async {
+            let probe = Probe::holding(&["write", "abort"]);
+            let writer = probe.writer().await;
+            let _running = begin(writer.write(1));
+            let mut close = begin(writer.close());
+            settle().await;
+            let _abort = begin(writer.abort(Some("stop".into())));
+            settle().await;
+            assert_eq!(writer.enqueue(2), Err(StreamError::Closing));
+
+            probe.release().await;
+            assert_eq!(outcome(writer.enqueue(3)), aborted());
+            assert_eq!(settled(&mut writer.close().boxed_local()), aborted());
+            assert_pending(&mut close);
+        });
+    }
+
+    #[test]
     fn close_of_a_failing_stream_waits_for_the_running_write() {
         run(|| async {
             let probe = Probe::holding(&["write"]);

@@ -172,7 +172,8 @@ where
     /// Close the stream once every accepted chunk is written.
     ///
     /// If the stream fails or is aborted first, this rejects when the sink has finished the call
-    /// in progress and, after an abort, [`WritableSink::abort`].
+    /// in progress and, after an abort, [`WritableSink::abort`]. It rejects at once if that
+    /// `abort` is already running.
     pub async fn close(&self) -> StreamResult<()> {
         self.stream.request_close().await
     }

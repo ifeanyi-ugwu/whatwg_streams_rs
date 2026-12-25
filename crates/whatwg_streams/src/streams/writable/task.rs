@@ -249,9 +249,10 @@ where
         if self.in_flight.is_some() {
             return;
         }
-        self.reject_queued_writes(&error);
         match (self.pending_abort.take(), self.sink.take()) {
             (Some(request), Some(mut sink)) if !request.already_erroring => {
+                self.shared.start_aborting_sink();
+                self.reject_queued_writes(&error);
                 let reason = request.reason;
                 self.in_flight = Some(InFlight {
                     fut: sink_call(async move { (None, sink.abort(reason).await) }),
@@ -273,9 +274,8 @@ where
             return;
         };
         self.shared.finish(StreamState::Errored(error.clone()));
-        settle(aborts, aborted);
-        // Some may have arrived while `sink.abort()` ran.
         self.reject_queued_writes(&error);
+        settle(aborts, aborted);
         let close = self.queued_close.take().map(|close| close.completion);
         settle(close, Err(error));
     }

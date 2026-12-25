@@ -64,6 +64,9 @@ struct Status {
     state: StreamState,
     /// `close()` has been accepted, so no more writes are.
     closing: bool,
+    /// `sink.abort()` is running. New calls get the stream's error at once, as in the spec's
+    /// "errored" state, and only what was already waiting waits for the sink.
+    aborting_sink: bool,
     /// Chunks accepted and not yet written: those in the sink, in the queue, and on their way
     /// to the task.
     unwritten: usize,
@@ -72,12 +75,23 @@ struct Status {
 }
 
 impl Status {
-    fn write_rejection(&self) -> Option<StreamError> {
+    /// The error that every new call gets, once the stream takes none of any kind.
+    fn final_error(&self) -> Option<StreamError> {
         match &self.state {
             StreamState::Errored(error) => Some(error.clone()),
+            StreamState::Erroring(error) if self.aborting_sink => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    fn write_rejection(&self) -> Option<StreamError> {
+        if let Some(error) = self.final_error() {
+            return Some(error);
+        }
+        match &self.state {
             StreamState::Closed => Some(StreamError::Closed),
             _ if self.closing => Some(StreamError::Closing),
-            StreamState::Erroring(error) => Some(error.clone()),
+            StreamState::Erroring(error) | StreamState::Errored(error) => Some(error.clone()),
             StreamState::Writable => None,
         }
     }
@@ -91,6 +105,7 @@ impl<T> Shared<T> {
             status: Mutex::new(Status {
                 state: StreamState::Writable,
                 closing: false,
+                aborting_sink: false,
                 unwritten: 0,
                 queued_size: 0,
             }),
@@ -155,8 +170,10 @@ impl<T> Shared<T> {
     /// Returns the number of the request.
     fn start_closing(&self) -> StreamResult<u64> {
         let mut status = self.status.lock();
+        if let Some(error) = status.final_error() {
+            return Err(error);
+        }
         match &status.state {
-            StreamState::Errored(error) => Err(error.clone()),
             StreamState::Writable | StreamState::Erroring(_) if !status.closing => {
                 status.closing = true;
                 let request = self.requests.accept();
@@ -208,6 +225,10 @@ impl<T> Shared<T> {
         drop(status);
         self.ready_wakers.wake_all();
         true
+    }
+
+    fn start_aborting_sink(&self) {
+        self.status.lock().aborting_sink = true;
     }
 
     /// Moves to a final state and wakes everyone waiting on the stream.
