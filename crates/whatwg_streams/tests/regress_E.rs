@@ -17,22 +17,19 @@ fn io_error_conversion_keeps_kind_and_message() {
 
 #[cfg(feature = "send")]
 #[test]
-fn io_error_conversion_keeps_the_source() {
-    use std::error::Error;
-
+fn io_error_conversion_keeps_the_wrapped_error() {
     let original = io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame");
 
     let converted = io::Error::from(StreamError::from(original));
 
-    let source = converted.source().expect("the wrapped error is the source");
-    let source = source
-        .downcast_ref::<io::Error>()
-        .expect("the source is the original io::Error");
-    assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
     let stream_error = converted
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<StreamError>());
-    assert!(stream_error.is_some(), "inner: {:?}", converted.get_ref());
+        .and_then(|inner| inner.downcast_ref::<StreamError>())
+        .expect("the io::Error holds the StreamError");
+    let wrapped = stream_error
+        .downcast_ref::<io::Error>()
+        .expect("the StreamError wraps the original io::Error");
+    assert_eq!(wrapped.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[test]

@@ -1,18 +1,61 @@
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use std::{error::Error, fmt};
 
-#[derive(Debug, Clone)]
+#[cfg(feature = "send")]
+type DynError = dyn Error + Send + Sync;
+#[cfg(feature = "local")]
+type DynError = dyn Error;
+
+/// Why a stream, or a call on one, failed.
+///
+/// A stream keeps the first error it fails with, and every later call returns a clone of it. Two
+/// [`Other`](Self::Other) errors are equal only if they are clones of the same one, whatever their
+/// messages say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamError {
     Canceled,
     Aborted(Option<String>),
     Closing,
     Closed,
     TaskDropped,
-    #[cfg(feature = "send")]
-    Other(SharedPtr<dyn Error + Send + Sync>),
-    #[cfg(feature = "local")]
-    Other(SharedPtr<dyn Error>),
+    /// An error from a source, a sink, a transformer or a caller.
+    /// [`downcast_ref`](Self::downcast_ref) returns it with its own type.
+    Other(OtherError),
 }
+
+/// The error inside [`StreamError::Other`].
+///
+/// It displays, and reports a [`source`](Error::source), exactly as the wrapped error does.
+#[derive(Clone)]
+pub struct OtherError(SharedPtr<DynError>);
+
+impl fmt::Debug for OtherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for OtherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl Error for OtherError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl PartialEq for OtherError {
+    fn eq(&self, other: &Self) -> bool {
+        // Comparing messages would make different errors equal when they read the same.
+        SharedPtr::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OtherError {}
 
 impl StreamError {
     /// Wrap any error type into `StreamError`
@@ -20,19 +63,43 @@ impl StreamError {
     where
         E: Error + MaybeSend + MaybeSync + 'static,
     {
-        StreamError::Other(SharedPtr::new(e))
+        StreamError::Other(OtherError(SharedPtr::new(e)))
     }
 
     /// Wrap a boxed error
     #[cfg(feature = "send")]
     pub fn other_boxed(e: Box<dyn Error + Send + Sync>) -> Self {
-        StreamError::Other(e.into())
+        StreamError::Other(OtherError(e.into()))
     }
 
     /// Wrap a boxed error
     #[cfg(feature = "local")]
     pub fn other_boxed(e: Box<dyn Error>) -> Self {
-        StreamError::Other(e.into())
+        StreamError::Other(OtherError(e.into()))
+    }
+
+    /// The error inside [`Other`](Self::Other), if it is an `E`.
+    ///
+    /// Pipes, tees and transforms pass errors on as they are, so this finds a source's error at the
+    /// far end of a pipeline. It looks at the wrapped error alone and not at its
+    /// [`source`](Error::source).
+    ///
+    /// ```
+    /// use std::io;
+    /// use whatwg_streams::StreamError;
+    ///
+    /// let error = StreamError::from(io::Error::from(io::ErrorKind::TimedOut));
+    ///
+    /// let retry = error
+    ///     .downcast_ref::<io::Error>()
+    ///     .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut);
+    /// assert!(retry);
+    /// ```
+    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
+        match self {
+            StreamError::Other(OtherError(inner)) => inner.downcast_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -46,7 +113,7 @@ impl From<&str> for StreamError {
             }
         }
         impl Error for SimpleError {}
-        StreamError::Other(SharedPtr::new(SimpleError(s.to_string())))
+        StreamError::other(SimpleError(s.to_string()))
     }
 }
 
@@ -58,7 +125,7 @@ impl From<String> for StreamError {
 
 impl From<std::io::Error> for StreamError {
     fn from(e: std::io::Error) -> Self {
-        StreamError::Other(SharedPtr::new(e))
+        StreamError::other(e)
     }
 }
 
@@ -68,17 +135,14 @@ impl From<std::io::Error> for StreamError {
 /// `Interrupted` and `WouldBlock` become `Other`: a stream stays errored, so a caller
 /// that retries on either would never stop.
 ///
-/// Under `send` the result holds the `StreamError`, and its `source()` is the wrapped
-/// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
+/// Under `send` the result holds the `StreamError`, which
+/// [`get_ref`](std::io::Error::get_ref) returns. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so
 /// only the kind and the message are kept.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
-        let kind = match &e {
-            StreamError::Other(inner) => inner
-                .downcast_ref::<std::io::Error>()
-                .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
-            _ => std::io::ErrorKind::Other,
-        };
+        let kind = e
+            .downcast_ref::<std::io::Error>()
+            .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
         let kind = match kind {
             std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
                 std::io::ErrorKind::Other
@@ -96,14 +160,14 @@ impl From<StreamError> for std::io::Error {
 #[cfg(feature = "send")]
 impl From<Box<dyn Error + Send + Sync>> for StreamError {
     fn from(e: Box<dyn Error + Send + Sync>) -> Self {
-        StreamError::Other(e.into())
+        StreamError::other_boxed(e)
     }
 }
 
 #[cfg(feature = "local")]
 impl From<Box<dyn Error>> for StreamError {
     fn from(e: Box<dyn Error>) -> Self {
-        StreamError::Other(e.into())
+        StreamError::other_boxed(e)
     }
 }
 
@@ -151,36 +215,15 @@ impl fmt::Display for StreamError {
             StreamError::Closing => write!(f, "Stream is closing"),
             StreamError::Closed => write!(f, "Stream is closed"),
             StreamError::TaskDropped => write!(f, "Stream task was dropped"),
-            StreamError::Other(err) => write!(f, "{}", err),
+            StreamError::Other(err) => fmt::Display::fmt(err, f),
         }
     }
 }
-
-impl PartialEq for StreamError {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Canceled, Self::Canceled) => true,
-            (Self::Closing, Self::Closing) => true,
-            (Self::Closed, Self::Closed) => true,
-            (Self::TaskDropped, Self::TaskDropped) => true,
-            (Self::Aborted(a), Self::Aborted(b)) => a == b,
-            // Two `Other` errors are equal only if they wrap the same allocation.
-            // Comparing by Display would be misleading (different errors can format identically).
-            #[cfg(feature = "send")]
-            (Self::Other(a), Self::Other(b)) => std::sync::Arc::ptr_eq(a, b),
-            #[cfg(feature = "local")]
-            (Self::Other(a), Self::Other(b)) => std::rc::Rc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-}
-
-impl Eq for StreamError {}
 
 impl Error for StreamError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            StreamError::Other(err) => Some(err.as_ref()),
+            StreamError::Other(err) => err.source(),
             _ => None,
         }
     }
