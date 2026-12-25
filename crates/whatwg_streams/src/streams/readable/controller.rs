@@ -367,7 +367,6 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             .map_err(|_refused| self.refusal())
     }
 
-    /// Why the stream refused a chunk or a `close()`.
     fn refusal(&self) -> StreamError {
         self.shared.ended_with().unwrap_or(StreamError::TaskDropped)
     }
