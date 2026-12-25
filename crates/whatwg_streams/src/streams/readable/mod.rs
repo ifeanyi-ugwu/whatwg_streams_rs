@@ -47,7 +47,6 @@ enum StreamState {
     Errored,
 }
 
-// ----------- Stream Type Markers -----------
 pub struct DefaultStream;
 pub struct ByteStream;
 
@@ -57,7 +56,6 @@ mod sealed {
     impl Sealed for super::ByteStream {}
 }
 
-// ----------- Stream Type Marker Trait -----------
 /// The kind of a [`ReadableStream`]: [`DefaultStream`] or [`ByteStream`]. No other type can
 /// implement it.
 pub trait StreamTypeMarker: sealed::Sealed + MaybeSend + 'static {
@@ -87,7 +85,6 @@ impl StreamTypeMarker for ByteStream {
     type Controller<T: MaybeSend + 'static> = ReadableByteStreamController;
 }
 
-// ----------- Source Traits -----------
 /// Where a default stream's chunks come from.
 ///
 /// The source is dropped without a call to [`cancel`](Self::cancel) when the stream, or the reader it
@@ -124,7 +121,6 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     }
 }
 
-// ----------- Stream Commands -----------
 enum StreamCommand<T> {
     Read {
         completion: oneshot::Sender<StreamResult<Option<T>>>,
@@ -155,7 +151,6 @@ impl<T> Default for PollRead<T> {
     }
 }
 
-// ----------- Main ReadableStream -----------
 /// A stream of chunks coming from a [`ReadableSource`] or a [`ReadableByteSource`]. A task, which the
 /// builder spawns, drives the source.
 ///
@@ -243,7 +238,6 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     }
 }
 
-// ----------- Stream Trait Implementation  -----------
 /// Iterates over the chunks. An error is the last item: `next()` returns it once and then `None`.
 ///
 /// The stream itself stays errored, and the reads of a reader taken afterwards return the error.
@@ -298,7 +292,6 @@ impl<T: MaybeSend + 'static> AsyncRead for ReadableStream<T, ByteStream> {
     }
 }
 
-// ----------- Example Source Implementations  -----------
 pub struct IteratorSource<I: MaybeSend + 'static> {
     iter: I,
 }

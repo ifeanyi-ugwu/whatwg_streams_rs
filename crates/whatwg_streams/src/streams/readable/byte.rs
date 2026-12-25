@@ -22,7 +22,6 @@ use std::{
     task::{Context, Poll},
 };
 
-// ----------- Stream Handle -----------
 /// What a [`ReadableHandle`] needs to read from a byte stream's state.
 pub(super) struct ByteStreamHandle<T> {
     state: SharedPtr<ByteStreamState>,
@@ -45,7 +44,6 @@ impl<T> ByteStreamHandle<T> {
     }
 }
 
-// ----------- Controller -----------
 /// How a [`ReadableByteSource`] puts bytes into its stream, and closes or errors it.
 ///
 /// Each call takes effect before it returns. A clone can be kept outside the source, to push bytes
@@ -160,7 +158,6 @@ impl Drop for ByobRequest {
     }
 }
 
-// ----------- Constructor and Reader -----------
 impl ReadableStream<Bytes, ByteStream> {
     pub(crate) fn new_bytes_inner<Source: ReadableByteSource>(
         source: Source,
@@ -246,7 +243,6 @@ impl ReadableStreamBYOBReader {
     }
 }
 
-// ----------- Byte Stream Task Implementation -----------
 struct CancelRequest {
     reason: Option<StreamError>,
     completion: oneshot::Sender<StreamResult<()>>,
