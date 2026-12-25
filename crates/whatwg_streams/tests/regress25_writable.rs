@@ -1,0 +1,337 @@
+//! Writable streams that are failing: what settles at once, and what waits for the sink.
+
+mod support;
+
+use futures::FutureExt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use support::{run, spawn, timeout};
+use tokio::sync::Notify;
+use whatwg_streams::{
+    CountQueuingStrategy, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
+    WritableStreamDefaultWriter,
+};
+
+/// Records the calls that a [`HeldSink`] gets. Each call named in `held` waits for
+/// [`release`](Self::release).
+#[derive(Clone, Default)]
+struct Probe {
+    held: &'static [&'static str],
+    gate: Arc<Notify>,
+    calls: Arc<Mutex<Vec<String>>>,
+    controller: Arc<Mutex<Option<WritableStreamDefaultController>>>,
+}
+
+impl Probe {
+    fn holding(held: &'static [&'static str]) -> Self {
+        Self {
+            held,
+            ..Self::default()
+        }
+    }
+
+    /// The writer comes back once the stream's task has nothing left to do by itself.
+    async fn writer(&self) -> WritableStreamDefaultWriter<u32, HeldSink> {
+        let (_locked, writer) = WritableStream::builder(HeldSink(self.clone()))
+            .strategy(CountQueuingStrategy::new(4))
+            .spawn(spawn)
+            .get_writer()
+            .unwrap();
+        settle().await;
+        writer
+    }
+
+    async fn call(&self, name: &str, call: String) {
+        self.calls.lock().unwrap().push(call);
+        if self.held.contains(&name) {
+            self.gate.notified().await;
+        }
+    }
+
+    async fn release(&self) {
+        self.gate.notify_one();
+        settle().await;
+    }
+
+    fn error(&self, message: &str) {
+        let controller = self.controller.lock().unwrap();
+        controller.as_ref().unwrap().error(message.into());
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+struct HeldSink(Probe);
+
+impl WritableSink<u32> for HeldSink {
+    async fn start(
+        &mut self,
+        controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        *self.0.controller.lock().unwrap() = Some(controller.clone());
+        if self.0.held.contains(&"start") {
+            self.0.gate.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        self.0.call("write", format!("write {chunk}")).await;
+        Ok(())
+    }
+
+    async fn close(self) -> StreamResult<()> {
+        self.0.call("close", "close".into()).await;
+        Ok(())
+    }
+
+    async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        self.0.call("abort", "abort".into()).await;
+        Ok(())
+    }
+}
+
+struct BrokenSource;
+
+impl ReadableSource<u32> for BrokenSource {
+    async fn pull(
+        &mut self,
+        _controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        Err("source".into())
+    }
+}
+
+/// Lets the stream's task run until it waits for something.
+async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+type Call<'a> = Pin<Box<dyn Future<Output = StreamResult<()>> + 'a>>;
+
+/// Makes the request that an async method sends on its first poll. The call must not have
+/// settled by then.
+#[track_caller]
+fn begin<'a>(call: impl Future<Output = StreamResult<()>> + 'a) -> Call<'a> {
+    let mut call: Call<'a> = Box::pin(call);
+    assert_pending(&mut call);
+    call
+}
+
+#[track_caller]
+fn assert_pending(call: &mut Call<'_>) {
+    let polled = call.as_mut().now_or_never();
+    assert!(polled.is_none(), "settled too early with {polled:?}");
+}
+
+/// A result with its error as text, because two `StreamError::Other` are never equal.
+type Outcome = Result<(), String>;
+
+fn outcome(result: StreamResult<()>) -> Outcome {
+    result.map_err(|error| error.to_string())
+}
+
+#[track_caller]
+fn settled(call: &mut Call<'_>) -> Outcome {
+    outcome(call.as_mut().now_or_never().expect("still pending"))
+}
+
+fn aborted() -> Outcome {
+    outcome(Err(StreamError::Aborted(Some("stop".into()))))
+}
+
+fn failed(message: &str) -> Outcome {
+    Err(message.into())
+}
+
+mod erroring {
+    use super::*;
+
+    #[test]
+    fn abort_settles_calls_as_the_sink_finishes() {
+        run(|| async {
+            let probe = Probe::holding(&["write", "abort"]);
+            let writer = probe.writer().await;
+            let mut running = begin(writer.write(1));
+            let mut queued = begin(writer.write(2));
+            let mut close = begin(writer.close());
+            let mut closed = begin(writer.closed());
+            settle().await;
+
+            let mut abort = begin(writer.abort(Some("stop".into())));
+            settle().await;
+            for call in [&mut running, &mut queued, &mut close, &mut closed] {
+                assert_pending(call);
+            }
+
+            probe.release().await;
+            assert_eq!(settled(&mut running), Ok(()));
+            assert_eq!(settled(&mut queued), aborted());
+            for call in [&mut close, &mut closed, &mut abort] {
+                assert_pending(call);
+            }
+
+            probe.release().await;
+            assert_eq!(settled(&mut abort), Ok(()));
+            assert_eq!(settled(&mut close), aborted());
+            assert_eq!(settled(&mut closed), aborted());
+            assert_eq!(probe.calls(), ["write 1", "abort"]);
+        });
+    }
+
+    #[test]
+    fn controller_error_settles_calls_after_the_running_write() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let writer = probe.writer().await;
+            let mut running = begin(writer.write(1));
+            let mut queued = begin(writer.write(2));
+            let mut closed = begin(writer.closed());
+            settle().await;
+
+            probe.error("boom");
+            settle().await;
+            for call in [&mut running, &mut queued, &mut closed] {
+                assert_pending(call);
+            }
+
+            probe.release().await;
+            assert_eq!(settled(&mut running), Ok(()));
+            assert_eq!(settled(&mut queued), failed("boom"));
+            assert_eq!(settled(&mut closed), failed("boom"));
+            assert_eq!(probe.calls(), ["write 1"]);
+        });
+    }
+
+    #[test]
+    fn new_work_fails_while_the_sink_is_still_running() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let writer = probe.writer().await;
+            let _running = begin(writer.write(1));
+            settle().await;
+            probe.error("boom");
+            settle().await;
+
+            assert_eq!(writer.desired_size(), None);
+            assert_eq!(settled(&mut writer.ready().boxed_local()), failed("boom"));
+            assert_eq!(settled(&mut writer.write(2).boxed_local()), failed("boom"));
+            assert_eq!(outcome(writer.enqueue(3)), failed("boom"));
+            assert_pending(&mut writer.closed().boxed_local());
+        });
+    }
+
+    #[test]
+    fn close_of_a_failing_stream_waits_for_the_running_write() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let writer = probe.writer().await;
+            let _running = begin(writer.write(1));
+            settle().await;
+            probe.error("boom");
+            settle().await;
+
+            let mut close = begin(writer.close());
+            settle().await;
+            assert_pending(&mut close);
+
+            probe.release().await;
+            assert_eq!(settled(&mut close), failed("boom"));
+            assert_eq!(probe.calls(), ["write 1"]);
+        });
+    }
+
+    #[test]
+    fn abort_during_start_settles_closed_after_it() {
+        run(|| async {
+            let probe = Probe::holding(&["start"]);
+            let writer = probe.writer().await;
+            let mut queued = begin(writer.write(1));
+            let mut closed = begin(writer.closed());
+            let mut abort = begin(writer.abort(Some("stop".into())));
+            settle().await;
+            assert_eq!(settled(&mut writer.ready().boxed_local()), aborted());
+            assert_pending(&mut queued);
+            assert_pending(&mut closed);
+
+            probe.release().await;
+            assert_eq!(settled(&mut queued), aborted());
+            assert_eq!(settled(&mut abort), Ok(()));
+            assert_eq!(settled(&mut closed), aborted());
+            assert_eq!(probe.calls(), ["abort"]);
+        });
+    }
+
+    #[test]
+    fn a_pipe_reports_the_error_of_a_destination_that_is_still_failing() {
+        run(|| async {
+            let probe = Probe::holding(&["start"]);
+            let destination = WritableStream::builder(HeldSink(probe.clone())).spawn(spawn);
+            let source = ReadableStream::builder(BrokenSource).spawn(spawn);
+            settle().await;
+            probe.error("destination");
+            settle().await;
+
+            let mut pipe = begin(source.pipe_to(&destination, None));
+            settle().await;
+            assert_pending(&mut pipe);
+
+            probe.release().await;
+            assert_eq!(settled(&mut pipe), failed("destination"));
+        });
+    }
+
+    #[test]
+    fn a_running_close_that_succeeds_discards_the_error() {
+        run(|| async {
+            let probe = Probe::holding(&["close"]);
+            let writer = probe.writer().await;
+            let mut close = begin(writer.close());
+            let mut closed = begin(writer.closed());
+            settle().await;
+            probe.error("boom");
+            settle().await;
+
+            assert_eq!(settled(&mut writer.ready().boxed_local()), failed("boom"));
+            assert_eq!(writer.desired_size(), None);
+            assert_pending(&mut close);
+            assert_pending(&mut closed);
+
+            probe.release().await;
+            assert_eq!(settled(&mut close), Ok(()));
+            assert_eq!(settled(&mut closed), Ok(()));
+            assert_eq!(writer.desired_size(), Some(0));
+        });
+    }
+
+    #[test]
+    fn closed_reports_the_error_of_a_stream_whose_task_dies_while_it_fails() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+            let task = spawn(task);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            settle().await;
+            let running = begin(writer.write(1));
+            settle().await;
+            probe.error("boom");
+            settle().await;
+            let closed = begin(writer.closed());
+
+            task.abort();
+
+            assert_eq!(outcome(timeout(closed).await), failed("boom"));
+            assert_eq!(timeout(running).await, Err(StreamError::TaskDropped));
+        });
+    }
+}

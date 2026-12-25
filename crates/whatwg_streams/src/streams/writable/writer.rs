@@ -169,7 +169,10 @@ where
         self.stream.submit_write(chunk, None)
     }
 
-    /// Close the stream asynchronously
+    /// Close the stream once every accepted chunk is written.
+    ///
+    /// If the stream fails or is aborted first, this rejects when the sink has finished the call
+    /// in progress and, after an abort, [`WritableSink::abort`].
     pub async fn close(&self) -> StreamResult<()> {
         self.stream.request_close().await
     }
@@ -181,8 +184,8 @@ where
     /// usable after `flush` returns. Use this when a long-lived producer needs a
     /// mid-life barrier: "everything I've handed off so far is now in the sink."
     ///
-    /// Returns an error if any of those writes fails, or if the stream errors or is aborted
-    /// before they are all written.
+    /// Returns an error if any of those writes fails, or as soon as the stream errors or is
+    /// aborted before they are all written, even if the sink is still writing.
     ///
     /// [`ready()`] does not answer the same question: it signals that the stream can
     /// accept more data, not that prior writes have landed.
@@ -212,7 +215,7 @@ where
     /// How much more the stream can take before its queue is full. A chunk counts from the
     /// moment `write()` or `enqueue()` is called until the sink has written it.
     ///
-    /// Returns `None` if the stream has errored, and `Some(0)` once it is closed.
+    /// Returns `None` if the stream has failed, even if the sink is still running, and `Some(0)` once it is closed.
     pub fn desired_size(&self) -> Option<usize> {
         self.stream.shared.desired_size()
     }
@@ -228,6 +231,10 @@ where
     }
 
     /// Waits until the stream has closed, or reports the error that ended it.
+    ///
+    /// By then the sink has finished every call made to it. After a failure that includes the
+    /// write in progress, and [`WritableSink::abort`] if the stream was aborted, so a sink that
+    /// never returns keeps this pending. [`ready()`](Self::ready) reports the failure at once.
     ///
     /// The future does not keep the stream or the writer lock, as with [`ready()`](Self::ready).
     pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
@@ -246,7 +253,9 @@ where
             poll_registered(&waiter, cx, || {
                 let status = shared.status.lock();
                 match &status.state {
-                    StreamState::Errored(error) => Poll::Ready(Err(error.clone())),
+                    StreamState::Erroring(error) | StreamState::Errored(error) => {
+                        Poll::Ready(Err(error.clone()))
+                    }
                     StreamState::Writable if !status.closing => Poll::Pending,
                     _ => Poll::Ready(Ok(())),
                 }

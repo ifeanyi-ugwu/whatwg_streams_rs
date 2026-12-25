@@ -32,8 +32,8 @@ where
     /// writes came in between. It therefore flushes again if any did, so it can stay pending for
     /// as long as another handle keeps writing.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let StreamState::Errored(error) = self.shared.state() {
-            return Poll::Ready(Err(error));
+        if let Some(error) = self.shared.state().error() {
+            return Poll::Ready(Err(error.clone()));
         }
         loop {
             let mut flush = match self.as_mut().project().flush_receiver.take() {
@@ -62,7 +62,7 @@ where
         match self.shared.state() {
             StreamState::Closed => return Poll::Ready(Ok(())),
             StreamState::Errored(error) => return Poll::Ready(Err(error)),
-            StreamState::Writable => {}
+            StreamState::Writable | StreamState::Erroring(_) => {}
         }
         let mut result = match self.as_mut().project().close_receiver.take() {
             Some(result) => result,

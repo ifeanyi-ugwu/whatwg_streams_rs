@@ -37,9 +37,9 @@ enum Operation {
 /// An `abort()` waiting for the running sink call to finish.
 struct AbortRequest {
     reason: Option<String>,
-    /// The stream had already failed, so `sink.abort()` is skipped and the caller gets that
+    /// The stream was already failing, so `sink.abort()` is skipped and the caller gets that
     /// earlier error.
-    already_errored: bool,
+    already_erroring: bool,
     completions: Vec<Completion>,
 }
 
@@ -51,10 +51,12 @@ struct TaskEnd<T>(SharedPtr<Shared<T>>);
 
 impl<T> Drop for TaskEnd<T> {
     fn drop(&mut self) {
-        if matches!(self.0.state(), StreamState::Writable) {
-            self.0
-                .finish(StreamState::Errored(StreamError::TaskDropped));
-        }
+        let error = match self.0.state() {
+            StreamState::Writable => StreamError::TaskDropped,
+            StreamState::Erroring(error) => error,
+            StreamState::Closed | StreamState::Errored(_) => return,
+        };
+        self.0.finish(StreamState::Errored(error));
     }
 }
 
@@ -75,9 +77,6 @@ pub(super) struct StreamTask<T, Sink> {
     pending_abort: Option<AbortRequest>,
     /// Each flush waits for this many more writes to succeed.
     flushes: Vec<(Completion, usize)>,
-    /// The first abort or controller error raised while `sink.close()` runs. It counts only if
-    /// that close fails.
-    error_during_close: Option<StreamError>,
     /// Every handle is gone. What they asked for is still carried out, then the task ends.
     abandoned: bool,
 }
@@ -122,7 +121,6 @@ where
             queued_close: None,
             pending_abort: None,
             flushes: Vec::new(),
-            error_during_close: None,
             abandoned: false,
         }
     }
@@ -163,59 +161,41 @@ where
         Poll::Pending
     }
 
-    /// Picks the next sink call. An abort comes before queued writes, and those before a close.
+    /// Picks the next sink call for a stream that is still writable: a queued write, else a
+    /// close.
     fn next_operation(&mut self) -> Option<InFlight<Sink>> {
-        match self.shared.state() {
-            StreamState::Closed => None,
-            StreamState::Errored(error) => {
-                let sink = self.sink.take();
-                let request = self.pending_abort.take()?;
-                match sink {
-                    Some(mut sink) if !request.already_errored => {
-                        let reason = request.reason;
-                        Some(InFlight {
-                            fut: Box::pin(async move { (None, sink.abort(reason).await) }),
-                            operation: Operation::Abort {
-                                completions: request.completions,
-                            },
-                        })
-                    }
-                    _ => {
-                        settle(request.completions, Err(error));
-                        None
-                    }
-                }
-            }
-            StreamState::Writable => {
-                if let Some(write) = self.queue.pop_front() {
-                    let mut sink = self.sink.take()?;
-                    let mut controller = self.controller.clone();
-                    let chunk = write.chunk;
-                    return Some(InFlight {
-                        fut: Box::pin(async move {
-                            let result = sink.write(chunk, &mut controller).await;
-                            (Some(sink), result)
-                        }),
-                        operation: Operation::Write {
-                            size: write.size,
-                            completion: write.completion,
-                        },
-                    });
-                }
-                // A write accepted before the close may still be on its way here.
-                if !self.shared.all_written() {
-                    return None;
-                }
-                let completion = self.queued_close.take()?;
-                let sink = self.sink.take()?;
-                Some(InFlight {
-                    fut: Box::pin(async move { (None, sink.close().await) }),
-                    operation: Operation::Close { completion },
-                })
-            }
+        if !matches!(self.shared.state(), StreamState::Writable) {
+            return None;
         }
+        if let Some(write) = self.queue.pop_front() {
+            let mut sink = self.sink.take()?;
+            let mut controller = self.controller.clone();
+            let chunk = write.chunk;
+            return Some(InFlight {
+                fut: Box::pin(async move {
+                    let result = sink.write(chunk, &mut controller).await;
+                    (Some(sink), result)
+                }),
+                operation: Operation::Write {
+                    size: write.size,
+                    completion: write.completion,
+                },
+            });
+        }
+        // A write accepted before the close may still be on its way here.
+        if !self.shared.all_written() {
+            return None;
+        }
+        let completion = self.queued_close.take()?;
+        let sink = self.sink.take()?;
+        Some(InFlight {
+            fut: Box::pin(async move { (None, sink.close().await) }),
+            operation: Operation::Close { completion },
+        })
     }
 
+    /// Settles a sink call that has returned. The stream's state changes before anyone hears of
+    /// the result, so a caller that looks at the stream next sees where it left it.
     fn finish(&mut self, operation: Operation, result: StreamResult<()>) {
         match operation {
             Operation::Start => {
@@ -231,55 +211,77 @@ where
                     }
                     Err(error) => self.start_erroring(error.clone()),
                 }
-                if let Some(completion) = completion {
-                    let _ = completion.send(result);
-                }
+                settle(completion, result);
             }
             Operation::Close { completion } => {
                 match &result {
+                    // An error raised while the sink was closing no longer matters.
                     Ok(()) => self.shared.finish(StreamState::Closed),
-                    Err(error) => {
-                        let first = self.error_during_close.take();
-                        self.start_erroring(first.unwrap_or_else(|| error.clone()));
-                    }
+                    Err(error) => self.start_erroring(error.clone()),
                 }
-                let _ = completion.send(result.clone());
-                if let Some(request) = self.pending_abort.take() {
-                    settle(request.completions, result);
-                }
+                let aborts = self.pending_abort.take().map(|abort| abort.completions);
+                settle([completion], result.clone());
+                settle(aborts.into_iter().flatten(), result);
             }
-            Operation::Abort { completions } => settle(completions, result),
+            Operation::Abort { completions } => self.finish_errored(completions, result),
         }
+        self.advance_erroring();
     }
 
-    /// The only way into the errored state. The first error to get here is the one every
-    /// waiting call, and every later one, reports.
+    fn fail(&mut self, error: StreamError) {
+        self.start_erroring(error);
+        self.advance_erroring();
+    }
+
     fn start_erroring(&mut self, error: StreamError) {
-        if !matches!(self.shared.state(), StreamState::Writable) {
-            return;
+        if self.shared.start_erroring(error.clone()) {
+            let flushes = self.flushes.drain(..).map(|(completion, _)| completion);
+            settle(flushes, Err(error));
         }
-        if self.is_closing_sink() {
-            self.error_during_close.get_or_insert(error);
-            return;
-        }
-        self.shared.finish(StreamState::Errored(error.clone()));
-
-        let writes = self.queue.drain(..).filter_map(|write| write.completion);
-        let flushes = self.flushes.drain(..).map(|(completion, _)| completion);
-        settle(
-            writes.chain(self.queued_close.take()).chain(flushes),
-            Err(error),
-        );
     }
 
-    fn is_closing_sink(&self) -> bool {
-        matches!(
-            self.in_flight,
-            Some(InFlight {
-                operation: Operation::Close { .. },
-                ..
-            })
-        )
+    /// Takes a failing stream on once the sink's running call has returned: queued writes reject,
+    /// and then `sink.abort()` runs if an abort is what failed the stream.
+    fn advance_erroring(&mut self) {
+        let StreamState::Erroring(error) = self.shared.state() else {
+            return;
+        };
+        if self.in_flight.is_some() {
+            return;
+        }
+        self.reject_queued_writes(&error);
+        match (self.pending_abort.take(), self.sink.take()) {
+            (Some(request), Some(mut sink)) if !request.already_erroring => {
+                let reason = request.reason;
+                self.in_flight = Some(InFlight {
+                    fut: Box::pin(async move { (None, sink.abort(reason).await) }),
+                    operation: Operation::Abort {
+                        completions: request.completions,
+                    },
+                });
+            }
+            (request, _sink) => {
+                let completions = request.map_or_else(Vec::new, |request| request.completions);
+                self.finish_errored(completions, Err(error));
+            }
+        }
+    }
+
+    /// Ends a failing stream that the sink has nothing more to do for.
+    fn finish_errored(&mut self, aborts: Vec<Completion>, aborted: StreamResult<()>) {
+        let StreamState::Erroring(error) = self.shared.state() else {
+            return;
+        };
+        self.shared.finish(StreamState::Errored(error.clone()));
+        settle(aborts, aborted);
+        // Some may have arrived while `sink.abort()` ran.
+        self.reject_queued_writes(&error);
+        settle(self.queued_close.take(), Err(error));
+    }
+
+    fn reject_queued_writes(&mut self, error: &StreamError) {
+        let writes = self.queue.drain(..).filter_map(|write| write.completion);
+        settle(writes, Err(error.clone()));
     }
 
     fn count_write_for_flushes(&mut self) {
@@ -299,8 +301,8 @@ where
                 _ => self.queue.push_back(write),
             },
             StreamCommand::Flush { completion } => {
-                if let StreamState::Errored(error) = self.shared.state() {
-                    let _ = completion.send(Err(error));
+                if let Some(error) = self.shared.state().error() {
+                    settle([completion], Err(error.clone()));
                     return;
                 }
                 let writing = matches!(
@@ -328,34 +330,29 @@ where
         // The controller this task holds keeps the channel open, so it never yields `None`.
         while let Poll::Ready(Some(msg)) = self.ctrl_rx.poll_next_unpin(cx) {
             match msg {
-                ControllerMsg::Error(error) => self.start_erroring(error),
+                ControllerMsg::Error(error) => self.fail(error),
                 ControllerMsg::Abort { reason, completion } => self.abort(reason, completion),
             }
         }
     }
 
     fn abort(&mut self, reason: Option<String>, completion: Completion) {
-        let already_errored = match self.shared.state() {
-            StreamState::Writable => false,
-            StreamState::Closed => {
-                let _ = completion.send(Ok(()));
-                return;
-            }
-            StreamState::Errored(_) => true,
-        };
-        // An errored stream whose sink call is still running has not finished failing: that
-        // call can still react to the signal, and this abort waits for it.
-        let sink_call_running = matches!(
+        let aborting_sink = matches!(
             self.in_flight,
             Some(InFlight {
-                operation: Operation::Start | Operation::Write { .. },
+                operation: Operation::Abort { .. },
                 ..
             })
         );
-        if already_errored && !sink_call_running && self.pending_abort.is_none() {
-            let _ = completion.send(Ok(()));
-            return;
-        }
+        let already_erroring = match self.shared.state() {
+            StreamState::Writable => false,
+            // The sink call still running can react to the signal, and this abort waits for it.
+            StreamState::Erroring(_) if !aborting_sink => true,
+            _ => {
+                let _ = completion.send(Ok(()));
+                return;
+            }
+        };
 
         self.controller.request_abort(reason.clone());
         if let Some(request) = &mut self.pending_abort {
@@ -364,10 +361,10 @@ where
         }
         self.pending_abort = Some(AbortRequest {
             reason: reason.clone(),
-            already_errored,
+            already_erroring,
             completions: vec![completion],
         });
-        self.start_erroring(StreamError::Aborted(reason));
+        self.fail(StreamError::Aborted(reason));
     }
 }
 

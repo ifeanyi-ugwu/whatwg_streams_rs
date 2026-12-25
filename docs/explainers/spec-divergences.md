@@ -65,33 +65,29 @@ fidelity would reintroduce that hang. Pinned exactly (not with a loose `is_err()
 
 ## 2. Piping: which error wins when a broken source meets a broken destination
 
-Both sides are already broken — source errored with `error1`, destination broken with `error2`. You
-do `source.pipeTo(dest)`. **Which error does the pipe reject with?** The spec's answer hinges on a
-writable-state distinction this implementation does not model:
+The source errored with `error1` and the destination fails with `error2`. **Which error does
+`source.pipeTo(dest)` reject with?** It depends on how far the destination has got:
 
-- **`errored`** — the writable has *finished* erroring; its error is locked in.
-- **`erroring`** — still *transitioning* into the error (e.g. `controller.error()` was called inside
-  `start()`, before the controller has "started"). Not done yet.
+- **`erroring`**: it has failed, and a call to its sink is still running. Aborting it rejects with its
+  own error, so the pipe reports `error2`.
+- **`errored`**: it has failed, and its sink is finished with. Aborting it does nothing, so the pipe
+  reports `error1`.
 
-|                        | dest is `erroring` (errored inside `start()`) | dest is `errored` (fully done) |
-| ---------------------- | --------------------------------------------- | ------------------------------ |
-| Spec rejects with      | `error2` (the dest's own)                     | `error1` (the source's)        |
-| This impl rejects with | `error1` — wrong                              | `error1` — correct             |
+This impl has both states and gives both answers. The difference is in when a destination whose
+`start()` calls `controller.error()` moves from one to the other:
 
-**Why the spec flips:** aborting a writable that is still `erroring` *discards* the reason passed to
-the abort and finalizes with the writable's **own** pending error (`error2`); aborting a fully
-`errored` one is a no-op, so the pipe falls back to the source error (`error1`).
+| the destination's `start()` | Spec | This impl |
+| --- | --- | --- |
+| errors, and is still running when the pipe looks | `error2` | `error2` |
+| errors and returns at once | `error2` for a pipe started in the same tick, then `error1` | `error1` |
 
-**Why this impl always gives `error1`:** the writable has only `Writable` / `Closed` / `Errored` — no
-transitional `erroring`. The pipe checks the source first, as the spec does, and aborts the
-destination with `error1`. Aborting a destination that has already failed is a no-op, so `error1`
-surfaces in **both** columns: right for `errored`, wrong for `erroring`.
+**Why:** the spec runs `start()` inside the constructor and lets it count as finished one microtask
+later. Here the stream's task runs it. A pipe that starts before the task does aborts a destination
+that has not failed yet, and one that starts after it finds the failure complete.
 
-**Why it barely matters:** reaching the wrong cell needs a writable that errors *synchronously in
-`start()`* **and** an already-errored source piped in the same tick — piping one broken stream into
-another and disputing whose error label wins. No real program does this. The fix would be modelling
-transitional `erroring` (and `closing`) writable states — not worth it for a cell nobody reaches, so
-it is left as a documented divergence.
+**Verdict:** the remaining difference needs two broken streams piped together in the tick that created
+one of them, and only the error's label changes. The first row is pinned by
+`a_pipe_reports_the_error_of_a_destination_that_is_still_failing`.
 
 ## 3. Piping: an empty source into a closed destination errors, it doesn't shrug
 

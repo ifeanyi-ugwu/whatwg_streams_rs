@@ -153,6 +153,11 @@ Writes still queued behind the in-flight one reject with the abort reason
 (`abort_rejects_queued_writes_but_in_flight_finishes`, and through a transform
 `abort_rejects_queued_write_through_transform`).
 
+A failing stream passes through the spec's *erroring* state. `ready()`, `desired_size()` and new
+writes report the error at once. Queued writes reject when the sink's running call has returned, and a
+queued close and `closed()` when `sink.abort()`, if the stream was aborted, has returned too (the
+`erroring` module of `regress25_writable.rs`).
+
 ### `writable-streams/close.any.js`
 
 Covered in `writable/close.rs`: close drains queued writes first, close on an
@@ -477,11 +482,12 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   usage — so it is not adopted. Pinned by `tee_failing_source_cancel_propagates_to_branch_cancel`.
   The source gets both reasons, as in the spec, joined into one string where the spec passes an array
   (`tee_forwards_both_reasons` in `regress_c.rs`).
-- **`piping` error precedence when a pre-*erroring* writable meets an errored source.** With both sides
-  broken, WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with
-  the writable's error; this impl rejects with the source's, because the writable has no transitional
-  `erroring` state (it matches WPT on the "→ *errored*" sibling row). Contrived: needs a writable that
-  errors synchronously in `start()` plus an already-errored source piped in the same tick.
+- **`piping` an errored source into a destination that errored in a `start()` which has returned.**
+  WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with the
+  writable's error, because `start()` counts as finished only a microtask after the constructor. Here
+  the stream's task runs `start()`, and the destination is *errored* as soon as it returns, so the pipe
+  rejects with the source's error. While `start()` is still running, the row matches WPT
+  (`a_pipe_reports_the_error_of_a_destination_that_is_still_failing` in `regress25_writable.rs`).
 - **`piping` an empty source into a closed destination rejects** (WPT fulfils that row). Piping into an
   already-closed destination is an invalid target uniformly, whatever the source — consistent with
   `pipe_to_closed_dest_cancels_source_and_rejects`, and *deterministic* (not `select!`-ordering luck).
