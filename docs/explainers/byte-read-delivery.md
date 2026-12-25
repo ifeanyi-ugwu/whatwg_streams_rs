@@ -73,8 +73,12 @@ source, and the read keeps its place while it is out:
   put that read ahead of this one.
 
 If the stream closes while a buffer is out, the read ends once the request is answered with
-`respond(0)` or dropped. `cancel()` does not wait for that: if the source holds the request outside
-`pull()`, the read ends with an empty buffer.
+`respond(0)` or dropped. `cancel()` does not wait for that, before the stream closes or after. It
+drops a pull that is still running, which gives back a buffer the pull was holding. If the source
+holds the request outside `pull()`, the read ends with an empty buffer.
+
+If the task dies, no buffer is waited for either. A read whose buffer is out then gets the error,
+or, on a stream that had closed, any bytes still queued and after them the end of the stream.
 
 ## When the source is pulled
 

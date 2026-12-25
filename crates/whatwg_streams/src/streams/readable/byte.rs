@@ -322,7 +322,7 @@ where
     /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
     /// them. With several reads in flight, bytes returned this way can arrive after later ones. If
     /// the reader cancels the stream while the source is still holding the buffer outside `pull`,
-    /// an empty buffer comes back in its place.
+    /// an empty buffer comes back in its place, whether or not the stream had already closed.
     pub async fn read_owned(&self, buf: BytesMut) -> StreamResult<(BytesMut, usize)> {
         self.0.byte_stream().read_owned(buf).await
     }
@@ -459,6 +459,12 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                 Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
                     match self.state.cancel() {
                         Some(result) => {
+                            // The stream can end while a pull is still running. Dropping the pull
+                            // gives back a buffer that it holds, and only then is one kept
+                            // elsewhere given up.
+                            self.source_call_guard = None;
+                            self.poll_source_call(cx);
+                            self.state.give_up_lent_buffers();
                             let _ = completion.send(result);
                         }
                         None => {

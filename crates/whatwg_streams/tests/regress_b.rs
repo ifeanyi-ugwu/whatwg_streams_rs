@@ -901,6 +901,54 @@ mod outstanding_request {
         (delivered, lent, request)
     }
 
+    /// Its `pull()` never ends. The request goes in `kept` if there is one, else the pull holds it.
+    struct Stuck {
+        controller: Arc<Mutex<Option<Controller>>>,
+        kept: Option<Arc<Mutex<Option<ByobRequest>>>>,
+        _alive: Arc<()>,
+    }
+
+    impl ReadableByteSource for Stuck {
+        async fn pull(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            let mut request = controller.byob_request();
+            if let Some(kept) = &self.kept {
+                *kept.lock().unwrap() = request.take();
+            }
+            pending().await
+        }
+    }
+
+    #[test]
+    fn cancel_after_close_stops_the_pull_and_ends_the_read() {
+        run(|| async {
+            // A buffer held by the pull comes back. One kept outside it is given up.
+            for (kept, expected) in [(None, &b"mine"[..]), (Some(Arc::default()), b"")] {
+                let controller: Arc<Mutex<Option<Controller>>> = Arc::default();
+                let alive = Arc::new(());
+                let stream = ReadableStream::builder_bytes(Stuck {
+                    controller: controller.clone(),
+                    kept: kept.clone(),
+                    _alive: alive.clone(),
+                })
+                .spawn(spawn);
+                let (_locked, reader) = stream.get_byob_reader().unwrap();
+                let mut read = pin!(reader.read_owned(BytesMut::from(&b"mine"[..])));
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+                let controller: Controller = controller.lock().unwrap().take().unwrap();
+                controller.close().unwrap();
+                settle().await;
+                assert!(poll!(&mut read).is_pending());
+
+                assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
+                assert_eq!(timeout(read).await, Ok((BytesMut::from(expected), 0)));
+                settle().await;
+                assert_eq!(Arc::strong_count(&alive), 1, "the source is still alive");
+            }
+        });
+    }
+
     #[test]
     fn reads_left_at_end_of_stream_are_woken() {
         run(|| async {
