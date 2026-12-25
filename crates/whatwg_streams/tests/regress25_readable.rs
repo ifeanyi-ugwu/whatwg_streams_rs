@@ -3,6 +3,7 @@
 
 mod support;
 
+use futures::{Stream, StreamExt};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -10,7 +11,8 @@ use std::sync::{
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
-    QueuingStrategy, ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamResult,
+    CountQueuingStrategy, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
+    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamResult,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -135,6 +137,86 @@ mod accepted_chunks {
                 let (accepted, delivered) = enqueue_against_close(round % 2 == 0).await;
                 assert_eq!(delivered, accepted, "round {round}");
             }
+        });
+    }
+}
+
+mod iteration {
+    use super::*;
+
+    struct Failing;
+
+    impl ReadableSource<u32> for Failing {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            controller.enqueue(1)
+        }
+
+        async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+            Err("source broke".into())
+        }
+    }
+
+    impl ReadableByteSource for Failing {
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            Err("source broke".into())
+        }
+    }
+
+    /// Drains the stream. The cap stops one that never ends.
+    async fn items<T, S>(stream: S) -> Vec<String>
+    where
+        S: Stream<Item = StreamResult<T>> + Unpin,
+        T: std::fmt::Debug,
+    {
+        let describe = |item: StreamResult<T>| match item {
+            Ok(chunk) => format!("{chunk:?}"),
+            Err(err) => err.to_string(),
+        };
+        timeout(stream.map(describe).take(10).collect()).await
+    }
+
+    #[test]
+    fn default_stream_iteration_ends_after_the_error() {
+        run(|| async {
+            // At a mark above 0 the pull would fail before the read, and discard the chunk.
+            let mut stream = ReadableStream::builder(Failing)
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            assert_eq!(items(&mut stream).await, ["1", "source broke"]);
+            assert!(timeout(stream.next()).await.is_none());
+        });
+    }
+
+    #[test]
+    fn byte_stream_iteration_ends_after_the_error() {
+        run(|| async {
+            let mut stream = ReadableStream::builder_bytes(Failing).spawn(spawn);
+            assert_eq!(items(&mut stream).await, ["source broke"]);
+            assert!(timeout(stream.next()).await.is_none());
+        });
+    }
+
+    #[test]
+    fn iteration_ends_after_the_task_died() {
+        run(|| async {
+            let mut stream = ReadableStream::from_vec(vec![1u32]).spawn(drop);
+            let dropped = StreamError::TaskDropped.to_string();
+            assert_eq!(items(&mut stream).await, [dropped]);
+        });
+    }
+
+    /// The end belongs to the iteration, and the stream stays errored for everyone else.
+    #[test]
+    fn a_reader_still_gets_the_error_after_iteration_ended() {
+        run(|| async {
+            let mut stream = ReadableStream::builder_bytes(Failing).spawn(spawn);
+            assert_eq!(items(&mut stream).await, ["source broke"]);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let err = timeout(reader.read()).await.unwrap_err();
+            assert_eq!(err.to_string(), "source broke");
         });
     }
 }

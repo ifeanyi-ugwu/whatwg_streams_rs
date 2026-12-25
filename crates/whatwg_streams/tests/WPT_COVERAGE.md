@@ -594,8 +594,14 @@ deferred until a read empties the queue, and the controller's `error()` no longe
   bucket as the writable equivalent).
 - `bad-underlying-sources.any.js` — throwing `pull`/`cancel` and enqueue/close-after-terminal
   are covered; throwing getters are §6.
-- `from.any.js`, `async-iterator.any.js` — whole-file skip: `ReadableStream.from` and the
-  async-iterator protocol have no Rust surface.
+- `from.any.js` — whole-file skip: `ReadableStream.from` has no Rust surface.
+- `async-iterator.any.js` — `ReadableStream` implements `futures::Stream`, whose `next()` is the
+  counterpart. Covered in `regress25_readable.rs`: chunks, then the error once, then the end
+  (`default_stream_iteration_ends_after_the_error`, `byte_stream_iteration_ends_after_the_error`).
+  Iterating does not lock the stream, so a reader taken meanwhile gets the chunks instead
+  (`abandoned_next_does_not_steal` in `regress_R.rs`). Skipped: overlapping `next()` calls (`next()`
+  borrows the stream mutably), `return()` and `preventCancel` (leaving a loop calls nothing, and
+  dropping the stream drops its source without `cancel()`), and the iterator's prototype.
 - `patched-global.any.js`, `garbage-collection.any.js`, `read-task-handling.window.js` —
   whole-file skip: patched globals / GC timing / browser microtask-scope.
 - top-level `queuing-strategies.any.js` — ported by `queuing_strategies/mod.rs` (Count
