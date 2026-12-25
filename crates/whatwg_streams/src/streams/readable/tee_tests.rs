@@ -1,5 +1,5 @@
 use super::*;
-use crate::streams::CountQueuingStrategy;
+use crate::common::CountQueuingStrategy;
 use std::time::Duration;
 
 #[tokio_localset_test::localset_test]

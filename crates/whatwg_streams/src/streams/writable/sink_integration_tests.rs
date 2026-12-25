@@ -1,5 +1,5 @@
 use super::*;
-use crate::streams::QueuingStrategy;
+use crate::common::QueuingStrategy;
 use futures::{SinkExt, StreamExt, stream};
 use std::sync::Mutex;
 use std::time::Duration;

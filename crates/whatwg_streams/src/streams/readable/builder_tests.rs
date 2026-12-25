@@ -1,5 +1,6 @@
+use super::super::platform::PlatformFuture;
 use super::*;
-use crate::streams::CountQueuingStrategy;
+use crate::common::CountQueuingStrategy;
 
 pub struct TestSource {
     pub data: Vec<String>,
@@ -52,7 +53,7 @@ async fn builder_prepare_allows_manual_task_spawn() {
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
-fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
+fn spawn_local_fn(fut: PlatformFuture<'static, ()>) {
     tokio::task::spawn_local(fut);
 }
 

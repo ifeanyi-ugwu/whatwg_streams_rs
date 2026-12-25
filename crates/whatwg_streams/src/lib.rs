@@ -4,8 +4,14 @@
 //!
 //! ## Features
 //!
-//! - **`send` (default)**: Multi-threaded streams using `Arc` (sources, sinks and chunks must be `Send`)
-//! - **`local`**: Single-threaded streams using `Rc` (no `Send + Sync` required)
+//! | Feature | Streams | What they hold |
+//! |---|---|---|
+//! | `send` (default) | at the root of the crate | state in an `Arc`; sources, sinks and chunks are `Send` |
+//! | `local` | in `whatwg_streams::local` | state in an `Rc`; nothing has to be `Send` |
+//!
+//! The features do not exclude each other. With both on, a program has both kinds of stream, and
+//! the documentation of `whatwg_streams::local` says which types they share. With neither on, the
+//! crate does not compile.
 //!
 //! ## Spawning
 //!
@@ -13,16 +19,16 @@
 //! choice. The function's return value is dropped: a handle that cancels its task
 //! on drop, such as `smol::Task`, has to be detached.
 //!
-//! ## Examples
+//! ## Setup
 //!
-//! ### Multi-threaded (default)
+//! For streams that can move between threads:
 //!
 //! ```toml
 //! [dependencies]
 //! whatwg_streams = "0.1.0-alpha.11"
 //! ```
 //!
-//! ### Single-threaded (WASM or LocalSet)
+//! For streams that stay on one thread, as in WebAssembly or a `LocalSet`:
 //!
 //! ```toml
 //! [dependencies]
@@ -31,45 +37,24 @@
 
 #![warn(missing_debug_implementations)]
 
-// Ensure mutual exclusion of features
-#[cfg(all(feature = "send", feature = "local"))]
-compile_error!(
-    "Features 'send' and 'local' are mutually exclusive.\n\
-     For multi-threaded: cargo build --features send\n\
-     For single-threaded: cargo build --no-default-features --features local"
-);
-
-// Ensure at least one feature is enabled
 #[cfg(not(any(feature = "send", feature = "local")))]
 compile_error!(
-    "Must enable either 'send' or 'local' feature.\n\
-     For multi-threaded (default): cargo build\n\
-     For single-threaded: cargo build --no-default-features --features local"
+    "whatwg_streams has no streams without a feature. Enable `send` (the default) for \
+     `whatwg_streams::ReadableStream`, or `local` for `whatwg_streams::local::ReadableStream`."
 );
 
-mod platform;
-mod streams;
+mod common;
+#[cfg(feature = "local")]
+pub mod local;
+#[cfg(feature = "send")]
+mod send;
 
-pub use streams::{
-    ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy,
-    byte_source_trait::ReadableByteSource,
-    error::{OtherError, StreamError},
-    readable::{
-        BackpressureMode, ByobRequest, ByteStream, DefaultStream, PipeBuilder,
-        ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
-        ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
-        StreamPipeOptions, StreamTypeMarker, TeeBuilder,
-    },
-    shared::{AbortController, AbortSignal, StreamResult},
-    transform::{
-        IdentityTransformer, TransformStream, TransformStreamBuilder,
-        TransformStreamDefaultController, Transformer,
-    },
-    writable::{
-        FromByteSlice, WritableSink, WritableStream, WritableStreamBuilder,
-        WritableStreamDefaultController, WritableStreamDefaultWriter,
-    },
+pub use common::{
+    BackpressureMode, ByteLengthQueuingStrategy, ByteStream, CountQueuingStrategy, DefaultStream,
+    FromByteSlice, QueuingStrategy,
 };
+#[cfg(feature = "send")]
+pub use send::*;
 
 // Byte streams surface `Bytes`/`BytesMut` in their public API (reads yield `Bytes`,
 // enqueue takes `impl Into<Bytes>`, `read_owned` transfers a `BytesMut`). Re-exporting
@@ -77,23 +62,64 @@ pub use streams::{
 // version-matched dependency on `bytes`.
 pub use bytes::{self, Bytes, BytesMut};
 
-#[cfg(doctest)]
+// The examples in the crate name the root types. With `local` alone there are none, and a hidden line
+// gives the name `whatwg_streams` to `whatwg_streams::local`. The README cannot hide a line, so
+// `crates/local_tests` runs its examples on the `local` types.
+
+#[cfg(all(doctest, feature = "send"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
 /// The items are at the root of the crate:
 ///
 /// ```
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// use whatwg_streams::ReadableStream;
 /// ```
 ///
-/// The module that defines them is private:
+/// The modules that define them are private:
 ///
 /// ```compile_fail,E0603
-/// use whatwg_streams::streams::readable::ReadableStream;
+/// use whatwg_streams::send::ReadableStream;
 /// ```
 #[cfg(doctest)]
 struct ModulesArePrivate;
+
+/// The streams at the root hold only chunks that are `Send`:
+///
+/// ```compile_fail,E0277
+/// # use std::rc::Rc;
+/// use whatwg_streams::ReadableStream;
+///
+/// let stream = ReadableStream::from_vec(vec![Rc::new(1)]).prepare();
+/// ```
+///
+/// Those of `local` hold any chunk:
+///
+/// ```
+/// # use std::rc::Rc;
+/// use whatwg_streams::local::ReadableStream;
+///
+/// let stream = ReadableStream::from_vec(vec![Rc::new(1)]).prepare();
+/// ```
+///
+/// They stay on one thread, whatever the chunk:
+///
+/// ```compile_fail,E0277
+/// use whatwg_streams::local::ReadableStream;
+///
+/// let (stream, _task) = ReadableStream::from_vec(vec![1]).prepare();
+/// std::thread::spawn(move || drop(stream));
+/// ```
+///
+/// ```
+/// use whatwg_streams::ReadableStream;
+///
+/// let (stream, _task) = ReadableStream::from_vec(vec![1]).prepare();
+/// std::thread::spawn(move || drop(stream));
+/// ```
+#[cfg(all(doctest, feature = "send", feature = "local"))]
+struct FlavoursDifferInSend;
 
 /// A `match` on a mode needs an arm for the modes that may be added:
 ///
@@ -124,12 +150,14 @@ struct BackpressureModeCanGrow;
 ///
 /// ```
 /// #![deny(unused_must_use)]
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// # use whatwg_streams::ReadableStream;
 /// ReadableStream::from_vec(vec![1]).spawn(drop);
 /// ```
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// # use whatwg_streams::ReadableStream;
 /// ReadableStream::from_vec(vec![1]);
 /// ```
@@ -169,8 +197,44 @@ struct BuildersMustBeUsed;
 ///
 /// impl_stream_error_from!(std::num::ParseIntError);
 /// ```
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "send"))]
 struct ErrorMacroTakesOwnTypes;
+
+/// The same holds for the form for `local`:
+///
+/// ```
+/// # use whatwg_streams::impl_stream_error_from;
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(local: ParseFailed);
+/// ```
+///
+/// ```compile_fail,E0117
+/// # use whatwg_streams::impl_stream_error_from;
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(local: std::num::ParseIntError);
+/// ```
+#[cfg(all(doctest, feature = "local"))]
+struct LocalErrorMacroTakesOwnTypes;
 
 /// Two threads can measure at the same time, so a strategy that counts does it with an atomic:
 ///

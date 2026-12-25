@@ -1,7 +1,7 @@
+use super::super::error::StreamError;
+use super::super::platform::{MaybeSend, SharedPtr};
+use super::super::shared::{StreamResult, debug_by_name};
 use super::WritableStream;
-use crate::platform::{MaybeSend, SharedPtr};
-use crate::streams::error::StreamError;
-use crate::streams::shared::{StreamResult, debug_by_name};
 use futures::future::poll_fn;
 use std::future::Future;
 
@@ -13,6 +13,7 @@ use std::future::Future;
 /// `Rc`:
 ///
 /// ```
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// # use std::rc::Rc;
 /// # use whatwg_streams::WritableStreamDefaultWriter;
 /// fn share(writer: WritableStreamDefaultWriter<u32>) {
@@ -24,6 +25,7 @@ use std::future::Future;
 /// It is not `Clone` itself:
 ///
 /// ```compile_fail,E0599
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
 /// # use std::rc::Rc;
 /// # use whatwg_streams::WritableStreamDefaultWriter;
 /// fn share(writer: WritableStreamDefaultWriter<u32>) {

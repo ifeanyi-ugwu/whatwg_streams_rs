@@ -1,7 +1,7 @@
+use super::super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture};
+use super::super::shared::debug_by_name;
 use super::{WritableSink, WritableStream};
-use crate::platform::{MaybeSend, MaybeSync};
-use crate::streams::shared::debug_by_name;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy};
+use crate::common::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -14,7 +14,7 @@ where
     Sink: WritableSink<T> + 'static,
 {
     sink: Sink,
-    strategy: crate::platform::BoxedStrategy<T>,
+    strategy: BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> T>,
 }
 
@@ -53,7 +53,7 @@ where
     /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T>
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));

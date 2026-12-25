@@ -3,7 +3,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlElement;
-use whatwg_streams::{
+use whatwg_streams::local::{
     StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
     WritableStreamDefaultWriter,
 };

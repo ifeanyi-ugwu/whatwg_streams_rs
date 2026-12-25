@@ -1,7 +1,7 @@
+use super::super::error::StreamError;
+use super::super::platform::SharedPtr;
+use super::super::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use super::Completion;
-use crate::platform::SharedPtr;
-use crate::streams::error::StreamError;
-use crate::streams::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use futures::channel::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,6 +90,7 @@ impl WritableStreamDefaultController {
     /// [`WritableSink::abort`](super::WritableSink::abort).
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::{StreamResult, WritableSink, WritableStreamDefaultController};
     /// # struct FileSink;
     /// # impl FileSink {

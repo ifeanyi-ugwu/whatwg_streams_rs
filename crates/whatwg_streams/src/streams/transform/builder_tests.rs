@@ -1,3 +1,4 @@
+use super::super::platform::PlatformFuture;
 use super::tests::*;
 use super::*;
 
@@ -65,7 +66,7 @@ async fn test_builder_prepare() {
     assert_eq!(reader.read().await.unwrap(), None);
 }
 
-fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
+fn spawn_local_fn(fut: PlatformFuture<'static, ()>) {
     tokio::task::spawn_local(fut);
 }
 

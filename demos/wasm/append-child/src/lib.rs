@@ -1,7 +1,9 @@
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlElement;
-use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
+use whatwg_streams::local::{
+    StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
+};
 
 /// Sink that appends each written chunk to a parent element as a `<div>`.
 struct AppendChildSink {

@@ -8,9 +8,8 @@ gallery — runnable live at
 [mdn.github.io/dom-examples/streams](https://mdn.github.io/dom-examples/streams/) —
 reimplemented in Rust.
 
-This gallery is its own Cargo workspace, separate from the root, because its demos build
-`whatwg_streams` with the `local` feature while the native demo uses `send`, and the two are
-mutually exclusive. Each demo is an isolated crate under `<name>/` with its own `index.html`
+This gallery is its own Cargo workspace, separate from the root, because `.cargo/config.toml` builds
+everything in it for wasm32. Each demo is an isolated crate under `<name>/` with its own `index.html`
 harness; `index.html` here is a landing page linking to all of them.
 
 All commands below run from this directory (`demos/wasm/`).
@@ -68,6 +67,6 @@ otherwise.
 
 ## Notes
 
-- The demos use the crate's `local` feature (`default-features = false, features = ["local"]`),
-  which is `Rc`-based and drops the `Send`/`Sync` bounds — the right fit for the browser's
-  single-threaded `spawn_local`.
+- The demos use the streams in `whatwg_streams::local`
+  (`default-features = false, features = ["local"]`), which are `Rc`-based and drop the
+  `Send`/`Sync` bounds — the right fit for the browser's single-threaded `spawn_local`.

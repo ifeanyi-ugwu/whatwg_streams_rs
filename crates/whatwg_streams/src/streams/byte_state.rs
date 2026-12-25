@@ -1,8 +1,8 @@
+use super::platform::SharedPtr;
 use super::{
     error::StreamError,
     shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
-use crate::platform::SharedPtr;
 use bytes::{Bytes, BytesMut};
 use futures::{future::poll_fn, task::AtomicWaker};
 use parking_lot::Mutex;

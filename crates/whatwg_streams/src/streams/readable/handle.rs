@@ -1,10 +1,10 @@
+use super::super::platform::{MaybeSend, SharedPtr};
+use super::super::shared::StreamResult;
 use super::{
     ByteStreamState, ReadableStreamDefaultController, StreamCommand, StreamError, StreamTypeMarker,
     byte::ByteStreamHandle,
     reader::{PendingRead, ReadyState, ReadyWait},
 };
-use crate::platform::{MaybeSend, SharedPtr};
-use crate::streams::shared::StreamResult;
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot},
     future::poll_fn,

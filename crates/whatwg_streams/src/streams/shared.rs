@@ -1,5 +1,5 @@
 use super::error::StreamError;
-use crate::platform::SharedPtr;
+use super::platform::SharedPtr;
 use futures::future::{Either, poll_fn, select};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -128,10 +128,10 @@ struct AbortInner {
 /// Clones share one abort state, so a signal can be observed from several
 /// places at once.
 ///
-/// [`pipe_to`]: crate::ReadableStream::pipe_to
-/// [`StreamPipeOptions::signal`]: crate::StreamPipeOptions::signal
+/// [`pipe_to`]: super::ReadableStream::pipe_to
+/// [`StreamPipeOptions::signal`]: super::StreamPipeOptions::signal
 /// [`reason()`]: AbortSignal::reason
-/// [`WritableStreamDefaultController::signal`]: crate::WritableStreamDefaultController::signal
+/// [`WritableStreamDefaultController::signal`]: super::WritableStreamDefaultController::signal
 #[derive(Clone, Default)]
 pub struct AbortSignal {
     inner: SharedPtr<AbortInner>,
@@ -179,6 +179,7 @@ impl AbortSignal {
     /// The result does not borrow the signal, and can move into a task of its own.
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// use whatwg_streams::{AbortController, StreamError};
     ///
     /// # futures::executor::block_on(async {

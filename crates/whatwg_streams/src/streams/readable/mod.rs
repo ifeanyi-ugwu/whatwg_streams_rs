@@ -14,7 +14,7 @@ pub use self::{
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},
     reader::ReadableStreamDefaultReader,
-    tee::{BackpressureMode, TeeBuilder},
+    tee::TeeBuilder,
 };
 use super::{
     byte_source_trait::ReadableByteSource, byte_state::ByteStreamState, error::StreamError,
@@ -24,8 +24,9 @@ use super::{
 use self::{
     controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
+use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, SharedPtr};
 use super::shared::{StreamResult, debug_by_name};
-use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
+use crate::common::{ByteStream, DefaultStream};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
     io::AsyncRead,
@@ -45,18 +46,10 @@ enum StreamState {
     Errored,
 }
 
-/// The kind of a stream of any chunks.
-#[derive(Debug)]
-pub struct DefaultStream;
-
-/// The kind of a stream of bytes, which can be read into buffers of the reader's.
-#[derive(Debug)]
-pub struct ByteStream;
-
 mod sealed {
     pub trait Sealed {}
-    impl Sealed for super::DefaultStream {}
-    impl Sealed for super::ByteStream {}
+    impl Sealed for crate::common::DefaultStream {}
+    impl Sealed for crate::common::ByteStream {}
 }
 
 /// The kind of a [`ReadableStream`]: [`DefaultStream`] or [`ByteStream`]. No other type can
@@ -206,6 +199,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// [`release_lock`](ReadableStreamDefaultReader::release_lock) gives the stream back:
     ///
     /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::ReadableStream;
     /// fn read_twice(stream: ReadableStream<u32>) {
     ///     let first = stream.get_reader();
@@ -217,6 +211,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// A second reader beside the first does not compile:
     ///
     /// ```compile_fail,E0382
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
     /// # use whatwg_streams::ReadableStream;
     /// fn read_twice(stream: ReadableStream<u32>) {
     ///     let first = stream.get_reader();
@@ -231,7 +226,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 impl<T: MaybeSend + 'static> ReadableStream<T> {
     pub(crate) fn new_inner<Source: ReadableSource<T>>(
         source: Source,
-        strategy: crate::platform::BoxedStrategy<T>,
+        strategy: BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
         let shared = SharedPtr::new(SharedState::new(strategy));

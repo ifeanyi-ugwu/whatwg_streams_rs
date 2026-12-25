@@ -1,5 +1,5 @@
-//! Lets one test body run under both the `send` and `local` features, and turns a hang
-//! into a failure.
+//! Lets one test body run on the root types and, in `crates/local_tests`, on the `local` ones, and turns
+//! a hang into a failure.
 
 // Each test target compiles its own copy and uses only part of it.
 #![allow(dead_code)]
@@ -32,7 +32,7 @@ where
 
 /// Spawns onto the current `LocalSet`, which [`run`] provides. Pass it to a builder, as in
 /// `.spawn(support::spawn)`.
-#[cfg(feature = "local")]
+#[cfg(not(feature = "send"))]
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + 'static,

@@ -24,7 +24,7 @@ fn test_send_feature_with_tokio_spawn() {
     support::run(reads_every_chunk);
 }
 
-#[cfg(feature = "local")]
+#[cfg(not(feature = "send"))]
 #[test]
 fn test_local_feature_with_spawn_local() {
     support::run(reads_every_chunk);

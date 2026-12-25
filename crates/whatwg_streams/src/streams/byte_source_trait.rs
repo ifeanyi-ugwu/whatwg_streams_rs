@@ -1,5 +1,5 @@
+use super::platform::MaybeSend;
 use super::{error::StreamError, readable::ReadableByteStreamController, shared::StreamResult};
-use crate::platform::MaybeSend;
 
 /// Where a byte stream's bytes come from.
 ///

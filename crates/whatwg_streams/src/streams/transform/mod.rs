@@ -1,10 +1,10 @@
-use super::super::{CountQueuingStrategy, QueuingStrategy};
+use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture, SharedPtr};
 use super::{
     error::StreamError,
     readable::{ReadableSource, ReadableStream, ReadableStreamDefaultController},
     writable::{WritableSink, WritableStream, WritableStreamDefaultController},
 };
-use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
+use crate::common::{CountQueuingStrategy, QueuingStrategy};
 use futures::{
     FutureExt,
     channel::{
@@ -80,8 +80,8 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     /// Internal builder that wires everything up but does not spawn anything.
     fn new_inner<T>(
         transformer: T,
-        writable_strategy: crate::platform::BoxedStrategy<I>,
-        readable_strategy: crate::platform::BoxedStrategy<O>,
+        writable_strategy: BoxedStrategy<I>,
+        readable_strategy: BoxedStrategy<O>,
     ) -> (
         Self,
         impl Future<Output = ()>, // readable task
@@ -1090,8 +1090,8 @@ impl<T: MaybeSend + 'static> Transformer<T, T> for IdentityTransformer<T> {
 #[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct TransformStreamBuilder<I, O, T> {
     transformer: T,
-    writable_strategy: crate::platform::BoxedStrategy<I>,
-    readable_strategy: crate::platform::BoxedStrategy<O>,
+    writable_strategy: BoxedStrategy<I>,
+    readable_strategy: BoxedStrategy<O>,
 }
 
 debug_by_name!([I, O, T] TransformStreamBuilder<I, O, T>);
@@ -1146,7 +1146,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
     /// Hands the tasks of both sides and of the transformer to `spawn_fn` as one, and returns the stream.
     pub fn spawn<F, R>(self, spawn_fn: F) -> TransformStream<I, O>
     where
-        F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
+        F: FnOnce(PlatformFuture<'static, ()>) -> R,
     {
         let (stream, rfut, wfut, tfut) = self.prepare();
         let fut = async move {
@@ -1164,9 +1164,9 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         tf: F3,
     ) -> TransformStream<I, O>
     where
-        F1: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
+        F1: FnOnce(PlatformFuture<'static, ()>) -> R1,
+        F2: FnOnce(PlatformFuture<'static, ()>) -> R2,
+        F3: FnOnce(PlatformFuture<'static, ()>) -> R3,
     {
         let (stream, rfut, wfut, tfut) = self.prepare();
         rf(Box::pin(rfut));

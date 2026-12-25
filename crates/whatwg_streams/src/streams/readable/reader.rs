@@ -1,10 +1,10 @@
+use super::super::byte_state::ByteRead;
+use super::super::platform::MaybeSend;
+use super::super::shared::{StreamResult, WakerSlot, debug_by_name};
 use super::{
     ByteStreamState, DefaultStream, ReadableStream, StreamCommand, StreamError, StreamTypeMarker,
     byte::ByteStreamHandle, controller::SharedState, handle::ReadableHandle,
 };
-use crate::platform::MaybeSend;
-use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::{StreamResult, WakerSlot, debug_by_name};
 use bytes::Bytes;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 use std::{

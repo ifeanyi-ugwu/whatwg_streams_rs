@@ -1,8 +1,8 @@
 //! The sources behind the `from_*` constructors of a `ReadableStream`.
 
+use super::super::platform::MaybeSend;
+use super::super::shared::StreamResult;
 use super::{ReadableSource, ReadableStreamDefaultController, StreamError};
-use crate::platform::MaybeSend;
-use crate::streams::shared::StreamResult;
 use futures::{
     future::poll_fn,
     stream::{Stream, StreamExt, TryStream},

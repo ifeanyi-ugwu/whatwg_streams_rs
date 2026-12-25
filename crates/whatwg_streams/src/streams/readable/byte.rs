@@ -1,11 +1,11 @@
+use super::super::byte_state::ByteRead;
+use super::super::platform::{PlatformBoxFuture, SharedPtr};
+use super::super::shared::{StreamResult, debug_by_name};
 use super::handle::ReadableHandle;
 use super::reader::PendingRead;
 use super::{
     ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
 };
-use crate::platform::{PlatformBoxFuture, SharedPtr};
-use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::{StreamResult, debug_by_name};
 use bytes::{Bytes, BytesMut};
 use futures::{
     channel::{
