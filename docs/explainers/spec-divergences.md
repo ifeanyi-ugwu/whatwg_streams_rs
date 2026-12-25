@@ -208,3 +208,30 @@ item already taken would wait for it. It would also advance the iterator ahead o
 **Verdict:** the chunks are the same, and `closed()` settles earlier. Pinned by
 `a_known_last_item_closes_the_stream_with_it` and
 `an_iterator_of_unknown_length_is_not_asked_ahead`.
+
+## 8. Default streams: a chunk for a waiting read is still measured
+
+A `read()` is waiting, and the source enqueues a chunk for it. **Does the chunk count towards the
+queue?**
+
+| | `size()` | `desired_size()` right after `enqueue()` |
+| --- | --- | --- |
+| Spec | not called | unchanged |
+| This impl | called | lower by the chunk's size, until the stream's task hands the chunk over |
+
+**Why the spec does not measure it:** `enqueue()` sees the waiting reads and gives the chunk to the
+first one on the spot, so the chunk never enters the queue.
+
+**Why this impl does:** the reads of a default stream wait inside its task, and a controller can be on
+another thread. `enqueue()` cannot tell whether a read will take the chunk. One may have been sent that
+the task has not seen yet, and one that the task has seen may have been dropped since. Counting the
+chunk until the task decides keeps `while desired_size() > Some(0) { enqueue }` from running past the
+mark. Byte streams keep their waiting reads beside the queue, behind one lock, and follow the spec.
+A default stream would need the same structure.
+
+**What it means for a source:** once the chunk has been handed over its size comes off again, and the
+source is pulled as in the spec. Until then `desired_size()` can be lower than in the spec, for example
+`Some(-1)` at a mark of 0. A `size()` with side effects sees more calls.
+
+**Verdict:** no chunk is lost, delayed or reordered, and the difference ends when the task runs. Pinned
+by `a_chunk_for_a_waiting_read_is_measured`.

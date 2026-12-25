@@ -287,6 +287,40 @@ mod sizes {
             assert_eq!(sizes, [Some(0), Some(-1), Some(-2)]);
         });
     }
+
+    /// The divergence recorded in `spec-divergences.md`: the spec does not measure this chunk.
+    #[test]
+    fn a_chunk_for_a_waiting_read_is_measured() {
+        struct Counting(Arc<AtomicUsize>);
+        impl QueuingStrategy<u32> for Counting {
+            fn size(&self, _chunk: &u32) -> usize {
+                self.0.fetch_add(1, SeqCst);
+                1
+            }
+
+            fn high_water_mark(&self) -> usize {
+                0
+            }
+        }
+        run(|| async {
+            let measured = Arc::new(AtomicUsize::new(0));
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(Counting(measured.clone()))
+                .spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let mut read = Box::pin(reader.read());
+            assert!(futures::poll!(&mut read).is_pending());
+            settle().await;
+
+            let controller = source.controller();
+            controller.enqueue(7).unwrap();
+            assert_eq!(measured.load(SeqCst), 1);
+            assert_eq!(controller.desired_size(), Some(-1));
+            assert_eq!(timeout(read).await.unwrap(), Some(7));
+            assert_eq!(controller.desired_size(), Some(0));
+        });
+    }
 }
 
 mod ready_made_sources {

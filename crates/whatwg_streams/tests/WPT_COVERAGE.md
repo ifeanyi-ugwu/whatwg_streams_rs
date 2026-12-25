@@ -120,9 +120,8 @@ collapsed closed to `None`, the same divergence fixed for byte streams.
 `desired_size` drops with each `controller.enqueue()` and goes negative past the high-water mark
 (WPT `count-queuing-strategy-integration.any.js`), pinned by
 `desired_size_drops_with_each_enqueue` and `fill_to_desired_size_terminates` in
-`regress_R.rs`. One difference remains: a chunk meant for a `read()` that is already waiting
-is measured with `size()` and counted until the stream task delivers it, where the spec hands it
-over inside `enqueue()` and never measures it. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
+`regress_R.rs`. A chunk meant for a `read()` that is already waiting is counted too, which is an
+accepted divergence, listed below. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
 reason: `QueuingStrategy::size(&T)` returns a `usize` and the queue total is wide enough to stay exact
 (`the_queue_total_does_not_wrap` in `regress25_readable.rs`), so the f64 precision drift and
 clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
@@ -507,6 +506,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   `a_known_last_item_closes_the_stream_with_it`.
 - **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
   read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
+- **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
+  counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
+  `a_chunk_for_a_waiting_read_is_measured`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
