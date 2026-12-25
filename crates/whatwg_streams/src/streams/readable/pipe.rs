@@ -298,9 +298,10 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// # Using the ends afterwards
     ///
-    /// Both ends are the caller's again once the pipe has returned or been dropped. Dropping it closes
-    /// and cancels nothing. However the pipe ends, a chunk that the destination has not accepted is
-    /// still in the source, unless the source was cancelled or has failed.
+    /// Both ends are the caller's again once the pipe has returned or been dropped. Dropping it
+    /// closes, aborts and cancels nothing, unless it had already begun to shut down: what it has asked
+    /// of an end by then still happens. However the pipe ends, a chunk that the destination has not
+    /// accepted is still in the source, unless the source was cancelled or has failed.
     ///
     /// ```
     /// # use futures::StreamExt;

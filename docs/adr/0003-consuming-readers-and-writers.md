@@ -62,7 +62,8 @@ share one through an `Arc`, or an `Rc` with the `local` feature. The last owner 
 stream. A reader is shared in the same way.
 
 **A pipe borrows both ends.** Neither can be used while the pipe runs, which is the lock that the
-standard puts on them. Both are usable once it returns or is dropped. That is what gives
+standard puts on them. Both are usable once it returns or is dropped. Dropping it closes, aborts and
+cancels nothing, unless it had already begun to shut down. Having the ends back is what gives
 `prevent_cancel`, `prevent_abort` and `prevent_close` their purpose: the end that was spared can be
 piped again or read by hand.
 
