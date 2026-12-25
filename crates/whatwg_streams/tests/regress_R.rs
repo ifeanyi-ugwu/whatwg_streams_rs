@@ -482,6 +482,7 @@ mod dead_task {
         run(|| async {
             let mut handle = None;
             let stream = ReadableStream::from_vec(Vec::<u32>::new())
+                .strategy(CountQueuingStrategy::new(1))
                 .spawn(|task| handle = Some(spawn(task)));
             let (_locked, reader) = stream.get_reader().unwrap();
             assert_eq!(timeout(reader.closed()).await, Ok(()));
@@ -786,7 +787,9 @@ mod cancelled_reads {
     #[test]
     fn an_unread_chunk_is_served_after_the_stream_closed() {
         run(|| async {
-            let stream = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+            let stream = ReadableStream::from_vec(vec![1u32])
+                .strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn);
             let (_locked, reader) = stream.get_reader().unwrap();
             let mut read = Box::pin(reader.read());
             assert!(poll!(&mut read).is_pending());
@@ -815,7 +818,9 @@ mod cancelled_reads {
     fn cancel_discards_an_unread_chunk_of_a_closed_stream() {
         run(|| async {
             for unread_first in [true, false] {
-                let stream = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+                let stream = ReadableStream::from_vec(vec![1u32])
+                    .strategy(CountQueuingStrategy::new(1))
+                    .spawn(spawn);
                 let (_locked, reader) = stream.get_reader().unwrap();
                 let mut read = Some(Box::pin(reader.read()));
                 assert!(poll!(read.as_mut().unwrap()).is_pending());

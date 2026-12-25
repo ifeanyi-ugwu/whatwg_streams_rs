@@ -17,9 +17,10 @@ pub trait ReadableByteSource: MaybeSend + 'static {
 
     /// Produce bytes into the stream.
     ///
-    /// Called while a read is waiting, or while the queue is below the high-water mark. A call that
-    /// produces nothing is not repeated until there is another read or an enqueue, so a source that
-    /// has nothing yet should either wait here or enqueue later through a clone of the controller.
+    /// Called while a read or a `ready()` is waiting, or while the queue is below the high-water
+    /// mark. A call that produces nothing is not repeated until another of these starts to wait or
+    /// something is enqueued, so a source that has nothing yet should either wait here or enqueue
+    /// later through a clone of the controller.
     ///
     /// Optional (spec: a source with no `pull` gets a no-op pull algorithm) — implement it for the
     /// usual pull-driven source; omit it for one that enqueues everything in `start()` or pushes

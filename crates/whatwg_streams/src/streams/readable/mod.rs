@@ -132,6 +132,23 @@ enum StreamCommand<T> {
     Unread { chunk: T },
 }
 
+/// What a handle that is polled directly, not through a reader, has under way.
+struct PollRead<T> {
+    /// The read that `poll_next`, or a byte stream's `poll_read`, has in flight.
+    in_flight: Option<PendingRead<T>>,
+    /// `poll_next` has returned the stream's error, and returns `None` from then on.
+    iteration_failed: bool,
+}
+
+impl<T> Default for PollRead<T> {
+    fn default() -> Self {
+        Self {
+            in_flight: None,
+            iteration_failed: false,
+        }
+    }
+}
+
 // ----------- Main ReadableStream with Typestate -----------
 pub struct ReadableStream<T: MaybeSend + 'static, Source, StreamType, LockState = Unlocked>
 where
@@ -147,9 +164,8 @@ where
     pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
     /// Set for byte streams only.
     byte_state: Option<ByteStreamHandle<T>>,
-    /// The read that `poll_next`, or a byte stream's `poll_read`, has in flight. Behind a lock
-    /// because `get_reader(&self)` abandons it.
-    poll_read_rx: Option<Mutex<Option<PendingRead<T>>>>,
+    /// Behind a lock because `get_reader(&self)` abandons the read in flight.
+    poll_read_rx: Option<Mutex<PollRead<T>>>,
     #[allow(clippy::type_complexity)]
     _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
 }
@@ -187,9 +203,9 @@ where
     /// Gives up the read a dropped `next()` left behind, which would otherwise take the first chunk
     /// from a new reader.
     fn abandon_poll_read(&self) {
-        if let Some(read) = &self.poll_read_rx {
+        if let Some(poll_read) = &self.poll_read_rx {
             // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
-            let abandoned = read.lock().take();
+            let abandoned = poll_read.lock().in_flight.take();
             drop(abandoned);
         }
     }
@@ -211,7 +227,6 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         strategy: crate::platform::BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let (ctrl_tx, ctrl_rx) = unbounded();
         let queue_total_size = SharedPtr::new(AtomicUsize::new(0));
         let closed = SharedPtr::new(AtomicBool::new(false));
         let errored = SharedPtr::new(AtomicBool::new(false));
@@ -223,13 +238,12 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         let shared = SharedPtr::new(SharedState::new(
             strategy,
             SharedPtr::clone(&high_water_mark),
-            SharedPtr::clone(&queue_total_size),
             SharedPtr::clone(&closed),
             SharedPtr::clone(&errored),
             SharedPtr::clone(&stored_error),
         ));
-        let controller = ReadableStreamDefaultController::new(ctrl_tx, shared);
-        let task = ReadableStreamTask::new(source, command_rx, ctrl_rx, controller.clone());
+        let controller = ReadableStreamDefaultController::new(shared);
+        let task = ReadableStreamTask::new(source, command_rx, controller.clone());
 
         let stream = Self {
             command_tx,
@@ -306,6 +320,9 @@ where
 }
 
 // ----------- Stream Trait Implementation  -----------
+/// Iterates over the chunks. An error is the last item: `next()` returns it once and then `None`.
+///
+/// The stream itself stays errored, and the reads of a reader taken afterwards return the error.
 impl<T: MaybeSend + 'static, Source, StreamType, LockState> Stream
     for ReadableStream<T, Source, StreamType, LockState>
 where
@@ -317,16 +334,22 @@ where
         // Safe: ReadableStream is Unpin (all fields are Unpin), so we can get &mut Self
         let this = self.get_mut();
 
-        let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
+        let poll_read = this.poll_read_rx.get_or_insert_default().get_mut();
+        if poll_read.iteration_failed {
+            return Poll::Ready(None);
+        }
+        let in_flight = &mut poll_read.in_flight;
         let read = match in_flight {
-            Some(read) => read,
-            None => match PendingRead::begin(&this.command_tx, this.byte_state.as_ref()) {
-                Ok(read) => in_flight.insert(read),
-                Err(err) => return Poll::Ready(Some(Err(err))),
-            },
+            Some(read) => Ok(read),
+            None => PendingRead::begin(&this.command_tx, this.byte_state.as_ref())
+                .map(|read| in_flight.insert(read)),
         };
-        let result = ready!(Pin::new(read).poll(cx));
+        let result = match read {
+            Ok(read) => ready!(Pin::new(read).poll(cx)),
+            Err(err) => Err(err),
+        };
         *in_flight = None;
+        poll_read.iteration_failed = result.is_err();
         Poll::Ready(result.transpose())
     }
 }
@@ -346,7 +369,11 @@ where
         let this = self.get_mut();
         // The read outlives a caller that gives up, as `poll_next`'s does. Whichever of the two is
         // called next on this handle carries on with it.
-        let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
+        let in_flight = &mut this
+            .poll_read_rx
+            .get_or_insert_default()
+            .get_mut()
+            .in_flight;
         let read = match in_flight {
             Some(read) => read,
             None => in_flight.insert(PendingRead::begin(
@@ -376,9 +403,13 @@ where
         &mut self,
         controller: &mut ReadableStreamDefaultController<T>,
     ) -> StreamResult<()> {
-        if let Some(item) = self.iter.next() {
-            controller.enqueue(item)?;
-        } else {
+        let Some(item) = self.iter.next() else {
+            return controller.close();
+        };
+        controller.enqueue(item)?;
+        // Closing now, if the iterator can tell, spares the reader another read to find the end.
+        // Calling `next()` to find out could block, with this item still undelivered.
+        if self.iter.size_hint().1 == Some(0) {
             controller.close()?;
         }
         Ok(())

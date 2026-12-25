@@ -120,11 +120,11 @@ collapsed closed to `None`, the same divergence fixed for byte streams.
 `desired_size` drops with each `controller.enqueue()` and goes negative past the high-water mark
 (WPT `count-queuing-strategy-integration.any.js`), pinned by
 `desired_size_drops_with_each_enqueue` and `fill_to_desired_size_terminates` in
-`regress_R.rs`. One difference remains: a chunk meant for a `read()` that is already waiting
-is measured with `size()` and counted until the stream task delivers it, where the spec hands it
-over inside `enqueue()` and never measures it. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
-reason: the queue total is a `usize` and `QueuingStrategy::size(&T) -> usize`, so the f64
-precision drift and clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
+`regress_R.rs`. A chunk meant for a `read()` that is already waiting is counted too, which is an
+accepted divergence, listed below. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
+reason: `QueuingStrategy::size(&T)` returns a `usize` and the queue total is wide enough to stay exact
+(`the_queue_total_does_not_wrap` in `regress25_readable.rs`), so the f64 precision drift and
+clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
 constructor-ordering (§6); `read-task-handling` / `templated` are microtask-scheduling and
 harness meta with no binding.
 
@@ -501,14 +501,26 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
 - **`piping` with `preventClose` rejects when a write fails after the source has closed.** The spec
   fulfils. Pinned by `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+- **`from_vec` and `from_iterator` close the stream along with the last item** when the iterator's
+  `size_hint()` shows that none are left. `ReadableStream.from` closes on the pull after it. Pinned by
+  `a_known_last_item_closes_the_stream_with_it`.
 - **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
   read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
+- **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
+  counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
+  `a_chunk_for_a_waiting_read_is_measured`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
 from. The same goes for an out-of-band `close` or `error`. Pinned by
 `push_model_default_reader_is_served` and `push_model_default_reader_gets_eof_on_out_of_band_close`.
 See `docs/explainers/byte-read-delivery.md`.
+
+**`reader.ready()`.** The spec has no such method on a reader. A waiting `ready()` counts as demand, as a
+waiting read does, so it resolves at a high-water mark of 0. It asks an idle source once, and a dropped
+or resolved one asks for nothing more (`it_resolves_on_every_ready_made_source`,
+`it_asks_an_idle_source_once` and `once_resolved_it_asks_for_nothing_more` in
+`regress25_readable.rs`).
 
 **Byte stream pull gate.** `CallPullIfNeeded` is edge-triggered in both controllers: a pull that
 produces nothing is not repeated until a read or an enqueue asks again. A waiting read counts as demand
@@ -593,8 +605,21 @@ deferred until a read empties the queue, and the controller's `error()` no longe
   bucket as the writable equivalent).
 - `bad-underlying-sources.any.js` — throwing `pull`/`cancel` and enqueue/close-after-terminal
   are covered; throwing getters are §6.
-- `from.any.js`, `async-iterator.any.js` — whole-file skip: `ReadableStream.from` and the
-  async-iterator protocol have no Rust surface.
+- `from.any.js` — `from_vec`, `from_iterator`, `from_stream` and `try_from_stream` are the
+  counterparts. Covered: the high-water mark is 0, so an item is taken per read and none before
+  (`from_iterator_takes_an_item_per_read` and its siblings in `regress25_readable.rs`), the end of the
+  items closes the stream, and an `Err` from `try_from_stream`'s items errors it
+  (`try_from_stream_closes_when_the_stream_ends`, `try_from_stream_errors_stream` in `regress_E.rs`).
+  An iterator that knows it has run out closes the stream along with its last item, which is an
+  accepted divergence, listed above. Skipped: the choice between iterator protocols and malformed iterators (trait bounds), and
+  `return()` on cancel (a Rust iterator has no such method and is dropped).
+- `async-iterator.any.js` — `ReadableStream` implements `futures::Stream`, whose `next()` is the
+  counterpart. Covered in `regress25_readable.rs`: chunks, then the error once, then the end
+  (`default_stream_iteration_ends_after_the_error`, `byte_stream_iteration_ends_after_the_error`).
+  Iterating does not lock the stream, so a reader taken meanwhile gets the chunks instead
+  (`abandoned_next_does_not_steal` in `regress_R.rs`). Skipped: overlapping `next()` calls (`next()`
+  borrows the stream mutably), `return()` and `preventCancel` (leaving a loop calls nothing, and
+  dropping the stream drops its source without `cancel()`), and the iterator's prototype.
 - `patched-global.any.js`, `garbage-collection.any.js`, `read-task-handling.window.js` —
   whole-file skip: patched globals / GC timing / browser microtask-scope.
 - top-level `queuing-strategies.any.js` — ported by `queuing_strategies/mod.rs` (Count

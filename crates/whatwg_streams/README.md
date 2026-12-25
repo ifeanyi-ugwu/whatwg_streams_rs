@@ -127,6 +127,9 @@ async fn main() {
 `from_stream` passes every item through as a chunk. For a stream of `Result`s,
 [`try_from_stream`](#errors) errors the stream on the first `Err`.
 
+Items are taken one at a time, as they are read. To take some ahead of the
+reads, set a [strategy](#queuing-strategies) with a high-water mark above 0.
+
 For other producers, implement `ReadableSource`: `pull` runs when the stream
 wants data and calls `enqueue` or `close` on the controller.
 
@@ -364,7 +367,7 @@ A `ReadableByteSource` produces bytes, and a BYOB reader reads them into a buffe
 you own. With a non-empty buffer, an `n` of `0` from `read` is the end of the
 stream.
 
-The source is pulled only while a read is waiting. To read ahead, give the
+The source is pulled only while a read or a `ready()` is waiting. To read ahead, give the
 builder a strategy: its high-water mark is a number of queued bytes.
 
 ```rust

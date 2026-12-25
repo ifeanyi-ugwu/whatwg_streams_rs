@@ -45,7 +45,6 @@ async fn unless_cancelled(
 // ----------- Stream Task Implementation -----------
 pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     command_rx: UnboundedReceiver<StreamCommand<T>>,
-    ctrl_rx: UnboundedReceiver<ControllerMsg<T>>,
     controller: ReadableStreamDefaultController<T>,
     shared: SharedPtr<SharedState<T>>,
 
@@ -66,7 +65,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
 
     /// Edge-triggered pull request, mirroring the spec's
     /// ReadableStreamDefaultControllerCallPullIfNeeded. Armed at each spec call site (after start,
-    /// after an enqueue, after a read's pull steps) and consumed when the gate services it. Without
+    /// after an enqueue, after a read's pull steps), and when a ready() starts to wait, and consumed when the gate services it. Without
     /// this, a level-triggered `desired_size > 0` gate re-pulls forever on a source whose pull()
     /// enqueues nothing (busy loop). Starts armed for the post-start pull.
     needs_pull: bool,
@@ -88,7 +87,6 @@ where
     pub(super) fn new(
         mut source: Source,
         command_rx: UnboundedReceiver<StreamCommand<T>>,
-        ctrl_rx: UnboundedReceiver<ControllerMsg<T>>,
         controller: ReadableStreamDefaultController<T>,
     ) -> Self {
         let (guard, cancelled) = oneshot::channel();
@@ -99,7 +97,6 @@ where
         });
         Self {
             command_rx,
-            ctrl_rx,
             shared: controller.shared.clone(),
             controller,
             state: StreamState::Readable,
@@ -172,15 +169,13 @@ where
     }
 
     fn apply_controller_msgs(&mut self, cx: &mut Context<'_>) {
-        while let Poll::Ready(Some(msg)) = self.ctrl_rx.poll_next_unpin(cx) {
+        while let Some(msg) = self.shared.next_message(cx) {
             match msg {
                 ControllerMsg::Enqueue { chunk, size } => {
-                    // No chunk may enter the queue once the stream is closing (pending_end),
-                    // closed, or errored. The controller's enqueue() rejects this synchronously in
-                    // the usual single-task case; this also drops a stray enqueue from a cross-task
-                    // enqueue/close race (the controller is Clone and Send, so that race is real in
-                    // Rust even though it cannot happen in single-threaded JS).
-                    if self.pending_end.is_some() || self.state != StreamState::Readable {
+                    // A cancel() or an error ended the stream after enqueue() had accepted the
+                    // chunk, and discarded the queue. A close() cannot have come first, because
+                    // enqueue() refuses a chunk from then on.
+                    if self.state != StreamState::Readable {
                         self.shared.uncount(size);
                         continue;
                     }
@@ -201,6 +196,7 @@ where
                 ControllerMsg::ReportEnd(report) => {
                     let _ = report.send(self.ended());
                 }
+                ControllerMsg::ReadyWaiting => self.needs_pull = true,
             }
         }
     }
@@ -211,6 +207,8 @@ where
                 Poll::Ready(Some(StreamCommand::Read { completion })) => self.read(completion),
                 Poll::Ready(Some(StreamCommand::Unread { chunk })) => self.unread(chunk),
                 Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
+                    // An error() or close() made since they were last applied came before this.
+                    self.apply_controller_msgs(cx);
                     self.cancel(CancelRequest { reason, completion });
                 }
                 Poll::Ready(None) => self.handles_dropped = true,
@@ -291,7 +289,8 @@ where
             return;
         }
         if let Some(chunk) = self.offer_to_waiting_read(chunk) {
-            let size = self.shared.count(&chunk);
+            let size = self.shared.measure(&chunk);
+            self.shared.count(size);
             self.queue.push_front(QueuedChunk { chunk, size });
             self.queue_changed();
         }
@@ -423,7 +422,10 @@ where
         }
         self.needs_pull = false;
         self.pending_reads.retain(|read| !read.is_canceled());
-        if self.shared.desired_size().unwrap_or(0) <= 0 && self.pending_reads.is_empty() {
+        let has_room = self.shared.desired_size().unwrap_or(0) > 0;
+        let is_awaited = !self.pending_reads.is_empty()
+            || (self.queue.is_empty() && self.shared.is_ready_awaited());
+        if !has_room && !is_awaited {
             return false;
         }
         let Some(mut source) = self.source.take() else {

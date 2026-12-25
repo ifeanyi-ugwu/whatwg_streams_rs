@@ -304,7 +304,9 @@ mod pipe {
     fn closed_source_reaches_hwm_zero_dest() {
         run(|| async {
             let log = Log::default();
-            let source = ReadableStream::from_vec(Vec::<u32>::new()).spawn(spawn);
+            let source = ReadableStream::from_vec(Vec::<u32>::new())
+                .strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn);
             let dest = WritableStream::builder(GatedSink::new(&log, 0))
                 .strategy(CountQueuingStrategy::new(0))
                 .spawn(spawn);
