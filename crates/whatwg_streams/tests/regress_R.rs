@@ -60,7 +60,7 @@ impl ReadableSource<u32> for Push {
         Ok(())
     }
 
-    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
         self.cancels.fetch_add(1, SeqCst);
         Ok(())
     }
@@ -369,7 +369,7 @@ mod cancel {
             Err("pull failed".into())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             self.cancels.fetch_add(1, SeqCst);
             Ok(())
         }
@@ -542,7 +542,7 @@ mod dropped_handles {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             yield_now().await;
             self.observed.cancels.fetch_add(1, SeqCst);
             Ok(())

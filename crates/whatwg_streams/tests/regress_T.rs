@@ -50,8 +50,11 @@ impl Transformer<u32, u32> for Identity {
         controller.enqueue(chunk)
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-        self.cancelled_with.lock().unwrap().push(reason);
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.cancelled_with
+            .lock()
+            .unwrap()
+            .push(reason.map(|reason| reason.to_string()));
         Ok(())
     }
 }
@@ -350,13 +353,12 @@ mod parked_write {
             let parked = writer.write(1);
             settle().await;
 
-            let reason = Some("stop".to_string());
-            assert_eq!(timeout(writer.abort(reason.clone())).await, Ok(()));
-            let aborted = StreamError::Aborted(reason.clone());
-            assert_eq!(timeout(parked).await, Err(aborted.clone()));
+            let reason = StreamError::from("stop");
+            assert_eq!(timeout(writer.abort(Some(reason.clone()))).await, Ok(()));
+            assert_eq!(timeout(parked).await, Err(reason.clone()));
             assert_eq!(transformer.transformed(), 0, "transform() ran after abort");
-            assert_eq!(transformer.cancelled_with(), [reason]);
-            assert_eq!(timeout(reader.read()).await, Err(aborted));
+            assert_eq!(transformer.cancelled_with(), [Some("stop".to_string())]);
+            assert_eq!(timeout(reader.read()).await, Err(reason));
         });
     }
 
@@ -373,7 +375,10 @@ mod parked_write {
             settle().await;
 
             let reason = Some("enough".to_string());
-            assert_eq!(timeout(reader.cancel(reason.clone())).await, Ok(()));
+            assert_eq!(
+                timeout(reader.cancel(reason.clone().map(Into::into))).await,
+                Ok(())
+            );
             let expected = "enough";
             assert_eq!(message(timeout(parked).await), expected);
             assert_eq!(message(timeout(writer.closed()).await), expected);
@@ -425,10 +430,10 @@ mod dropped_side {
     use super::*;
 
     fn assert_dropped_writable(result: StreamResult<Option<u32>>) {
-        let error = result.expect_err("a dropped writable is not a clean end");
-        assert!(
-            error.to_string().contains("without being closed"),
-            "unexpected error: {error}"
+        assert_eq!(
+            result,
+            Err(StreamError::WritableDropped),
+            "a dropped writable is not a clean end"
         );
     }
 
@@ -554,7 +559,7 @@ mod dropped_side {
                 Ok(())
             }
 
-            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
                 self.inner.cancel(reason).await
             }
         }
@@ -574,7 +579,7 @@ mod dropped_side {
 
             let reason = Some("stop".to_string());
             let (aborted, ()) = timeout(async {
-                futures::join!(writer.abort(reason.clone()), async {
+                futures::join!(writer.abort(reason.clone().map(Into::into)), async {
                     settle().await;
                     drop(readable);
                     settle().await;
@@ -708,7 +713,7 @@ mod cancel_during_a_call {
             Err("bad trailer".into())
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
             self.inner.cancel(reason).await
         }
     }
@@ -732,7 +737,7 @@ mod cancel_during_a_call {
 
             let reason = Some("enough".to_string());
             let (cancelled, ()) = timeout(async {
-                futures::join!(reader.cancel(reason.clone()), async {
+                futures::join!(reader.cancel(reason.clone().map(Into::into)), async {
                     settle().await;
                     gate.notify_one();
                 })
@@ -838,7 +843,7 @@ mod cancel_during_a_call {
             self.inner.transform(chunk, controller).await
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
             self.inner.cancel(reason).await
         }
     }
@@ -860,7 +865,7 @@ mod cancel_during_a_call {
                 let (_locked, writer) = writable.get_writer().unwrap();
                 let reason = Some("stop".to_string());
                 let (cancelled, ()) = timeout(async {
-                    futures::join!(reader.cancel(reason.clone()), async {
+                    futures::join!(reader.cancel(reason.clone().map(Into::into)), async {
                         settle().await;
                         gate.notify_one();
                     })
@@ -892,7 +897,7 @@ mod cancel_during_a_call {
                 settle().await;
                 let reason = Some("stop".to_string());
                 let (aborted, ()) = timeout(async {
-                    futures::join!(writer.abort(reason.clone()), async {
+                    futures::join!(writer.abort(reason.clone().map(Into::into)), async {
                         settle().await;
                         gate.notify_one();
                     })
@@ -951,7 +956,7 @@ mod task_end {
                 Ok(())
             }
 
-            async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
                 panic!("transformer panicked in cancel()");
             }
         }

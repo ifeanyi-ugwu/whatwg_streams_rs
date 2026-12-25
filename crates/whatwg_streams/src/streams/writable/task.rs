@@ -39,7 +39,7 @@ enum Operation {
 
 /// An `abort()` waiting for the running sink call to finish.
 struct AbortRequest {
-    reason: Option<String>,
+    reason: Option<StreamError>,
     /// The stream was already failing, so `sink.abort()` is skipped and the caller gets that
     /// earlier error.
     already_erroring: bool,
@@ -374,7 +374,7 @@ where
         }
     }
 
-    fn abort(&mut self, reason: Option<String>, completion: Completion) {
+    fn abort(&mut self, reason: Option<StreamError>, completion: Completion) {
         let aborting_sink = matches!(
             self.in_flight,
             Some(InFlight {
@@ -406,7 +406,7 @@ where
             already_erroring,
             completions: vec![completion],
         });
-        self.fail(StreamError::Aborted(reason));
+        self.fail(reason.unwrap_or(StreamError::Aborted));
     }
 }
 

@@ -111,9 +111,12 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
 
     /// Called when the consumer cancels the stream. A `start` or `pull` still in flight is dropped
     /// first, at whatever `.await` it had reached.
+    ///
+    /// A pipe whose destination failed cancels with the destination's error, which
+    /// [`StreamError::downcast_ref`] returns with its own type.
     fn cancel(
         &mut self,
-        #[allow(unused)] reason: Option<String>,
+        #[allow(unused)] reason: Option<StreamError>,
     ) -> impl Future<Output = StreamResult<()>> + MaybeSend {
         async { Ok(()) }
     }
@@ -125,7 +128,7 @@ enum StreamCommand<T> {
         completion: oneshot::Sender<StreamResult<Option<T>>>,
     },
     Cancel {
-        reason: Option<String>,
+        reason: Option<StreamError>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
     /// A chunk whose read was dropped after the chunk had reached it.
@@ -180,7 +183,7 @@ impl<T: MaybeSend + 'static, Source, S> ReadableStream<T, Source, S, Unlocked>
 where
     S: StreamTypeMarker,
 {
-    pub async fn cancel(&self, reason: Option<String>) -> StreamResult<()> {
+    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         // Per WHATWG Streams spec §3.3.3 step 1.
         if self.locked.load(Ordering::Acquire) {
             return Err(StreamError::from("Cannot cancel a locked ReadableStream"));

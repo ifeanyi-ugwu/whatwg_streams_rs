@@ -8,7 +8,9 @@
 //!
 //! Run with: `cargo run --example writable_sink`
 
-use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
+use whatwg_streams::{
+    StreamError, StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
+};
 
 /// Collects each written line, and on close reports what it gathered.
 struct LogSink {
@@ -35,11 +37,8 @@ impl WritableSink<String> for LogSink {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        println!(
-            "sink aborted: {}",
-            reason.unwrap_or_else(|| "<no reason>".into())
-        );
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        println!("sink aborted: {}", reason.unwrap_or(StreamError::Aborted));
         Ok(())
     }
 }

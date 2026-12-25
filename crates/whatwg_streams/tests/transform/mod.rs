@@ -1,8 +1,8 @@
 // WPT: streams/transform-streams/
 
 use whatwg_streams::{
-    CountQueuingStrategy, StreamResult, TransformStream, TransformStreamDefaultController,
-    Transformer,
+    CountQueuingStrategy, StreamError, StreamResult, TransformStream,
+    TransformStreamDefaultController, Transformer,
 };
 
 struct DoubleT;
@@ -550,8 +550,8 @@ async fn cancel_readable_calls_transformer_cancel() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            *self.cancel_reason.lock().unwrap() = reason;
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            *self.cancel_reason.lock().unwrap() = reason.map(|reason| reason.to_string());
             Ok(())
         }
     }
@@ -595,7 +595,7 @@ async fn abort_writable_calls_transformer_cancel() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_called.lock().unwrap() = true;
             Ok(())
         }
@@ -633,7 +633,7 @@ async fn cancel_that_throws_rejects_readable_cancel() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err("cancel failed".into())
         }
     }
@@ -666,7 +666,7 @@ async fn abort_that_throws_rejects_writable_abort() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err("cancel failed".into())
         }
     }
@@ -700,7 +700,7 @@ async fn close_rejects_when_parallel_cancel_throws() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err("cancel threw".into())
         }
     }
@@ -756,7 +756,7 @@ async fn cancel_calling_controller_error_rejects_cancel_and_parallel_close() {
         ) -> StreamResult<()> {
             controller.enqueue(chunk)
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             // Signal failure by erroring the controller, not by returning Err.
             if let Some(c) = self.ctrl.lock().unwrap().clone() {
                 c.error("thrown".into())?;
@@ -818,7 +818,7 @@ async fn abort_calling_controller_error_rejects_abort_and_later_cancel() {
         ) -> StreamResult<()> {
             controller.enqueue(chunk)
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             if let Some(c) = self.ctrl.lock().unwrap().clone() {
                 c.error("thrown".into())?;
             }
@@ -876,7 +876,7 @@ async fn concurrent_cancel_and_close_call_cancel_at_most_once() {
             controller.enqueue(chunk)
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.calls.lock().unwrap() += 1;
             Ok(())
         }
@@ -936,7 +936,7 @@ async fn close_flush_wins_over_parallel_cancel() {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_called.lock().unwrap() = true;
             Ok(())
         }

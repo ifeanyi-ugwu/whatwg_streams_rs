@@ -18,7 +18,7 @@ enum End {
     SourceErrored(StreamError),
     DestinationClosed,
     DestinationErrored(StreamError),
-    Signalled(Option<String>),
+    Signalled(Option<StreamError>),
 }
 
 impl End {
@@ -168,24 +168,23 @@ where
             }
             End::SourceErrored(err) => {
                 let _ = writes_settled.await;
-                abort_destination(Some(err.to_string())).await?;
+                abort_destination(Some(err.clone())).await?;
                 Err(err)
             }
             End::DestinationClosed => {
-                let reason = "cannot pipe to a closed writable stream";
-                let cancel = cancel_source(Some(reason.to_string()));
+                let cancel = cancel_source(Some(StreamError::Closed));
                 join(cancel, writes_settled).await.0?;
-                Err(reason.into())
+                Err(StreamError::Closed)
             }
             End::DestinationErrored(err) => {
-                let cancel = cancel_source(Some(err.to_string()));
+                let cancel = cancel_source(Some(err.clone()));
                 join(cancel, writes_settled).await.0?;
                 Err(err)
             }
             End::Signalled(reason) => {
                 // The signal acts only on an end that is still open. One that failed first, even
                 // while the request was on its way to it, has nothing to add to the result.
-                let aborted_with = StreamError::Aborted(reason.clone());
+                let aborted_with = reason.clone().unwrap_or(StreamError::Aborted);
                 let abort = async {
                     if let Some(Err(_)) = writer.closing().now_or_never() {
                         // The pipe still waits for its writes, and one of them may end only on the
@@ -218,9 +217,10 @@ where
 
     /// Moves every chunk into `destination`, then closes it.
     ///
-    /// If the source fails, the destination is aborted. If the destination fails, or someone else
-    /// starts to close it, the source is cancelled. Either way the pipe returns the error.
-    /// [`StreamPipeOptions`] can turn off each of these effects on the other end.
+    /// If the source fails, the destination is aborted with the source's error. If the destination
+    /// fails, or someone else starts to close it, the source is cancelled with that error, which is
+    /// [`StreamError::Closed`] for a destination that is closing or closed. Either way the pipe
+    /// returns the error. [`StreamPipeOptions`] can turn off each of these effects on the other end.
     ///
     /// The pipe returns only when the destination has settled every chunk it was given. With
     /// `prevent_close`, a chunk that could not be written is still reported as an error.
@@ -334,9 +334,9 @@ pub struct StreamPipeOptions {
     pub prevent_abort: bool,
     pub prevent_cancel: bool,
     /// Stops the pipe: the source is cancelled and the destination aborted, both with the signal's
-    /// reason, and chunks still queued in the destination are rejected. The pipe then returns
-    /// [`StreamError::Aborted`], even if an end has failed by the time it sees the signal, or the
-    /// error of a `cancel()` or `abort()` that failed. Ignored once the pipe has begun to shut down
-    /// because one of its ends closed or failed.
+    /// reason, and chunks still queued in the destination are rejected. The pipe then returns that
+    /// reason, or [`StreamError::Aborted`] if there is none, even if an end has failed by the time it
+    /// sees the signal. If the `cancel()` or `abort()` fails, it returns that error instead. Ignored
+    /// once the pipe has begun to shut down because one of its ends closed or failed.
     pub signal: Option<AbortSignal>,
 }

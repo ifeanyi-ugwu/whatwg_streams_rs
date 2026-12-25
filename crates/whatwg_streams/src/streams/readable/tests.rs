@@ -80,7 +80,7 @@ async fn cancels_stream_and_stops_reading() {
     assert_eq!(reader.read().await.unwrap(), Some(1));
 
     reader
-        .cancel(Some("test cancellation".to_string()))
+        .cancel(Some("test cancellation".into()))
         .await
         .unwrap();
 

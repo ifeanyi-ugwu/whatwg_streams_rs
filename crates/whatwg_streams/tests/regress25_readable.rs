@@ -51,7 +51,7 @@ impl ReadableSource<u32> for Push {
         Ok(())
     }
 
-    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
         self.cancels.fetch_add(1, SeqCst);
         Ok(())
     }

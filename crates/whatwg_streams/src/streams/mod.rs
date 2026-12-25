@@ -9,7 +9,7 @@ pub mod transform;
 pub mod writable;
 
 pub use byte_source_trait::ReadableByteSource;
-pub use error::StreamError;
+pub use error::{OtherError, StreamError};
 pub use readable::{
     AsyncStreamSource, BackpressureMode, ByobRequest, ByteStream, DefaultStream, IteratorSource,
     PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,

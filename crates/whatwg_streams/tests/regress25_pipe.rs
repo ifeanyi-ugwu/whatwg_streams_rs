@@ -19,7 +19,7 @@ use whatwg_streams::{
     AbortController, AbortSignal, BackpressureMode, ByteStream, CountQueuingStrategy,
     DefaultStream, Locked, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
     ReadableSource, ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader,
-    StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, WritableSink, WritableStream,
+    StreamPipeOptions, StreamResult, StreamTypeMarker, WritableSink, WritableStream,
     WritableStreamDefaultController, streams::readable::TeeSource,
 };
 
@@ -477,8 +477,9 @@ fn with_signal(controller: &AbortController) -> Option<StreamPipeOptions> {
     })
 }
 
-fn stopped() -> StreamResult<()> {
-    Err(StreamError::Aborted(Some("stop".into())))
+/// What a pipe returns once this controller has stopped it.
+fn stopped(controller: &AbortController) -> StreamResult<()> {
+    Err(controller.signal().reason().expect("aborted with a reason"))
 }
 
 #[test]
@@ -490,7 +491,7 @@ fn a_fired_signal_outranks_a_source_that_has_failed() {
         settle().await;
         let dest = WritableStream::builder(Accepting).spawn(spawn);
         let pipe = source.pipe_to(&dest, with_signal(&controller));
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
 
         let source = ReadableStream::builder_bytes(FailsOnSignal(controller.signal())).spawn(spawn);
         let (_locked, reader) = source.get_reader().unwrap();
@@ -500,7 +501,7 @@ fn a_fired_signal_outranks_a_source_that_has_failed() {
         let pipe = reader
             .release_lock()
             .pipe_to(&dest, with_signal(&controller));
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
     });
 }
 
@@ -516,7 +517,7 @@ fn a_fired_signal_outranks_a_source_that_fails_on_it() {
         };
         let pipe = source.pipe_to(&dest, with_signal(&controller));
         let (result, ()) = timeout(async { futures::join!(pipe, stop) }).await;
-        assert_eq!(result, stopped());
+        assert_eq!(result, stopped(&controller));
     });
 }
 
@@ -571,7 +572,7 @@ fn a_signal_that_fires_while_the_pipe_runs_outranks_the_failure_it_causes() {
             })
             .spawn(spawn);
         let pipe = source.pipe_to(&dest, with_signal(&controller));
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
     });
 }
 
@@ -592,7 +593,7 @@ fn a_fired_signal_leaves_a_failing_destination_alone() {
         controller.abort(Some("stop".into()));
         let source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
         let pipe = source.pipe_to(&dest, with_signal(&controller));
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
         assert!(!sink.controller().is_aborted());
         sink.finish.notify_one();
     });
@@ -631,7 +632,7 @@ fn a_fired_signal_ends_the_write_of_a_destination_that_has_failed() {
         sink_controller.unwrap().error("disk full".into());
         settle().await;
         controller.abort(Some("stop".into()));
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
     });
 }
 
@@ -654,7 +655,7 @@ fn a_fired_signal_outranks_a_destination_error_ahead_of_its_abort() {
         assert!(poll!(&mut pipe).is_pending());
         settle().await;
         sink.finish.notify_one();
-        assert_eq!(timeout(pipe).await, stopped());
+        assert_eq!(timeout(pipe).await, stopped(&controller));
     });
 }
 
@@ -791,7 +792,11 @@ mod on_several_threads {
             let pipe = tokio::spawn(async move { source.pipe_to(&dest, options).await });
             yield_now().await;
             controller.abort(Some("stop".into()));
-            assert_eq!(timeout(pipe).await.unwrap(), stopped(), "{round}");
+            assert_eq!(
+                timeout(pipe).await.unwrap(),
+                stopped(&controller),
+                "{round}"
+            );
         }
     }
 }

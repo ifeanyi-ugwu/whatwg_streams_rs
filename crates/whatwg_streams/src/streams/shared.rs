@@ -1,3 +1,4 @@
+use super::error::StreamError;
 use crate::platform::SharedPtr;
 use futures::future::poll_fn;
 use std::collections::BTreeMap;
@@ -5,7 +6,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
-pub type StreamResult<T> = Result<T, super::error::StreamError>;
+pub type StreamResult<T> = Result<T, StreamError>;
 
 /// How much more a queue can take before it reaches its high-water mark, or the nearest value to
 /// that which an `isize` can hold.
@@ -93,7 +94,7 @@ impl Drop for WakerSlot {
 #[derive(Default)]
 struct AbortInner {
     aborted: AtomicBool,
-    reason: parking_lot::Mutex<Option<String>>,
+    reason: parking_lot::Mutex<Option<StreamError>>,
     wakers: WakerSet,
 }
 
@@ -102,8 +103,8 @@ struct AbortInner {
 /// Pass one to [`pipe_to`] via [`StreamPipeOptions::signal`] to make the pipe
 /// abortable. Unlike `futures::future::AbortRegistration`, the reason supplied
 /// to [`AbortController::abort`] survives here: [`pipe_to`] reads it back with
-/// [`reason()`] and forwards it into the source `cancel()` and destination
-/// `abort()`, matching the spec's shutdown-with-action reason propagation.
+/// [`reason()`], passes it to the source's `cancel()` and the destination's
+/// `abort()`, and returns it as its own error.
 ///
 /// Clones share one abort state, so a signal can be observed from several
 /// places at once.
@@ -125,7 +126,7 @@ impl AbortSignal {
     /// The reason passed to [`AbortController::abort`], if the signal has fired
     /// and a reason was given. `None` while not yet aborted, or when aborted
     /// without a reason.
-    pub fn reason(&self) -> Option<String> {
+    pub fn reason(&self) -> Option<StreamError> {
         self.inner.reason.lock().clone()
     }
 
@@ -151,7 +152,7 @@ impl AbortSignal {
 
     /// First abort wins; later calls are no-ops so the reason can't be
     /// overwritten once observers have acted on it.
-    fn trigger(&self, reason: Option<String>) {
+    fn trigger(&self, reason: Option<StreamError>) {
         // Hold the reason lock across the flag store so a later trigger can't
         // race in between, and so any reader taking the lock sees the final
         // reason paired with `aborted == true`.
@@ -192,7 +193,7 @@ impl AbortController {
 
     /// Abort the paired signal, optionally recording a reason. Idempotent: the
     /// first call's reason is the one observers see.
-    pub fn abort(&self, reason: Option<String>) {
+    pub fn abort(&self, reason: Option<StreamError>) {
         self.signal.trigger(reason);
     }
 }

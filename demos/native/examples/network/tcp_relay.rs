@@ -12,8 +12,8 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use whatwg_streams::{
-    ReadableByteSource, ReadableByteStreamController, ReadableStream, StreamResult, WritableSink,
-    WritableStream, WritableStreamDefaultController,
+    ReadableByteSource, ReadableByteStreamController, ReadableStream, StreamError, StreamResult,
+    WritableSink, WritableStream, WritableStreamDefaultController,
 };
 
 /// Byte source that connects to `addr` on start and reads from the socket.
@@ -50,7 +50,7 @@ impl ReadableByteSource for TcpSource {
         Ok(())
     }
 
-    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
         self.socket = None;
         Ok(())
     }

@@ -66,7 +66,7 @@ async fn continues_when_one_branch_cancels() {
     assert_eq!(reader2.read().await.unwrap(), Some(1));
 
     reader1
-        .cancel(Some("Branch 1 canceled".to_string()))
+        .cancel(Some("Branch 1 canceled".into()))
         .await
         .unwrap();
 
@@ -91,11 +91,11 @@ async fn stops_when_both_branches_cancel() {
     assert_eq!(reader2.read().await.unwrap(), Some(1));
 
     reader1
-        .cancel(Some("Branch 1 canceled".to_string()))
+        .cancel(Some("Branch 1 canceled".into()))
         .await
         .unwrap();
     reader2
-        .cancel(Some("Branch 2 canceled".to_string()))
+        .cancel(Some("Branch 2 canceled".into()))
         .await
         .unwrap();
 

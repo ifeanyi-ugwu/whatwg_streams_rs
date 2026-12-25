@@ -104,8 +104,8 @@ impl WritableSink<Vec<u8>> for BytesSink {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        let reason_str = reason.as_deref().unwrap_or("no reason");
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        let reason_str = reason.map_or("no reason".to_string(), |reason| reason.to_string());
         self.log_operation(&format!("abort called with reason: {}", reason_str));
         self.log_operation("abort completed");
         Ok(())

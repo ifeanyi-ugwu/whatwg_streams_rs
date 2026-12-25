@@ -27,6 +27,6 @@ fn macro_impl_converts_through_question_mark() {
     let error = parse().unwrap_err();
 
     assert_eq!(error.to_string(), "parse failed");
-    let source = error.source().expect("the wrapped error is the source");
-    assert!(source.is::<ParseFailed>(), "source: {source:?}");
+    let wrapped = error.downcast_ref::<ParseFailed>();
+    assert!(wrapped.is_some(), "error: {error:?}");
 }

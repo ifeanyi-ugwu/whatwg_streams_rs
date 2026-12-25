@@ -76,7 +76,8 @@ impl ReadableSource<u32> for Push {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        let reason = reason.map(|reason| reason.to_string());
         self.log.push(format!("cancel {reason:?}"));
         self.cancel_error.map_or(Ok(()), |error| Err(error.into()))
     }
@@ -121,7 +122,8 @@ mod pipe {
             Ok(())
         }
 
-        async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            let reason = reason.map(|reason| reason.to_string());
             self.log.push(format!("abort {reason:?}"));
             Ok(())
         }
@@ -161,8 +163,6 @@ mod pipe {
         }
     }
 
-    const CLOSED: &str = "cannot pipe to a closed writable stream";
-
     #[test]
     fn a_closing_destination_costs_the_source_nothing() {
         run(|| async {
@@ -185,7 +185,7 @@ mod pipe {
                     ..Default::default()
                 };
                 let result = timeout(source.pipe_to(&dest, Some(options))).await;
-                assert_eq!(outcome(result), Err(CLOSED.into()), "{prevent_close}");
+                assert_eq!(result, Err(StreamError::Closed), "{prevent_close}");
                 assert_eq!(taken.load(SeqCst), 0, "{prevent_close}");
                 sink.finish.notify_one();
                 assert_eq!(timeout(close).await, Ok(()));
@@ -217,8 +217,9 @@ mod pipe {
 
             let mut close = Box::pin(dest.close());
             assert!(poll!(&mut close).is_pending());
-            assert_eq!(outcome(timeout(pipe).await), Err(CLOSED.into()));
-            assert_eq!(push.log.events(), [format!("cancel Some({CLOSED:?})")]);
+            assert_eq!(timeout(pipe).await, Err(StreamError::Closed));
+            let reason = StreamError::Closed.to_string();
+            assert_eq!(push.log.events(), [format!("cancel Some({reason:?})")]);
         });
     }
 
@@ -665,7 +666,7 @@ mod pipe {
             };
             let (result, events) =
                 stop_during_first_write(options, |_| controller.abort(None)).await;
-            assert_eq!(result, outcome(Err(StreamError::Aborted(None))));
+            assert_eq!(result, outcome(Err(StreamError::Aborted)));
             assert_eq!(events, ["write 1", "returned"]);
         });
     }
@@ -757,7 +758,7 @@ mod pipe {
             }
         }
         impl ReadableSource<u32> for Linked {
-            async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
                 self.meet().await
             }
         }
@@ -770,7 +771,7 @@ mod pipe {
                 Ok(())
             }
 
-            async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+            async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
                 self.meet().await
             }
         }
@@ -803,7 +804,7 @@ mod pipe {
         run(|| async {
             assert_eq!(
                 signal_with_linked_actions(None, None).await,
-                outcome(Err(StreamError::Aborted(Some("stop".into()))))
+                Err("stop".into())
             );
             assert_eq!(
                 signal_with_linked_actions(Some("cancel failed"), None).await,
@@ -916,7 +917,7 @@ mod tee {
     fn dropping_both_branches_releases_an_idle_source() {
         struct Idle(Push, Arc<Notify>);
         impl ReadableSource<u32> for Idle {
-            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
                 self.0.cancel(reason).await
             }
         }
@@ -958,8 +959,8 @@ mod tee {
                         .strategy(CountQueuingStrategy::new(0))
                         .spawn(spawn)
                         .unwrap();
-                    let first = first.cancel(first_reason.map(String::from));
-                    let second = second.cancel(second_reason.map(String::from));
+                    let first = first.cancel(first_reason.map(StreamError::from));
+                    let second = second.cancel(second_reason.map(StreamError::from));
                     if second_cancels_first {
                         timeout(second).await.unwrap();
                         timeout(first).await.unwrap();
@@ -1115,7 +1116,8 @@ mod byte_tee {
             Ok(())
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            let reason = reason.map(|reason| reason.to_string());
             self.log.push(format!("cancel {reason:?}"));
             Ok(())
         }
@@ -1286,7 +1288,7 @@ mod byte_tee {
                 self.0.pull(controller).await
             }
 
-            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
                 self.0.cancel(reason).await
             }
         }
@@ -1528,7 +1530,8 @@ mod parallel {
                 controller.enqueue(self.next)
             }
 
-            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+                let reason = reason.map(|reason| reason.to_string());
                 self.log.push(format!("cancel {reason:?}"));
                 Err("cancel failed".into())
             }

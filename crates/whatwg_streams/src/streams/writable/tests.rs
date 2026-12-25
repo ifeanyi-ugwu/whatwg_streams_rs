@@ -143,11 +143,11 @@ async fn handles_close_and_abort_operations() {
 
         fn abort(
             &mut self,
-            reason: Option<String>,
+            reason: Option<StreamError>,
         ) -> impl std::future::Future<Output = StreamResult<()>> {
             let aborted = self.aborted.clone();
             async move {
-                *aborted.lock().unwrap() = reason;
+                *aborted.lock().unwrap() = reason.map(|reason| reason.to_string());
                 Ok(())
             }
         }
@@ -162,7 +162,7 @@ async fn handles_close_and_abort_operations() {
     let (_locked_stream, writer) = stream.get_writer().expect("failed to get writer");
 
     writer
-        .abort(Some("test failure".to_string()))
+        .abort(Some("test failure".into()))
         .await
         .expect("abort failed");
 

@@ -14,6 +14,8 @@ use futures::{
 };
 use parking_lot::Mutex;
 use std::{
+    error::Error,
+    fmt,
     future::Future,
     marker::PhantomData,
     pin::pin,
@@ -101,7 +103,7 @@ pub enum BackpressureMode {
 
 /// How a branch stopped taking chunks.
 enum Departure {
-    Cancelled(Option<String>),
+    Cancelled(Option<StreamError>),
     Dropped,
 }
 
@@ -131,16 +133,41 @@ impl TeeState {
     }
 
     /// The reason to cancel the source with, or `None` if no branch was cancelled.
-    fn cancel_reason(&self) -> Option<Option<String>> {
+    fn cancel_reason(&self) -> Option<Option<StreamError>> {
         let mut cancelled = false;
-        let mut reasons = Vec::new();
+        let mut reasons = None;
         for branch in &self.branches {
             if let Some(Departure::Cancelled(reason)) = &branch.left {
                 cancelled = true;
-                reasons.extend(reason.as_deref());
+                reasons = match (reasons, reason.clone()) {
+                    (Some(first), Some(second)) if first != second => {
+                        Some(StreamError::other(BothReasons { first, second }))
+                    }
+                    (first, second) => first.or(second),
+                };
             }
         }
-        cancelled.then(|| (!reasons.is_empty()).then(|| reasons.join("; ")))
+        cancelled.then_some(reasons)
+    }
+}
+
+/// Why the source of a tee is cancelled if each branch gave a reason. The spec passes on an array.
+#[derive(Debug)]
+struct BothReasons {
+    first: StreamError,
+    second: StreamError,
+}
+
+impl fmt::Display for BothReasons {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}; {}", self.first, self.second)
+    }
+}
+
+impl Error for BothReasons {
+    /// An error has one source, and the second reason is only in the message.
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.first)
     }
 }
 
@@ -253,7 +280,7 @@ pub struct TeeSource<T: MaybeSend + 'static> {
 impl<T: MaybeSend + 'static> TeeSource<T> {
     /// The source is cancelled once neither branch reads it. The branch that is last to leave waits
     /// for that and reports the result. One that leaves the other behind has nothing to wait for.
-    async fn cancel_branch(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn cancel_branch(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
         if self.shared.leave(self.branch, Departure::Cancelled(reason)) {
             self.shared.source_cancelled().await
         } else {
@@ -282,7 +309,7 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
         self.cancel_branch(reason).await
     }
 }
@@ -300,7 +327,7 @@ impl ReadableByteSource for TeeSource<Bytes> {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
         self.cancel_branch(reason).await
     }
 }
@@ -898,9 +925,11 @@ where
     /// Splits the stream into two branches that each receive every chunk.
     ///
     /// Cancelling or dropping one branch only detaches it, and the other goes on. Once both have
-    /// left, the source is cancelled if either branch was, with their reasons joined by `"; "`, the
-    /// first branch's first. The branch that leaves last reports how that went. If both were
-    /// dropped, the source is dropped too, without a call to its `cancel()`.
+    /// left, the source is cancelled if either branch was. A reason from one branch, or the same one
+    /// from both, is passed on as it is. Two different ones become one error, which displays both,
+    /// the first branch's first, joined by `"; "`, and has the first branch's as its
+    /// [`source`](std::error::Error::source). The branch that leaves last reports how the cancel
+    /// went. If both were dropped, the source is dropped too, without a call to its `cancel()`.
     ///
     /// If the source fails, both branches fail at once and drop the chunks they still hold.
     ///

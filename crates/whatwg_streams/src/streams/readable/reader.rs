@@ -179,7 +179,7 @@ where
         }
     }
 
-    pub async fn cancel(&self, reason: Option<String>) -> StreamResult<()> {
+    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         // Byte and default streams both route through their task's Cancel handler,
         // which applies the spec terminal-state rules and closes the stream.
         let (tx, rx) = oneshot::channel();

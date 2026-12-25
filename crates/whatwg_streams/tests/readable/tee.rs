@@ -123,7 +123,7 @@ async fn tee_cancelling_both_branches_cancels_original() {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_count.lock().unwrap() += 1;
             Ok(())
         }
@@ -426,7 +426,7 @@ async fn tee_failing_source_cancel_propagates_to_branch_cancel() {
             Ok(())
         }
 
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("cancel threw"))
         }
     }

@@ -338,7 +338,7 @@ async fn pipe_to_signal_aborts_pipe() {
 
     let result = pipe.await.unwrap();
     assert!(
-        matches!(result, Err(StreamError::Aborted(_))),
+        matches!(result, Err(StreamError::Aborted)),
         "pipe_to should return Aborted when signal fires during in-flight pull, got: {:?}",
         result
     );
@@ -375,7 +375,7 @@ async fn pipe_to_pre_aborted_signal_errors_immediately() {
         .await;
 
     assert!(
-        matches!(result, Err(StreamError::Aborted(_))),
+        matches!(result, Err(StreamError::Aborted)),
         "pre-fired signal should cause immediate Aborted error, got: {:?}",
         result
     );
@@ -465,8 +465,8 @@ impl ReadableSource<u32> for CancelTrackingSource {
         Ok(())
     }
 
-    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-        *self.cancel_reason.lock().unwrap() = reason;
+    async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        *self.cancel_reason.lock().unwrap() = reason.map(|reason| reason.to_string());
         Ok(())
     }
 }
@@ -596,7 +596,7 @@ async fn pipe_to_last_write_error_does_not_cancel_already_closed_source() {
             Ok(())
         }
         // No pull: start() enqueues everything and closes.
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_called.lock().unwrap() = true;
             Ok(())
         }
@@ -675,7 +675,7 @@ async fn pipe_to_in_flight_write_error_during_close_flush_errors_pipe() {
             Ok(())
         }
         // No pull: start() enqueues everything and closes.
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_called.lock().unwrap() = true;
             Ok(())
         }
@@ -1029,7 +1029,7 @@ async fn pipe_to_cancel_rejection_on_dest_close_propagates_backward() {
             futures::future::pending::<()>().await;
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("cancel failed"))
         }
     }
@@ -1080,7 +1080,7 @@ async fn pipe_to_abort_rejection_on_source_error_propagates_forward() {
         ) -> StreamResult<()> {
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("abort failed"))
         }
     }
@@ -1114,7 +1114,7 @@ async fn pipe_to_abort_rejection_after_chunks_propagates_forward() {
             *self.count.lock().unwrap() += 1;
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("abort failed"))
         }
     }
@@ -1158,7 +1158,7 @@ async fn pipe_to_cancel_rejection_on_dest_error_propagates_backward() {
             }
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("cancel failed"))
         }
     }
@@ -1202,7 +1202,7 @@ async fn pipe_to_signal_cancel_rejection_returned() {
             futures::future::pending::<()>().await;
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err(StreamError::from("cancel rejected"))
         }
     }
@@ -1367,15 +1367,14 @@ async fn pipe_to_signal_reason_propagates_to_cancel_abort_and_rejection() {
 
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
-    controller.abort(Some("custom abort reason".to_string()));
+    let reason = StreamError::from("custom abort reason");
+    controller.abort(Some(reason.clone()));
 
     let result = pipe.await.unwrap();
 
     assert_eq!(
         result,
-        Err(StreamError::Aborted(Some(
-            "custom abort reason".to_string()
-        ))),
+        Err(reason),
         "pipeTo must reject with the signal's reason, got {result:?}"
     );
     assert_eq!(
@@ -1575,11 +1574,11 @@ impl WritableSink<u32> for OrderRecordingSink {
         Ok(())
     }
 
-    async fn abort(&mut self, reason: Option<String>) -> StreamResult<()> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("abort:{}", reason.unwrap_or_default()));
+    async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+        self.events.lock().unwrap().push(format!(
+            "abort:{}",
+            reason.map_or(String::new(), |reason| reason.to_string())
+        ));
         Ok(())
     }
 }
@@ -1732,7 +1731,7 @@ async fn pipe_to_signal_abort_returns_sink_abort_rejection() {
         ) -> StreamResult<()> {
             Ok(())
         }
-        async fn abort(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn abort(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             Err("sink abort failed".into())
         }
     }
@@ -1788,7 +1787,7 @@ async fn pipe_to_closed_dest_cancels_source_and_rejects() {
             c.enqueue(1)?;
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             self.cancelled.store(true, Ordering::Release);
             Ok(())
         }
@@ -1852,7 +1851,7 @@ async fn pipe_to_late_abort_no_effect_after_writable_errored() {
             futures::future::pending::<()>().await;
             Ok(())
         }
-        async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             *self.cancel_called.lock().unwrap() = true;
             Ok(())
         }

@@ -9,7 +9,7 @@ use std::sync::{
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
-    CountQueuingStrategy, ReadableStream, StreamResult, TransformStream,
+    CountQueuingStrategy, ReadableStream, StreamError, StreamResult, TransformStream,
     TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
     WritableStreamDefaultController,
 };
@@ -91,9 +91,9 @@ mod stuck_call {
             Ok(())
         }
 
-        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
-            self.events
-                .record(format!("cancel({})", reason.unwrap_or_default()));
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            let reason = reason.map_or(String::new(), |reason| reason.to_string());
+            self.events.record(format!("cancel({reason})"));
             Ok(())
         }
     }
@@ -550,7 +550,7 @@ mod terminate {
                     assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
                 }
                 assert_eq!(timeout(reader.read()).await, Ok(None));
-                assert_eq!(message(timeout(writer.closed()).await), "Terminated");
+                assert_eq!(timeout(writer.closed()).await, Err(StreamError::Terminated));
             }
         });
     }
@@ -593,7 +593,7 @@ mod terminate {
             std::future::pending().await
         }
 
-        async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+        async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
             let controller = self.controller.lock().unwrap().clone().unwrap();
             self.terminated
                 .store(controller.terminate().is_ok(), SeqCst);
@@ -614,10 +614,10 @@ mod terminate {
             settle().await;
             let cancelled = timeout(reader.cancel(Some("enough".into()))).await;
             assert!(transformer.terminated.load(SeqCst), "terminate() failed");
-            assert_eq!(message(cancelled), "Terminated");
-            assert_eq!(message(timeout(writer.closed()).await), "Terminated");
+            assert_eq!(cancelled, Err(StreamError::Terminated));
+            assert_eq!(timeout(writer.closed()).await, Err(StreamError::Terminated));
             if let Some(write) = write {
-                assert_eq!(message(timeout(write).await), "Terminated");
+                assert_eq!(timeout(write).await, Err(StreamError::Terminated));
             }
         });
     }
