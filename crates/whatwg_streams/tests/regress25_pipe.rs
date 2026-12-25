@@ -244,6 +244,118 @@ fn aggregate_ends_a_branch_that_has_every_chunk() {
     });
 }
 
+// Only another item asked of the iterator tells that there is none, and it may produce one.
+#[test]
+fn an_end_that_takes_a_pull_to_find_waits_for_room() {
+    run(|| async {
+        let numbers = (1u32..).take_while(|n| *n <= 3);
+        let (fast, slow) = ReadableStream::from_iterator(numbers)
+            .spawn(spawn)
+            .tee()
+            .backpressure_mode(BackpressureMode::SlowestConsumer)
+            .strategy(CountQueuingStrategy::new(3))
+            .spawn(spawn)
+            .unwrap();
+        let (_locked, fast) = fast.get_reader().unwrap();
+        let (_locked, slow) = slow.get_reader().unwrap();
+        for n in 1..=3 {
+            assert_eq!(timeout(fast.read()).await, Ok(Some(n)));
+        }
+        let mut end = Box::pin(fast.read());
+        assert!(poll!(&mut end).is_pending());
+        settle().await;
+        assert!(poll!(&mut end).is_pending(), "the slow branch is full");
+        assert_eq!(timeout(slow.read()).await, Ok(Some(1)));
+        assert_eq!(timeout(end).await, Ok(None));
+    });
+}
+
+/// `ready()` asks for a chunk as a read does, under the same limits, and leaves it in the queue.
+async fn check_that_ready_fetches_one_chunk<T, S>(tee: Tee<T, S>, needs_both: bool)
+where
+    T: Send + PartialEq + Debug + 'static,
+    S: StreamTypeMarker,
+{
+    let Tee {
+        fast,
+        slow,
+        pulls,
+        chunk,
+    } = tee;
+    settle().await;
+    assert_eq!(pulls.load(SeqCst), 0, "nobody has asked");
+
+    let mut ready = Box::pin(fast.ready());
+    assert!(poll!(&mut ready).is_pending());
+    settle().await;
+    if needs_both {
+        assert!(poll!(&mut ready).is_pending(), "only one branch has asked");
+        assert_eq!(pulls.load(SeqCst), 0);
+        let mut other = Box::pin(slow.ready());
+        assert!(poll!(&mut other).is_pending());
+        settle().await;
+        assert_eq!(poll!(&mut other), Poll::Ready(Ok(())));
+    }
+    assert_eq!(poll!(&mut ready), Poll::Ready(Ok(())));
+    settle().await;
+    assert_eq!(pulls.load(SeqCst), 1, "one chunk for it");
+
+    assert_eq!(timeout(fast.read()).await, Ok(Some(chunk(1))));
+    assert_eq!(timeout(slow.read()).await, Ok(Some(chunk(1))));
+    settle().await;
+    assert_eq!(pulls.load(SeqCst), 1);
+}
+
+#[test]
+fn ready_on_a_branch_without_a_queue_is_demand_in_every_mode() {
+    run(|| async {
+        for (mode, needs_both) in [
+            (BackpressureMode::SpecCompliant, false),
+            (BackpressureMode::Unbounded, false),
+            (BackpressureMode::Aggregate, false),
+            (BackpressureMode::SlowestConsumer, true),
+        ] {
+            let tee = tee_numbers(mode.clone(), 0, 100);
+            check_that_ready_fetches_one_chunk(tee, needs_both).await;
+            check_that_ready_fetches_one_chunk(tee_bytes(mode, 0, 100), needs_both).await;
+        }
+    });
+}
+
+async fn check_that_ready_hears_of_room_and_of_the_end<T, S>(tee: Tee<T, S>)
+where
+    T: Send + PartialEq + Debug + 'static,
+    S: StreamTypeMarker,
+{
+    let Tee {
+        fast, slow, chunk, ..
+    } = tee;
+    // Both branches together may hold 2 chunks, and the slow one holds 1 and 2.
+    for n in 1..=2 {
+        assert_eq!(timeout(fast.read()).await, Ok(Some(chunk(n))));
+    }
+    let mut ready = Box::pin(fast.ready());
+    assert!(poll!(&mut ready).is_pending());
+    settle().await;
+    assert!(poll!(&mut ready).is_pending(), "no room yet");
+    assert_eq!(timeout(slow.read()).await, Ok(Some(chunk(1))));
+    assert_eq!(timeout(ready).await, Ok(()));
+    assert_eq!(timeout(fast.read()).await, Ok(Some(chunk(3))));
+
+    // 3 was the last, and the slow branch is full again.
+    assert_eq!(timeout(fast.ready()).await, Ok(()));
+    assert_eq!(timeout(fast.read()).await, Ok(None));
+}
+
+#[test]
+fn ready_on_an_aggregate_branch_hears_of_room_and_of_the_end() {
+    run(|| async {
+        let mode = BackpressureMode::Aggregate;
+        check_that_ready_hears_of_room_and_of_the_end(tee_numbers(mode.clone(), 1, 3)).await;
+        check_that_ready_hears_of_room_and_of_the_end(tee_bytes(mode, 1, 3)).await;
+    });
+}
+
 /// A closed stream that still holds 1, 2 and 3, because the reads that took them were dropped.
 async fn closed_with_chunks() -> ReadableStream<u32, Numbers, DefaultStream> {
     let source = Numbers {

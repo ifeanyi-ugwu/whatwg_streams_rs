@@ -206,14 +206,18 @@ Pinned by `a_fired_signal_ends_the_write_of_a_destination_that_has_failed`.
 | This impl, end not known | still readable | on the next pull |
 
 **Why it matters:** at a high-water mark of 0, that next pull happens only if somebody reads again. Here
-whoever waits on `closed()` learns with the last item that there are no more.
+whoever waits on `closed()` learns with the last item that there are no more. A `tee()` branch that has
+read every item also ends at once, even if the other one is full and its mode lets neither pull. When
+the end is not known, that branch waits until the other one has room.
 
 **Why not ask for the next item in every case:** `next()` can block, on a channel for instance, and the
 item already taken would wait for it. It would also advance the iterator ahead of the reads.
 
 **Verdict:** the chunks are the same, and `closed()` settles earlier. Pinned by
 `a_known_last_item_closes_the_stream_with_it` and
-`an_iterator_of_unknown_length_is_not_asked_ahead`.
+`an_iterator_of_unknown_length_is_not_asked_ahead`, and for a tee by
+`a_tee_branch_reaches_the_end_before_the_other_starts` and
+`an_end_that_takes_a_pull_to_find_waits_for_room`.
 
 ## 8. Default streams: a chunk for a waiting read is still measured
 

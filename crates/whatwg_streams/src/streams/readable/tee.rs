@@ -56,8 +56,8 @@ impl Default for TeeConfig {
 /// unlimited internal buffering?), #1235 (backpressure should follow the slowest
 /// branch), and #1186 (bounded/realtime buffering). The non-spec modes below address it.
 ///
-/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read is
-/// waiting on it, and that read counts as space for one chunk.
+/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read or a
+/// `ready()` is waiting on it, and that counts as space for one chunk.
 ///
 /// The end of the stream needs no space. Once the source has closed, a branch that has taken every
 /// chunk ends even if the other one is full. A source that closes only when it is pulled again
