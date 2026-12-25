@@ -7,14 +7,12 @@ use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
 use bytes::Bytes;
-use futures::future::poll_fn;
-use parking_lot::Mutex;
-use std::{
-    future::Future,
-    marker::PhantomData,
-    sync::atomic::{AtomicBool, Ordering},
-    task::{Poll, Waker},
+use futures::{
+    future::{Either, poll_fn, select},
+    task::AtomicWaker,
 };
+use parking_lot::Mutex;
+use std::{future::Future, marker::PhantomData, pin::pin, task::Poll};
 
 // ===== Tee implementation =====
 //
@@ -85,75 +83,84 @@ pub enum BackpressureMode {
     Aggregate,
 }
 
-#[derive(Clone)]
-struct AsyncSignal {
-    waker: SharedPtr<Mutex<Option<Waker>>>,
-    signaled: SharedPtr<AtomicBool>,
+/// How a branch stopped taking chunks.
+enum Departure {
+    Cancelled,
+    Dropped,
 }
 
-impl AsyncSignal {
-    pub fn new() -> Self {
-        Self {
-            waker: SharedPtr::new(Mutex::new(None)),
-            signaled: SharedPtr::new(AtomicBool::new(false)),
-        }
+#[derive(Default)]
+struct BranchState {
+    left: Option<Departure>,
+}
+
+#[derive(Default)]
+struct TeeState {
+    branches: [BranchState; 2],
+    /// A branch has asked for a chunk or left since the coordinator last looked. Leaving counts
+    /// because a full branch may have been holding the other one back.
+    changed: bool,
+    /// What the source's `cancel()` returned, or `Ok` if the tee ended without calling it.
+    source_cancelled: Option<StreamResult<()>>,
+}
+
+impl TeeState {
+    fn both_left(&self) -> bool {
+        self.branches.iter().all(|branch| branch.left.is_some())
     }
 
-    pub async fn wait(&self) {
+    fn any_cancelled(&self) -> bool {
+        let mut branches = self.branches.iter();
+        branches.any(|branch| matches!(branch.left, Some(Departure::Cancelled)))
+    }
+}
+
+/// What the two branches and the coordinator tell each other. No waker runs under the lock.
+#[derive(Default)]
+struct TeeShared {
+    state: Mutex<TeeState>,
+    /// Wakes the coordinator when a branch asks or leaves.
+    coordinator: AtomicWaker,
+    /// Wakes the branch `cancel()` that waits for `source_cancelled`.
+    last_cancel: AtomicWaker,
+}
+
+impl TeeShared {
+    fn ask(&self) {
+        self.state.lock().changed = true;
+        self.coordinator.wake();
+    }
+
+    fn is_active(&self, branch: usize) -> bool {
+        self.state.lock().branches[branch].left.is_none()
+    }
+
+    /// Records that a branch has left, unless it already had. Returns whether the other one was
+    /// cancelled before.
+    fn leave(&self, branch: usize, departure: Departure) -> bool {
+        let mut state = self.state.lock();
+        state.branches[branch].left.get_or_insert(departure);
+        state.changed = true;
+        let other = &state.branches[1 - branch].left;
+        let other_cancelled = matches!(other, Some(Departure::Cancelled));
+        drop(state);
+        self.coordinator.wake();
+        other_cancelled
+    }
+
+    /// Settles the branch `cancel()` that waits for the source.
+    fn finish_cancel(&self, result: StreamResult<()>) {
+        self.state.lock().source_cancelled = Some(result);
+        self.last_cancel.wake();
+    }
+
+    async fn source_cancelled(&self) -> StreamResult<()> {
         poll_fn(|cx| {
-            if self.signaled.swap(false, Ordering::AcqRel) {
-                return Poll::Ready(());
-            }
-            *self.waker.lock() = Some(cx.waker().clone());
-            // Recheck after registering to avoid race
-            if self.signaled.swap(false, Ordering::AcqRel) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
+            self.last_cancel.register(cx.waker());
+            let result = self.state.lock().source_cancelled.clone();
+            result.map_or(Poll::Pending, Poll::Ready)
         })
         .await
-    }
-
-    pub fn signal(&self) {
-        self.signaled.store(true, Ordering::Release);
-        if let Some(w) = self.waker.lock().take() {
-            w.wake();
-        }
-    }
-}
-
-/// Shared cancel coordination for a tee pair.
-///
-/// When both tee branches cancel, the coordinator calls source.cancel() and
-/// broadcasts the result here.  The "second" branch cancel() waits on this
-/// so the caller receives the source cancel error rather than Ok(()).
-/// `complete()` is idempotent — the first call wins; subsequent calls are no-ops.
-struct TeeCancelResult {
-    result: Mutex<Option<StreamResult<()>>>,
-    waker: futures::task::AtomicWaker,
-}
-
-impl TeeCancelResult {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            waker: futures::task::AtomicWaker::new(),
-        }
-    }
-
-    fn complete(&self, result: StreamResult<()>) {
-        let mut lock = self.result.lock();
-        if lock.is_some() {
-            return; // already completed — first call wins
-        }
-        *lock = Some(result);
-        drop(lock);
-        self.waker.wake();
-    }
-
-    fn is_done(&self) -> bool {
-        self.result.lock().is_some()
     }
 }
 
@@ -204,64 +211,27 @@ impl TeeBranch<Bytes> for ReadableByteStreamController {
 /// coordinator that this branch wants a chunk, and the coordinator enqueues into the
 /// branch's controller externally. The branch's own queue is the single buffer.
 pub struct TeeSource<T: MaybeSend + 'static> {
-    branch_canceled: SharedPtr<AtomicBool>,
-
-    // Branch → coordinator: "this branch wants data". Shared by both branches; the
-    // coordinator coalesces (an AtomicBool collapses concurrent signals into one wake).
-    pull_signal: AsyncSignal,
-
-    // Cancel coordination — both TeeSource instances share these.
-    first_cancel_done: SharedPtr<AtomicBool>,
-    cancel_result: SharedPtr<TeeCancelResult>,
-
+    shared: SharedPtr<TeeShared>,
+    /// Which branch this is, as an index into [`TeeState::branches`].
+    branch: usize,
     _phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: MaybeSend + 'static> TeeSource<T> {
-    /// Cancel coordination shared by the default and byte sources. The first branch
-    /// to cancel resolves immediately; the second waits for the coordinator to run
-    /// the source's cancel and propagates its result.
-    async fn cancel_coordinated(&mut self) -> StreamResult<()> {
-        // first_cancel_done.swap(true) returns the OLD value.
-        // If false → we are the FIRST branch to cancel; return Ok(()) immediately.
-        // If true  → we are the SECOND branch; wait for the coordinator to call
-        //            source.cancel() and propagate its result.
-        // Set before branch_canceled, so a coordinator that finds both branches gone also sees
-        // that one of them was cancelled, not dropped.
-        let is_second = self.first_cancel_done.swap(true, Ordering::AcqRel);
-
-        self.branch_canceled.store(true, Ordering::Release);
-        // Wake the coordinator so it notices this branch is gone (and, if both are,
-        // cancels the source).
-        self.pull_signal.signal();
-
-        if !is_second {
-            return Ok(());
+    /// The first branch to cancel has nothing to wait for. The second waits until the source is
+    /// cancelled and reports the result.
+    async fn cancel_branch(&mut self) -> StreamResult<()> {
+        if self.shared.leave(self.branch, Departure::Cancelled) {
+            self.shared.source_cancelled().await
+        } else {
+            Ok(())
         }
-
-        let cancel_result = SharedPtr::clone(&self.cancel_result);
-        poll_fn(move |cx| {
-            if cancel_result.is_done() {
-                return std::task::Poll::Ready(());
-            }
-            cancel_result.waker.register(cx.waker());
-            if cancel_result.is_done() {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        })
-        .await;
-
-        self.cancel_result.result.lock().clone().unwrap_or(Ok(()))
     }
 }
 
 impl<T: MaybeSend + 'static> Drop for TeeSource<T> {
     fn drop(&mut self) {
-        // The branch can take no more chunks, and the coordinator may be waiting for it to ask.
-        self.branch_canceled.store(true, Ordering::Release);
-        self.pull_signal.signal();
+        self.shared.leave(self.branch, Departure::Dropped);
     }
 }
 
@@ -275,12 +245,12 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
         // default task's pull gate is edge-triggered (spec [[pullAgain]]), so it won't
         // re-fire until that enqueue (or a read) re-arms it — one signal per demand, no
         // busy loop, so nothing to wait on here.
-        self.pull_signal.signal();
+        self.shared.ask();
         Ok(())
     }
 
     async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
-        self.cancel_coordinated().await
+        self.cancel_branch().await
     }
 }
 
@@ -291,15 +261,14 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
 // copy into the caller's own buffer, never mutating the shared chunk).
 impl ReadableByteSource for TeeSource<Bytes> {
     async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
-        // Identical to the default branch: signal the coordinator and return. This pull
-        // enqueues nothing, and is not repeated until another read or the coordinator's
-        // enqueue asks for more.
-        self.pull_signal.signal();
+        // As in the default branch: ask the coordinator and return. A pull that enqueues
+        // nothing is not repeated until there is new demand.
+        self.shared.ask();
         Ok(())
     }
 
     async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
-        self.cancel_coordinated().await
+        self.cancel_branch().await
     }
 }
 
@@ -310,220 +279,144 @@ where
     B: TeeBranch<T>,
 {
     reader: ReadableStreamDefaultReader<T, Source, StreamType, LockState>,
-
-    branch1: B,
-    branch2: B,
-
-    branch1_canceled: SharedPtr<AtomicBool>,
-    branch2_canceled: SharedPtr<AtomicBool>,
-
-    // Whether either branch was cancelled, where branchN_canceled also covers a dropped one.
-    any_cancel: SharedPtr<AtomicBool>,
-    cancel_result: SharedPtr<TeeCancelResult>,
-
+    branches: [B; 2],
     backpressure_mode: BackpressureMode,
-
-    // A branch's pull() signals this; the coordinator waits on it for the next demand.
-    pull_signal: AsyncSignal,
+    shared: SharedPtr<TeeShared>,
 }
 
-impl<T: MaybeSend + 'static, Source, StreamType, LockState, B>
-    TeeCoordinator<T, Source, StreamType, LockState, B>
+impl<T, Source, StreamType, LockState, B> TeeCoordinator<T, Source, StreamType, LockState, B>
 where
-    T: Clone,
+    T: MaybeSend + Clone + 'static,
     StreamType: StreamTypeMarker,
     B: TeeBranch<T>,
 {
-    fn branch1_active(&self) -> bool {
-        !self.branch1_canceled.load(Ordering::Acquire)
-    }
-
-    fn branch2_active(&self) -> bool {
-        !self.branch2_canceled.load(Ordering::Acquire)
-    }
-
-    fn both_branches_dead(&self) -> bool {
-        !self.branch1_active() && !self.branch2_active()
-    }
-
     /// Whether to read another chunk, given the two branches' real `desiredSize`. Because
     /// the branch queue is the only buffer, `desiredSize` is exact — the tee pulls no more
     /// than the branches can hold. `unwrap_or(0)`: an errored branch (None) has no demand.
     fn should_pull(&self) -> bool {
-        let b1_active = self.branch1_active();
-        let b2_active = self.branch2_active();
-        if !b1_active && !b2_active {
+        // How many more chunks each branch can take, or `None` once it has left.
+        let room = [0, 1].map(|i| {
+            let active = self.shared.is_active(i);
+            active.then(|| self.branches[i].desired_size().unwrap_or(0))
+        });
+        let mut active = room.into_iter().flatten().peekable();
+        if active.peek().is_none() {
             return false;
         }
 
-        let ds1 = self.branch1.desired_size().unwrap_or(0);
-        let ds2 = self.branch2.desired_size().unwrap_or(0);
-
         match self.backpressure_mode {
-            BackpressureMode::Unbounded => b1_active || b2_active,
-            BackpressureMode::SpecCompliant => (b1_active && ds1 > 0) || (b2_active && ds2 > 0),
-            BackpressureMode::SlowestConsumer => (!b1_active || ds1 > 0) && (!b2_active || ds2 > 0),
-            BackpressureMode::Aggregate => {
-                let mut total = 0isize;
-                if b1_active {
-                    total += ds1;
-                }
-                if b2_active {
-                    total += ds2;
-                }
-                total > 0
-            }
+            BackpressureMode::Unbounded => true,
+            BackpressureMode::SpecCompliant => active.any(|room| room > 0),
+            BackpressureMode::SlowestConsumer => active.all(|room| room > 0),
+            BackpressureMode::Aggregate => active.sum::<isize>() > 0,
         }
     }
 
     fn distribute_chunk(&self, chunk: T) {
-        // Enqueue fails only if a branch is already closed/errored, by a cancel or by dropping its
-        // stream. Its TeeSource reports which of the two it was, so nothing is recorded here.
-        if self.branch1_active() {
-            let _ = self.branch1.enqueue(chunk.clone());
+        // Enqueue fails only if a branch is already closed or errored. Its TeeSource reports that it
+        // has left, so nothing is recorded here.
+        if self.shared.is_active(0) {
+            let _ = self.branches[0].enqueue(chunk.clone());
         }
-        if self.branch2_active() {
-            let _ = self.branch2.enqueue(chunk);
+        if self.shared.is_active(1) {
+            let _ = self.branches[1].enqueue(chunk);
         }
     }
 
     fn close_branches(&self) {
-        let _ = self.branch1.close();
-        let _ = self.branch2.close();
+        for branch in &self.branches {
+            let _ = branch.close();
+        }
     }
 
     fn error_branches(&self, err: StreamError) {
-        let _ = self.branch1.error(err.clone());
-        let _ = self.branch2.error(err);
+        for branch in &self.branches {
+            let _ = branch.error(err.clone());
+        }
     }
 
-    async fn finish_both_canceled(&self) {
-        // Dropping is not cancelling: if that is all that happened, the source is dropped with
-        // the reader.
-        if !self.any_cancel.load(Ordering::Acquire) {
-            return;
-        }
-        // Both branches are gone: cancel the source and broadcast its result to any
-        // branch cancel() still waiting.
-        let result = self
-            .reader
-            .cancel(Some("Both tee branches terminated".to_string()))
-            .await;
-        self.cancel_result.complete(result);
+    /// Waits until a chunk should be read. Returns false once both branches have left.
+    async fn wait_for_demand(&self) -> bool {
+        poll_fn(|cx| {
+            self.shared.coordinator.register(cx.waker());
+            let (changed, both_left) = {
+                let mut state = self.shared.state.lock();
+                (std::mem::take(&mut state.changed), state.both_left())
+            };
+            if both_left {
+                return Poll::Ready(false);
+            }
+            // Reading only after a branch has changed something — never looping straight back into
+            // another read — is what keeps the pull count exact: a branch just handed a chunk,
+            // its queue now full, does not ask. One that did ask may still have to wait, for
+            // example in SlowestConsumer mode while the other branch is full.
+            if changed && self.should_pull() {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn wait_until_both_left(&self) {
+        poll_fn(|cx| {
+            self.shared.coordinator.register(cx.waker());
+            if self.shared.state.lock().both_left() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     async fn run(self) {
-        self.run_inner().await;
-        // Complete cancel_result so a branch cancel() waiting on it never hangs when the
-        // coordinator exited via EOF/error rather than a both-canceled finish. Idempotent
-        // — a real cancel result set by finish_both_canceled() wins.
-        self.cancel_result.complete(Ok(()));
+        let result = self.run_inner().await;
+        self.shared.finish_cancel(result);
     }
 
-    async fn run_inner(&self) {
-        loop {
-            if self.both_branches_dead() {
-                self.finish_both_canceled().await;
-                return;
-            }
-
-            // Wait for a branch to ask for data (its pull() signals). Reading only after a
-            // fresh signal — never looping straight back into another read — is what keeps
-            // the pull count exact: a branch just handed a chunk, its queue now full, sends
-            // no new signal, so the coordinator parks here instead of over-pulling.
-            self.pull_signal.wait().await;
-
-            // A cancel (which also signals) may have woken us.
-            if self.both_branches_dead() {
-                self.finish_both_canceled().await;
-                return;
-            }
-
-            // A branch asked, but the backpressure mode may still say "not yet" (e.g.
-            // SlowestConsumer with the other branch full). Wait for the next signal.
-            if !self.should_pull() {
-                continue;
-            }
-
-            match self.reader.read().await {
-                Ok(Some(chunk)) => self.distribute_chunk(chunk),
-                Ok(None) => {
+    /// Runs until the source ends or both branches leave. Returns what a branch `cancel()` that
+    /// waits for the source should report.
+    async fn run_inner(&self) -> StreamResult<()> {
+        while self.wait_for_demand().await {
+            // The source may have nothing for a long time, or ever.
+            let both_left = pin!(self.wait_until_both_left());
+            let read = pin!(self.reader.read());
+            match select(both_left, read).await {
+                Either::Left(_) => break,
+                Either::Right((Ok(Some(chunk)), _)) => self.distribute_chunk(chunk),
+                Either::Right((Ok(None), _)) => {
                     self.close_branches();
-                    return;
+                    return Ok(());
                 }
-                Err(err) => {
+                Either::Right((Err(err), _)) => {
                     self.error_branches(err);
-                    return;
+                    return Ok(());
                 }
             }
         }
+
+        // Dropping is not cancelling: if that is all that happened, the source is dropped with the
+        // reader.
+        if !self.shared.state.lock().any_cancelled() {
+            return Ok(());
+        }
+        self.reader
+            .cancel(Some("Both tee branches terminated".to_string()))
+            .await
     }
 }
 
-/// The shared state wiring a tee pair together, built once and split between the two
-/// branch sources and the coordinator. Bundled so the default and byte tee builders
-/// don't each duplicate the (identical) wiring.
-struct TeeSetup {
-    branch1_canceled: SharedPtr<AtomicBool>,
-    branch2_canceled: SharedPtr<AtomicBool>,
-    pull_signal: AsyncSignal,
-    first_cancel_done: SharedPtr<AtomicBool>,
-    cancel_result: SharedPtr<TeeCancelResult>,
-}
-
-impl TeeSetup {
-    fn new() -> Self {
-        Self {
-            branch1_canceled: SharedPtr::new(AtomicBool::new(false)),
-            branch2_canceled: SharedPtr::new(AtomicBool::new(false)),
-            pull_signal: AsyncSignal::new(),
-            first_cancel_done: SharedPtr::new(AtomicBool::new(false)),
-            cancel_result: SharedPtr::new(TeeCancelResult::new()),
-        }
-    }
-
-    fn sources<T: MaybeSend + 'static>(&self) -> (TeeSource<T>, TeeSource<T>) {
-        let source1 = TeeSource {
-            branch_canceled: self.branch1_canceled.clone(),
-            pull_signal: self.pull_signal.clone(),
-            first_cancel_done: self.first_cancel_done.clone(),
-            cancel_result: self.cancel_result.clone(),
-            _phantom: PhantomData,
-        };
-        let source2 = TeeSource {
-            branch_canceled: self.branch2_canceled.clone(),
-            pull_signal: self.pull_signal.clone(),
-            first_cancel_done: self.first_cancel_done.clone(),
-            cancel_result: self.cancel_result.clone(),
-            _phantom: PhantomData,
-        };
-        (source1, source2)
-    }
-
-    fn coordinator<T, Source, StreamType, LockState, B>(
-        self,
-        reader: ReadableStreamDefaultReader<T, Source, StreamType, LockState>,
-        branch1: B,
-        branch2: B,
-        mode: BackpressureMode,
-    ) -> TeeCoordinator<T, Source, StreamType, LockState, B>
-    where
-        T: MaybeSend + Clone + 'static,
-        StreamType: StreamTypeMarker,
-        B: TeeBranch<T>,
-    {
-        TeeCoordinator {
-            reader,
-            branch1,
-            branch2,
-            branch1_canceled: self.branch1_canceled,
-            branch2_canceled: self.branch2_canceled,
-            any_cancel: self.first_cancel_done,
-            cancel_result: self.cancel_result,
-            backpressure_mode: mode,
-            pull_signal: self.pull_signal,
-        }
-    }
+fn tee_sources<T: MaybeSend + 'static>(
+    shared: &SharedPtr<TeeShared>,
+) -> (TeeSource<T>, TeeSource<T>) {
+    let source = |branch| TeeSource {
+        shared: SharedPtr::clone(shared),
+        branch,
+        _phantom: PhantomData,
+    };
+    (source(0), source(1))
 }
 
 pub struct TeeBuilder<T, Source, S>
@@ -850,20 +743,20 @@ where
     > {
         let (_, reader) = self.get_reader()?;
 
-        let setup = TeeSetup::new();
-        let (source1, source2) = setup.sources();
+        let shared = SharedPtr::new(TeeShared::default());
+        let (source1, source2) = tee_sources(&shared);
 
         // Build the branch streams first, then clone their controllers for the
         // coordinator to enqueue into.
         let (stream1, rfut1) = ReadableStream::new_inner(source1, branch1_strategy);
         let (stream2, rfut2) = ReadableStream::new_inner(source2, branch2_strategy);
 
-        let coordinator = setup.coordinator(
+        let coordinator = TeeCoordinator {
             reader,
-            (*stream1.controller).clone(),
-            (*stream2.controller).clone(),
-            mode,
-        );
+            branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            backpressure_mode: mode,
+            shared,
+        };
 
         let coordinator_fut = coordinator.run();
 
@@ -900,18 +793,18 @@ where
     > {
         let (_, reader) = self.get_reader()?;
 
-        let setup = TeeSetup::new();
-        let (source1, source2) = setup.sources::<Bytes>();
+        let shared = SharedPtr::new(TeeShared::default());
+        let (source1, source2) = tee_sources::<Bytes>(&shared);
 
         let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, branch1_strategy);
         let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, branch2_strategy);
 
-        let coordinator = setup.coordinator(
+        let coordinator = TeeCoordinator {
             reader,
-            (*stream1.controller).clone(),
-            (*stream2.controller).clone(),
-            mode,
-        );
+            branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            backpressure_mode: mode,
+            shared,
+        };
 
         let coordinator_fut = coordinator.run();
 

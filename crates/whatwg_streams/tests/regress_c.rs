@@ -13,9 +13,9 @@ use tokio::{
     task::yield_now,
 };
 use whatwg_streams::{
-    AbortController, CountQueuingStrategy, ReadableSource, ReadableStream,
-    ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult, WritableSink,
-    WritableStream, WritableStreamDefaultController,
+    AbortController, BackpressureMode, CountQueuingStrategy, DefaultStream, ReadableSource,
+    ReadableStream, ReadableStreamDefaultController, StreamError, StreamPipeOptions, StreamResult,
+    WritableSink, WritableStream, WritableStreamDefaultController,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -545,6 +545,93 @@ mod pipe {
                 signal_with_linked_actions(Some("cancel failed"), Some("abort failed")).await,
                 Err("abort failed".into())
             );
+        });
+    }
+}
+
+mod tee {
+    use super::*;
+
+    pub type Branch =
+        ReadableStream<u32, whatwg_streams::streams::readable::TeeSource<u32>, DefaultStream>;
+
+    /// Tees a source that never produces anything, once the tee has begun to read from it.
+    async fn tee_idle(push: &Push) -> (Branch, Branch) {
+        // It pulls only for a read, so a pull shows that the tee is reading.
+        let source = ReadableStream::builder(push.clone())
+            .strategy(CountQueuingStrategy::new(0))
+            .spawn(spawn);
+        let branches = source.tee().spawn(spawn).unwrap();
+        settle().await;
+        assert_eq!(push.pulls.load(SeqCst), 1, "the tee is waiting for a chunk");
+        branches
+    }
+
+    #[test]
+    fn tee_cancel_both_on_idle_source() {
+        run(|| async {
+            let push = Push::default();
+            let (first, second) = tee_idle(&push).await;
+            assert_eq!(timeout(first.cancel(None)).await, Ok(()));
+            assert_eq!(push.log.events().len(), 0, "the second branch still reads");
+            assert_eq!(timeout(second.cancel(None)).await, Ok(()));
+            assert_eq!(push.log.events().len(), 1, "the source is cancelled once");
+        });
+    }
+
+    // The slow branch is full and holds the other one back until it leaves.
+    #[test]
+    fn a_full_branch_that_leaves_releases_the_other() {
+        run(|| async {
+            for cancel in [false, true] {
+                let (fast, slow) = ReadableStream::from_vec(vec![1u32, 2])
+                    .spawn(spawn)
+                    .tee()
+                    .backpressure_mode(BackpressureMode::SlowestConsumer)
+                    .spawn(spawn)
+                    .unwrap();
+                let (_locked, reader) = fast.get_reader().unwrap();
+                assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+                assert!(poll!(&mut read).is_pending(), "the slow branch is full");
+
+                if cancel {
+                    timeout(slow.cancel(None)).await.unwrap();
+                } else {
+                    drop(slow);
+                }
+                assert_eq!(timeout(read).await, Ok(Some(2)), "{cancel}");
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_both_branches_releases_an_idle_source() {
+        struct Idle(Push, Arc<Notify>);
+        impl ReadableSource<u32> for Idle {
+            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+                self.0.cancel(reason).await
+            }
+        }
+        impl Drop for Idle {
+            fn drop(&mut self) {
+                self.1.notify_one();
+            }
+        }
+
+        run(|| async {
+            let push = Push::default();
+            let dropped = Arc::new(Notify::new());
+            let source = ReadableStream::builder(Idle(push.clone(), dropped.clone())).spawn(spawn);
+            let (first, second) = source.tee().spawn(spawn).unwrap();
+            settle().await;
+            drop(first);
+            settle().await;
+            drop(second);
+            timeout(dropped.notified()).await;
+            assert_eq!(push.log.events().len(), 0, "dropping is not cancelling");
         });
     }
 }
