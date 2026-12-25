@@ -607,7 +607,7 @@ mod late_signal {
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
             *self.0.lock().unwrap() = Some(controller.clone());
-            controller.abort_future().await;
+            controller.signal().aborted_future().await;
             Ok(())
         }
     }
@@ -636,7 +636,7 @@ mod late_signal {
 
         controller.abort(Some("enough".into()));
         let error = timeout(pipe).await.unwrap_err();
-        let reason = sink.controller().abort_reason();
+        let reason = sink.controller().signal().reason();
         (error.to_string(), reason.unwrap().to_string())
     }
 
@@ -695,7 +695,7 @@ mod late_signal {
                 controller.abort(Some("enough".into()));
                 let error = timeout(pipe).await.unwrap_err();
                 assert_eq!(error.to_string(), "disk full");
-                let reason = sink.controller().abort_reason().unwrap();
+                let reason = sink.controller().signal().reason().unwrap();
                 assert_eq!(reason.to_string(), "enough");
             }
         });
@@ -724,7 +724,7 @@ mod late_signal {
                 assert!(poll!(&mut pipe).is_pending());
                 settle().await;
             }
-            assert!(!sink.controller().is_aborted());
+            assert!(!sink.controller().signal().aborted());
         });
     }
 

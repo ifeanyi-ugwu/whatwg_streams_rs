@@ -583,7 +583,7 @@ fn a_fired_signal_leaves_a_failing_destination_alone() {
         let mut source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
         let pipe = source.pipe_to(&mut dest, with_signal(&controller));
         assert_eq!(timeout(pipe).await, stopped(&controller));
-        assert!(!sink.controller().is_aborted());
+        assert!(!sink.controller().signal().aborted());
         sink.finish.notify_one();
     });
 }
@@ -600,7 +600,7 @@ fn a_fired_signal_ends_the_write_of_a_destination_that_has_failed() {
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
             *self.0.lock().unwrap() = Some(controller.clone());
-            controller.abort_future().await;
+            controller.signal().aborted_future().await;
             Err("write stopped".into())
         }
     }

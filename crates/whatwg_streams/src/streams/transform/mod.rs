@@ -276,7 +276,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         }
         futures::select! {
             _ = poll_fn(|cx| self.shared.poll_released(cx, &self.readable_controller)).fuse() => {}
-            _ = self.shared.writable_controller.abort_future().fuse() => {}
+            _ = self.shared.writable_controller.signal().aborted_future().fuse() => {}
         }
         self.shared.writable_error().map_or(Ok(()), Err)
     }
@@ -395,10 +395,10 @@ impl Shared {
 
     fn writable_error(&self) -> Option<StreamError> {
         self.raised_error().or_else(|| {
-            let controller = &self.writable_controller;
-            controller
-                .is_aborted()
-                .then(|| controller.abort_reason().unwrap_or(StreamError::Aborted))
+            let signal = self.writable_controller.signal();
+            signal
+                .aborted()
+                .then(|| signal.reason().unwrap_or(StreamError::Aborted))
         })
     }
 

@@ -347,8 +347,8 @@ mod ending {
             }
             let controller = self.controller.clone().unwrap();
             self.entered.notify_one();
-            controller.abort_future().await;
-            Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
+            controller.signal().aborted_future().await;
+            Err(controller.signal().reason().unwrap_or(StreamError::Aborted))
         }
     }
 
@@ -958,6 +958,7 @@ mod controller_futures {
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
             controller
+                .signal()
                 .with_abort(async {
                     self.buffer.push(chunk);
                     self.entered.notify_one();
@@ -999,7 +1000,7 @@ mod controller_futures {
             for _ in 0..3 {
                 let (controller, woken_tx) = (controller.clone(), woken_tx.clone());
                 spawn(async move {
-                    controller.abort_future().await;
+                    controller.signal().aborted_future().await;
                     let _ = woken_tx.send(());
                 });
             }
@@ -1093,10 +1094,13 @@ mod waking {
             let left = [
                 ("closed", wakers_left_by(writer.closed())),
                 ("ready", wakers_left_by(writer.ready())),
-                ("abort_future", wakers_left_by(controller.abort_future())),
+                (
+                    "aborted_future",
+                    wakers_left_by(controller.signal().aborted_future()),
+                ),
                 (
                     "with_abort",
-                    wakers_left_by(controller.with_abort(std::future::pending::<()>())),
+                    wakers_left_by(controller.signal().with_abort(std::future::pending::<()>())),
                 ),
             ];
             assert_eq!(left.map(|(_, count)| count), [0; 4], "{left:?}");

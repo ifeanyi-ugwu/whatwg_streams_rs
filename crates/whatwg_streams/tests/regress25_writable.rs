@@ -380,7 +380,7 @@ mod order {
             _chunk: u32,
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
-            if controller.is_aborted() {
+            if controller.signal().aborted() {
                 return Err("aborted before the write".into());
             }
             Ok(())

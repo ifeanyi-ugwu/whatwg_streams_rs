@@ -161,8 +161,8 @@ async fn abort_rejects_queued_writes_but_in_flight_finishes() {
 }
 
 // "a sink interrupted mid-write can read the abort reason from the controller"
-// abort_future()/with_abort() tell a sink *that* it was aborted; abort_reason()
-// tells it *why*. A sink parked on abort_future() during an in-flight write must
+// aborted_future()/with_abort() tell a sink *that* it was aborted; reason()
+// tells it *why*. A sink parked on aborted_future() during an in-flight write must
 // see the reason passed to writer.abort().
 #[cfg(feature = "send")]
 #[tokio::test]
@@ -178,8 +178,8 @@ async fn sink_reads_abort_reason_during_in_flight_write() {
             _chunk: u32,
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
-            controller.abort_future().await;
-            let reason = controller.abort_reason();
+            controller.signal().aborted_future().await;
+            let reason = controller.signal().reason();
             *self.observed.lock().unwrap() = reason.as_ref().map(ToString::to_string);
             Err(reason.unwrap_or(StreamError::Aborted))
         }
@@ -192,7 +192,7 @@ async fn sink_reads_abort_reason_during_in_flight_write() {
     .spawn(tokio::spawn);
     let writer = stream.get_writer();
 
-    // Enqueue a write; it parks in the sink on abort_future(). Hold the future so
+    // Enqueue a write; it parks in the sink on aborted_future(). Hold the future so
     // its completion channel stays open until abort resolves it.
     let _writing = writer.write(1u32);
     tokio::task::yield_now().await;
@@ -203,7 +203,7 @@ async fn sink_reads_abort_reason_during_in_flight_write() {
     assert_eq!(
         observed.lock().unwrap().as_deref(),
         Some("mid-write reason"),
-        "sink must observe the abort reason via controller.abort_reason()"
+        "sink must observe the abort reason via controller.signal().reason()"
     );
 }
 

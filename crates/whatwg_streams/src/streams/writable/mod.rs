@@ -458,7 +458,7 @@ impl<T> WritableObserver<T> {
 ///
 /// - [`get_writer`](Self::get_writer) turns the stream into its writer, and
 ///   [`release_lock`](WritableStreamDefaultWriter::release_lock) turns that back into the stream.
-/// - [`pipe_to`](super::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
+/// - [`pipe_to`](crate::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
 ///
 /// Code that shares a stream shares the writer, in an `Arc` or an `Rc`: its methods take `&self`.
 ///
@@ -492,7 +492,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     ///
     /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
-    /// [`WritableStreamDefaultController::abort_future`] to give up early, `close` included.
+    /// [`WritableStreamDefaultController::signal`] to give up early, `close` included.
     pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.handle.abort(reason).await
     }
@@ -600,7 +600,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
 /// called once `close` has started**: the outcome of `close` decides how the stream ends,
 /// and an `abort()` that arrives in the meantime waits for that outcome and returns it. A
 /// `close` that may take long can still react to such an abort by watching
-/// [`abort_future`](WritableStreamDefaultController::abort_future) on a controller cloned
+/// the [`signal`](WritableStreamDefaultController::signal) of a controller cloned
 /// in `start`.
 ///
 /// For cleanup that must run no matter how the stream ends — normal close, abort, or

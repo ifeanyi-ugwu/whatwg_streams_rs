@@ -57,9 +57,9 @@ holds a stream holds an unlocked one. The `compile_fail` doctests of `get_reader
 
 `WritableStreamDefaultController.signal` exposes a DOM `AbortSignal` (`.aborted`,
 `.reason`, `instanceof AbortSignal`, event-target semantics). The behavioural core
-is modelled in Rust: `controller.abort_future()` / `with_abort()` cover `.aborted`
-(react to an in-flight abort) and `controller.abort_reason()` covers `.reason` (the
-reason carried end to end). What stays untranslatable is the DOM object *surface* —
+is modelled in Rust: `controller.signal()` returns the crate's `AbortSignal`, whose
+`aborted()`, `aborted_future()` and `with_abort()` cover `.aborted` (react to an in-flight
+abort) and whose `reason()` covers `.reason` (the reason carried end to end). What stays untranslatable is the DOM object *surface* —
 `instanceof AbortSignal`, `addEventListener`, `throwIfAborted()` — which is a host
 type, not a stream behaviour. Tests asserting against that surface have no binding.
 

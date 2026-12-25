@@ -186,3 +186,73 @@ mod strategies {
         });
     }
 }
+
+mod abort_signal {
+    use super::*;
+    use whatwg_streams::{
+        AbortController, ReadableSource, StreamPipeOptions, WritableSink, WritableStream,
+        WritableStreamDefaultController,
+    };
+
+    struct Idle;
+
+    impl ReadableSource<u32> for Idle {}
+
+    /// Discards its chunks. For each one it first runs a pipe that ends only with the sink's signal.
+    struct Nested;
+
+    impl WritableSink<u32> for Nested {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            let mut source = ReadableStream::builder(Idle).spawn(spawn);
+            let mut destination = WritableStream::builder(Unused).spawn(spawn);
+            let options = StreamPipeOptions::new().signal(controller.signal());
+            source.pipe_to(&mut destination, Some(options)).await
+        }
+    }
+
+    struct Unused;
+
+    impl WritableSink<u32> for Unused {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_sink_passes_its_signal_to_a_pipe() {
+        run(|| async {
+            let reason = StreamError::from("stop");
+            let writer = WritableStream::builder(Nested).spawn(spawn).get_writer();
+            let write = writer.write(1);
+
+            timeout(writer.abort(Some(reason.clone()))).await.unwrap();
+
+            assert_eq!(timeout(write).await, Err(reason));
+        });
+    }
+
+    #[test]
+    fn with_abort_returns_the_reason_or_the_result() {
+        run(|| async {
+            let controller = AbortController::new();
+            let signal = controller.signal();
+            assert_eq!(timeout(signal.with_abort(async { 1 })).await, Ok(1));
+
+            let reason = StreamError::from("stop");
+            let stopped = signal.with_abort(std::future::pending::<()>());
+            controller.abort(Some(reason.clone()));
+
+            assert_eq!(timeout(stopped).await, Err(reason));
+            // Whatever is ready wins over a signal that has fired.
+            assert_eq!(timeout(signal.with_abort(async { 2 })).await, Ok(2));
+        });
+    }
+}
