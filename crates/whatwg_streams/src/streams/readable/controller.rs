@@ -1,8 +1,10 @@
 use super::StreamError;
-use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
-use crate::streams::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
+use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
+use crate::streams::shared::{
+    StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
+};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
-use parking_lot::{Mutex, ReentrantMutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::VecDeque,
     mem,
@@ -10,7 +12,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-// ----------- Controller Messages -----------
 pub(super) enum ControllerMsg<T> {
     Enqueue {
         chunk: T,
@@ -63,9 +64,9 @@ impl<T> Inbox<T> {
 /// Only the task moves the stream to closed or errored. Everything here can be read or awaited
 /// without the task's help, which is what lets a waiter find out that the task has died.
 pub(super) struct SharedState<T> {
-    /// Reentrant because `size()` is user code that may hold a controller for this stream and
-    /// enqueue on it.
-    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
+    /// No lock is held during `size()`, which is user code and may enqueue on this stream or on
+    /// another one.
+    strategy: BoxedStrategy<T>,
     high_water_mark: usize,
     /// Chunks a `read()` would get at once. Unlike the inbox's `queued_size`, this leaves out
     /// chunks the task has yet to process, since an earlier read may be waiting for those.
@@ -95,10 +96,10 @@ pub(super) struct SharedState<T> {
 }
 
 impl<T> SharedState<T> {
-    pub(super) fn new(strategy: BoxedStrategyStatic<T>) -> Self {
+    pub(super) fn new(strategy: BoxedStrategy<T>) -> Self {
         Self {
             high_water_mark: strategy.high_water_mark(),
-            strategy: ReentrantMutex::new(strategy),
+            strategy,
             readable_chunks: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             errored: AtomicBool::new(false),
@@ -150,7 +151,7 @@ impl<T> SharedState<T> {
     /// The caller keeps the size and hands it to [`uncount`](Self::uncount), because `size()` may
     /// answer differently the next time.
     pub(super) fn measure(&self, chunk: &T) -> usize {
-        self.strategy.lock().size(chunk)
+        self.strategy.size(chunk)
     }
 
     pub(super) fn count(&self, size: usize) {
@@ -307,10 +308,15 @@ impl<T> SharedState<T> {
     }
 }
 
-// ----------- Controllers -----------
+/// How a [`ReadableSource`](super::ReadableSource) puts chunks into its stream, and closes or errors
+/// it.
+///
+/// A clone can be kept outside the source, to push chunks without waiting for `pull()`.
 pub struct ReadableStreamDefaultController<T: MaybeSend + 'static> {
     pub(super) shared: SharedPtr<SharedState<T>>,
 }
+
+debug_by_name!([T: MaybeSend + 'static] ReadableStreamDefaultController<T>);
 
 impl<T: MaybeSend + 'static> Clone for ReadableStreamDefaultController<T> {
     fn clone(&self) -> Self {
@@ -350,6 +356,10 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             || self.shared.errored.load(Ordering::Acquire)
     }
 
+    /// Ends the stream once its queue is empty. Until then the chunks in it can still be read, and
+    /// [`error`](Self::error) and a reader's `cancel()` still discard them.
+    ///
+    /// Fails if the stream is already closing, closed or errored.
     pub fn close(&self) -> StreamResult<()> {
         self.request_end(ControllerMsg::Close)
             .map_err(|_refused| self.refusal())
@@ -396,7 +406,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             .map_err(|_refused| self.refusal())
     }
 
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    /// Errors the stream and discards the queue. Does nothing if it has already closed or errored.
+    ///
+    /// A [`close`](Self::close) that is still waiting for the queue to drain does not count as closed,
+    /// and the error replaces it.
+    pub fn error(&self, error: StreamError) {
         // Spec §3.6.5: error() takes effect while the state is "readable". A close() whose queue
         // is still draining stays "readable" (closing), so error() must still apply then — hence
         // this does NOT gate on `close_requested` (unlike enqueue/close). Only a closed, errored,
@@ -411,7 +425,6 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             }
             applies
         });
-        Ok(())
     }
 
     /// The error the stream has failed with, if its task has applied one or died.

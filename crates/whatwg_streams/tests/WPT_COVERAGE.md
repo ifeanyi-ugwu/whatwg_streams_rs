@@ -57,9 +57,9 @@ holds a stream holds an unlocked one. The `compile_fail` doctests of `get_reader
 
 `WritableStreamDefaultController.signal` exposes a DOM `AbortSignal` (`.aborted`,
 `.reason`, `instanceof AbortSignal`, event-target semantics). The behavioural core
-is modelled in Rust: `controller.abort_future()` / `with_abort()` cover `.aborted`
-(react to an in-flight abort) and `controller.abort_reason()` covers `.reason` (the
-reason carried end to end). What stays untranslatable is the DOM object *surface* —
+is modelled in Rust: `controller.signal()` returns the crate's `AbortSignal`, whose
+`aborted()`, `aborted_future()` and `with_abort()` cover `.aborted` (react to an in-flight
+abort) and whose `reason()` covers `.reason` (the reason carried end to end). What stays untranslatable is the DOM object *surface* —
 `instanceof AbortSignal`, `addEventListener`, `throwIfAborted()` — which is a host
 type, not a stream behaviour. Tests asserting against that surface have no binding.
 
@@ -186,8 +186,9 @@ close (`controller_error_beats_queued_close`).
 Count/byte-length strategy construction is exercised by every `CountQueuingStrategy::new`
 call. `floating-point-total-queue-size.any.js` is untranslatable (integer `usize` queue
 total, no f64 drift), and `reentrant-strategy.any.js` falls under the reentrancy-inside-`size()`
-skip (see transform strategies below) — `QueuingStrategy::size(&self, &T) -> usize` is a pure
-function with no stream access.
+skip (see transform strategies below). `QueuingStrategy::size(&self, &T) -> usize` is not given the
+stream. One that captures a controller can use it, because no lock is held during the call
+(`strategies_on_two_threads_do_not_deadlock` in `public_surface.rs`).
 
 ### `writable-streams/general.any.js`
 
@@ -343,7 +344,8 @@ even under readable-side backpressure (explicit readable HWM 0), via
 `closing_writable_closes_readable_under_backpressure` — the explicit-backpressure
 complement to `closing_writable_closes_readable` (which relies on the spec-default HWM 0).
 
-Skipped: identity-default construction (the trait requires a transform method);
+Skipped: identity-default construction (a transformer is always given, and `IdentityTransformer` is
+the one the spec uses by default);
 method-as-method / `.apply`-`.call` `this`-binding; the `readableType`/`writableType`
 constructor guards; synchronous constructor throwing (construction is infallible — a
 start() rejection errors the stream instead); subclassing; and properties /
@@ -403,7 +405,10 @@ There is no `respondWithNewView()` or `autoAllocateChunkSize`, and no
 `enqueue-with-detached-buffer`, `non-transferable-buffers`, `respond-after-enqueue`, and
 `construct-byob-request`, have no Rust API surface — they test buffer detaching,
 transferable buffers, view element types (`Uint16Array`/`Uint32Array`),
-`respondWithNewView`, invalidated requests, and direct BYOBReader construction.
+`respondWithNewView`, invalidated requests, and direct BYOBReader construction. Two of their
+argument checks do apply. An empty chunk and an empty `read_owned` buffer are refused, where the spec
+throws a `TypeError` (`empty_enqueue_is_an_error` and `empty_read_owned_is_an_error` in
+`public_surface.rs`). `read(&mut [])` returns 0, as `std::io::Read` does, where the spec rejects.
 
 Covered behaviours (existing suite plus additions): default and BYOB reads, EOF,
 cancel with reason, start/pull rejection erroring reads, a

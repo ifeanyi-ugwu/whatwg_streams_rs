@@ -70,10 +70,11 @@ fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
 }
 
 #[tokio_localset_test::localset_test]
-async fn test_builder_spawn_ref() {
+async fn test_builder_spawn_by_reference() {
+    let spawner = &spawn_local_fn;
     let stream = TransformStream::builder(DoubleTransformer)
         .readable_strategy(CountQueuingStrategy::new(1)) // buffer to await write before read
-        .spawn_ref(&spawn_local_fn);
+        .spawn(spawner);
 
     let (readable, writable) = stream.split();
     let writer = writable.get_writer();
@@ -87,10 +88,11 @@ async fn test_builder_spawn_ref() {
 }
 
 #[tokio_localset_test::localset_test]
-async fn test_builder_spawn_parts_ref() {
+async fn test_builder_spawn_parts_by_reference() {
+    let spawner = &spawn_local_fn;
     let stream = TransformStream::builder(DoubleTransformer)
         .readable_strategy(CountQueuingStrategy::new(1)) // buffer to await write before read
-        .spawn_parts_ref(&spawn_local_fn, &spawn_local_fn, &spawn_local_fn);
+        .spawn_parts(spawner, spawner, spawner);
 
     let (readable, writable) = stream.split();
     let writer = writable.get_writer();

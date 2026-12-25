@@ -180,10 +180,7 @@ mod pipe {
                 assert!(poll!(Box::pin(dest.close())).is_pending());
                 timeout(sink.started.notified()).await;
 
-                let options = StreamPipeOptions {
-                    prevent_close,
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().prevent_close(prevent_close);
                 let result = timeout(source.pipe_to(&mut dest, Some(options))).await;
                 assert_eq!(result, Err(StreamError::Closed), "{prevent_close}");
                 assert_eq!(taken.load(SeqCst), 0, "{prevent_close}");
@@ -201,10 +198,7 @@ mod pipe {
             let mut source = ReadableStream::builder(push.clone()).spawn(spawn);
             let sink = SlowClose::default();
             let mut dest = WritableStream::builder(sink.clone()).spawn(spawn);
-            let options = || StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            };
+            let options = || StreamPipeOptions::new().prevent_close(true);
             let mut pipe = Box::pin(source.pipe_to(&mut dest, Some(options())));
             assert!(poll!(&mut pipe).is_pending());
             settle().await;
@@ -234,16 +228,13 @@ mod pipe {
                 let mut source = ReadableStream::builder(push.clone()).spawn(spawn);
                 let sink = SlowClose::default();
                 let mut dest = WritableStream::builder(sink.clone()).spawn(spawn);
-                let options = StreamPipeOptions {
-                    prevent_cancel,
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().prevent_cancel(prevent_cancel);
                 let mut pipe = Box::pin(source.pipe_to(&mut dest, Some(options)));
                 assert!(poll!(&mut pipe).is_pending());
                 settle().await;
                 assert!(poll!(&mut pipe).is_pending());
 
-                push.controller().error("source".into()).unwrap();
+                push.controller().error("source".into());
                 settle().await;
                 let controller = sink.controller.lock().unwrap().clone().unwrap();
                 controller.error("destination".into());
@@ -297,7 +288,7 @@ mod pipe {
 
             let controller = captured.lock().unwrap().clone().unwrap();
             controller.enqueue(vec![1]).unwrap();
-            controller.error("boom".into()).unwrap();
+            controller.error("boom".into());
             assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
             assert_eq!(log.events(), ["write [1]"]);
         });
@@ -331,7 +322,7 @@ mod pipe {
             assert!(poll!(&mut pipe).is_pending());
             settle().await;
 
-            push.controller().error("boom".into()).unwrap();
+            push.controller().error("boom".into());
             assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
             assert_eq!(log.events(), ["abort Some(\"boom\")"]);
         });
@@ -364,12 +355,9 @@ mod pipe {
                 let mut source = ReadableStream::builder(push.clone()).spawn(spawn);
                 let mut dest = WritableStream::builder(Broken).spawn(spawn);
                 settle().await;
-                push.controller().error("source".into()).unwrap();
+                push.controller().error("source".into());
                 settle().await;
-                let options = StreamPipeOptions {
-                    prevent_cancel,
-                    ..Default::default()
-                };
+                let options = StreamPipeOptions::new().prevent_cancel(prevent_cancel);
                 let result = timeout(source.pipe_to(&mut dest, Some(options))).await;
                 assert_eq!(outcome(result), Err("source".into()), "{prevent_cancel}");
             }
@@ -533,10 +521,7 @@ mod pipe {
     #[test]
     fn prevent_close_waits_for_writes() {
         run(|| async {
-            let options = StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_close(true);
             let (result, events) =
                 end_source_with_writes_queued(options, None, |c| c.close().unwrap()).await;
             assert_eq!(result, Ok(()));
@@ -547,13 +532,9 @@ mod pipe {
     #[test]
     fn prevent_abort_waits_for_writes() {
         run(|| async {
-            let options = StreamPipeOptions {
-                prevent_abort: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_abort(true);
             let (result, events) =
-                end_source_with_writes_queued(options, None, |c| c.error("boom".into()).unwrap())
-                    .await;
+                end_source_with_writes_queued(options, None, |c| c.error("boom".into())).await;
             assert_eq!(result, Err("boom".into()));
             assert_eq!(events, ["write 1", "write 2", "write 3", "returned"]);
         });
@@ -562,10 +543,9 @@ mod pipe {
     #[test]
     fn source_error_aborts_only_after_queued_writes() {
         run(|| async {
-            let (result, events) = end_source_with_writes_queued(Default::default(), None, |c| {
-                c.error("boom".into()).unwrap()
-            })
-            .await;
+            let (result, events) =
+                end_source_with_writes_queued(Default::default(), None, |c| c.error("boom".into()))
+                    .await;
             assert_eq!(result, Err("boom".into()));
             assert_eq!(
                 events,
@@ -583,10 +563,7 @@ mod pipe {
     #[test]
     fn prevent_close_reports_a_write_that_fails_after_the_source_closed() {
         run(|| async {
-            let options = StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_close(true);
             let (result, events) =
                 end_source_with_writes_queued(options, Some(3), |c| c.close().unwrap()).await;
             assert_eq!(result, Err("disk full".into()));
@@ -663,10 +640,7 @@ mod pipe {
     fn a_signal_rejects_queued_writes_at_once() {
         run(|| async {
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let (result, events) =
                 stop_during_first_write(options, |_| controller.abort(None)).await;
             assert_eq!(result, outcome(Err(StreamError::Aborted)));
@@ -678,11 +652,9 @@ mod pipe {
     fn a_signal_with_prevent_abort_waits_for_writes() {
         run(|| async {
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                prevent_abort: true,
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new()
+                .prevent_abort(true)
+                .signal(controller.signal());
             let (result, events) =
                 stop_during_first_write(options, |_| controller.abort(None)).await;
             assert!(result.is_err());
@@ -697,10 +669,7 @@ mod pipe {
             let mut source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
             let mut dest = WritableStream::builder(sink.clone()).spawn(spawn);
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let pipe = source.pipe_to(&mut dest, Some(options));
             let stop = async {
                 sink.started.notified().await;
@@ -724,10 +693,7 @@ mod pipe {
             let writes = sink.writes.clone();
             let mut dest = WritableStream::builder(sink).spawn(spawn);
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let pipe = source.pipe_to(&mut dest, Some(options));
             let drive = async {
                 settle().await;
@@ -791,10 +757,7 @@ mod pipe {
         })
         .spawn(spawn);
         let controller = AbortController::new();
-        let options = StreamPipeOptions {
-            signal: Some(controller.signal()),
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().signal(controller.signal());
         let mut pipe = Box::pin(source.pipe_to(&mut dest, Some(options)));
         assert!(poll!(&mut pipe).is_pending());
         settle().await;
@@ -871,7 +834,7 @@ mod tee {
                 settle().await;
                 push.controller().enqueue(1).unwrap();
                 settle().await;
-                push.controller().error("boom".into()).unwrap();
+                push.controller().error("boom".into());
                 for branch in [first, second] {
                     let reader = branch.get_reader();
                     let closed = timeout(reader.closed()).await;
@@ -996,7 +959,7 @@ mod tee {
         run(|| async {
             let chunks: Vec<_> = (0..100).map(Arc::new).collect();
             let weak: Vec<_> = chunks.iter().map(Arc::downgrade).collect();
-            let source = ReadableStream::from_iterator(chunks.into_iter()).spawn(spawn);
+            let source = ReadableStream::from_iterator(chunks).spawn(spawn);
             let (kept, dropped) = source.tee().spawn(spawn);
             let reader = kept.get_reader();
 
@@ -1144,7 +1107,7 @@ mod byte_tee {
         run(|| async {
             let idle = Idle::default();
             let source = ReadableStream::builder_bytes(idle.clone())
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn);
             let (first, second) = source.tee().spawn(spawn);
             let first = first.get_reader();
@@ -1169,7 +1132,7 @@ mod byte_tee {
                 let (first, second) = source
                     .tee()
                     .backpressure_mode(mode)
-                    .strategy(CountQueuingStrategy::new(0))
+                    .high_water_mark(0)
                     .spawn(spawn);
                 // One branch through each kind of reader.
                 let first = first.get_reader();
@@ -1257,7 +1220,7 @@ mod byte_tee {
             let (fast, slow) = source
                 .tee()
                 .backpressure_mode(BackpressureMode::SlowestConsumer)
-                .strategy(CountQueuingStrategy::new(1))
+                .high_water_mark(1)
                 .spawn(spawn);
             let reader = fast.get_reader();
             let first = timeout(reader.read()).await.unwrap();
@@ -1332,13 +1295,10 @@ mod byte_tee {
         run(|| async {
             let captured = Arc::<Mutex<Option<ReadableByteStreamController>>>::default();
             let source = ReadableStream::builder_bytes(One(captured.clone())).spawn(spawn);
-            let (first, second) = source
-                .tee()
-                .strategy(CountQueuingStrategy::new(1))
-                .spawn(spawn);
+            let (first, second) = source.tee().high_water_mark(1).spawn(spawn);
             settle().await;
             let controller = captured.lock().unwrap().clone().unwrap();
-            controller.error("boom".into()).unwrap();
+            controller.error("boom".into());
             for branch in [first, second] {
                 let reader = branch.get_reader();
                 let closed = timeout(reader.closed()).await;
@@ -1352,7 +1312,7 @@ mod byte_tee {
         run(|| async {
             let bytes = ThreeBytes::default();
             let source = ReadableStream::builder_bytes(bytes.clone())
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn);
             let (first, second) = source.tee().spawn(spawn);
             settle().await;
@@ -1401,10 +1361,7 @@ mod parallel {
             let mut dest = WritableStream::builder(Count(written.clone()))
                 .strategy(CountQueuingStrategy::new(1 + round % 5))
                 .spawn(tokio::spawn);
-            let options = StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_close(true);
             assert_eq!(
                 timeout(source.pipe_to(&mut dest, Some(options))).await,
                 Ok(())
@@ -1439,10 +1396,7 @@ mod parallel {
             let mut source = ReadableStream::from_iterator(0..10).spawn(tokio::spawn);
             let mut dest =
                 WritableStream::builder(SlowToClose(written.clone())).spawn(tokio::spawn);
-            let options = StreamPipeOptions {
-                prevent_close: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_close(true);
             let stop = async {
                 for _ in 0..round % 30 {
                     yield_now().await;
@@ -1505,7 +1459,7 @@ mod parallel {
                     std::hint::spin_loop();
                 }
                 if fail {
-                    controller.error("boom".into()).unwrap();
+                    controller.error("boom".into());
                 } else {
                     controller.close().unwrap();
                 }

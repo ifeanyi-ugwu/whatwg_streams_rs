@@ -1,13 +1,9 @@
 use super::Completion;
 use crate::platform::SharedPtr;
 use crate::streams::error::StreamError;
-use crate::streams::shared::{StreamResult, WakerSet};
+use crate::streams::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use futures::channel::mpsc::UnboundedSender;
-use futures::future::{Either, poll_fn, select};
-use parking_lot::RwLock;
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::Poll;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct ControllerMsg {
     /// How many requests the stream had accepted by then. See [`Requests`].
@@ -41,27 +37,32 @@ impl Requests {
     }
 }
 
+/// How a [`WritableSink`](super::WritableSink) errors its stream, and learns that it has been aborted.
+///
+/// A clone can be kept outside the sink.
 #[derive(Clone)]
 pub struct WritableStreamDefaultController {
     tx: UnboundedSender<ControllerMsg>,
     requests: Requests,
-    abort_requested: SharedPtr<AtomicBool>,
-    abort_reason: SharedPtr<RwLock<Option<StreamError>>>,
-    abort_wakers: WakerSet,
+    abort: AbortController,
 }
+
+debug_by_name!(WritableStreamDefaultController);
 
 impl WritableStreamDefaultController {
     pub(super) fn new(sender: UnboundedSender<ControllerMsg>, requests: Requests) -> Self {
         Self {
             tx: sender,
             requests,
-            abort_requested: SharedPtr::new(AtomicBool::new(false)),
-            abort_reason: SharedPtr::new(RwLock::new(None)),
-            abort_wakers: WakerSet::new(),
+            abort: AbortController::new(),
         }
     }
 
-    /// Signal an error on the stream
+    /// Errors the stream: it takes no more chunks, and queued writes reject with `error` once the sink has
+    /// finished the call in progress. Neither [`close`](super::WritableSink::close) nor
+    /// [`abort`](super::WritableSink::abort) is called.
+    ///
+    /// Does nothing if the stream has already closed or errored.
     pub fn error(&self, error: StreamError) {
         // ignore send failure if receiver is dropped
         let _ = self.send(Failure::Error(error));
@@ -82,92 +83,11 @@ impl WritableStreamDefaultController {
         self.send(Failure::Abort { reason, completion })
     }
 
-    /// Returns `true` if the stream has been aborted.
+    /// The signal that fires when the stream is aborted, while the sink still has a call running.
     ///
-    /// This is a synchronous check of the abort flag.
-    pub fn is_aborted(&self) -> bool {
-        self.abort_requested.load(Ordering::Acquire)
-    }
-
-    /// The reason the stream was aborted, if any.
-    ///
-    /// `None` until the stream is aborted, and `None` when it was aborted
-    /// without a reason. A sink reacting to [`abort_future()`] or
-    /// [`with_abort()`] can read this to learn *why* it was aborted.
-    ///
-    /// [`abort_future()`]: Self::abort_future
-    /// [`with_abort()`]: Self::with_abort
-    pub fn abort_reason(&self) -> Option<StreamError> {
-        self.abort_reason.read().clone()
-    }
-
-    /// Fires the abort signal that the sink's running call can watch. Later calls do
-    /// nothing, so the reason a sink has read stays the reason.
-    ///
-    /// The reason is stored before the flag so a waiter that observes the flag also sees
-    /// the reason.
-    pub(super) fn request_abort(&self, reason: Option<StreamError>) {
-        if self.is_aborted() {
-            return;
-        }
-        *self.abort_reason.write() = reason;
-        self.abort_requested.store(true, Ordering::Release);
-        self.abort_wakers.wake_all();
-    }
-
-    /// Returns a future that resolves once the stream is aborted.
-    ///
-    /// # Usage
-    ///
-    /// Sink implementors should `select!` on this future alongside their actual write work,
-    /// so they can stop promptly if the stream aborts. It does not borrow the controller, so
-    /// it can move into a spawned task.
-    ///
-    /// ```
-    /// # use whatwg_streams::{StreamError, StreamResult, WritableSink, WritableStreamDefaultController};
-    /// # struct FileSink;
-    /// # impl FileSink {
-    /// #     async fn save(&mut self, _chunk: Vec<u8>) -> StreamResult<()> { Ok(()) }
-    /// # }
-    /// impl WritableSink<Vec<u8>> for FileSink {
-    ///     async fn write(
-    ///         &mut self,
-    ///         chunk: Vec<u8>,
-    ///         controller: &mut WritableStreamDefaultController,
-    ///     ) -> StreamResult<()> {
-    ///         tokio::select! {
-    ///             _ = controller.abort_future() => {
-    ///                 Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
-    ///             }
-    ///             saved = self.save(chunk) => saved,
-    ///         }
-    ///     }
-    /// }
-    /// ```
-    pub fn abort_future(&self) -> impl Future<Output = ()> + use<> {
-        let waiter = self.abort_wakers.slot();
-        let flag = self.abort_requested.clone();
-        poll_fn(move |cx| {
-            if flag.load(Ordering::Acquire) {
-                return Poll::Ready(());
-            }
-            waiter.register(cx.waker());
-            // The abort may have fired between the check and the registration.
-            if flag.load(Ordering::Acquire) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-    }
-
-    /// Races a future against the abort signal.
-    ///
-    /// If the abort fires first, drops the future and returns the abort's reason, or
-    /// [`StreamError::Aborted`] if it has none. Otherwise, returns the result of the future wrapped
-    /// in `Ok`.
-    ///
-    /// # Example
+    /// A call that may take long can stop early with [`AbortSignal::with_abort`], or by passing the
+    /// signal to a pipe of its own. The stream waits for the running call before it calls
+    /// [`WritableSink::abort`](super::WritableSink::abort).
     ///
     /// ```
     /// # use whatwg_streams::{StreamResult, WritableSink, WritableStreamDefaultController};
@@ -182,27 +102,17 @@ impl WritableStreamDefaultController {
     ///         controller: &mut WritableStreamDefaultController,
     ///     ) -> StreamResult<()> {
     ///         // The first `?` returns the abort, and the inner result is the save's own.
-    ///         controller.with_abort(self.save(chunk)).await?
+    ///         controller.signal().with_abort(self.save(chunk)).await?
     ///     }
     /// }
     /// ```
-    pub fn with_abort<F, T>(
-        &self,
-        fut: F,
-    ) -> impl Future<Output = Result<T, StreamError>> + use<F, T>
-    where
-        F: Future<Output = T>,
-    {
-        let abort = self.abort_future();
-        let controller = self.clone();
-        async move {
-            futures::pin_mut!(fut, abort);
-            match select(fut, abort).await {
-                Either::Left((value, _)) => Ok(value),
-                Either::Right(((), _)) => {
-                    Err(controller.abort_reason().unwrap_or(StreamError::Aborted))
-                }
-            }
-        }
+    pub fn signal(&self) -> AbortSignal {
+        self.abort.signal()
+    }
+
+    /// Fires the [`signal`](Self::signal). Later calls do nothing, so the reason a sink has read
+    /// stays the reason.
+    pub(super) fn request_abort(&self, reason: Option<StreamError>) {
+        self.abort.abort(reason);
     }
 }

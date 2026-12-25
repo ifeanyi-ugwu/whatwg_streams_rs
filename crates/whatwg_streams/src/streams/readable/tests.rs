@@ -111,7 +111,7 @@ async fn propagates_source_errors() {
                 controller.enqueue(42)?;
                 Ok(())
             } else {
-                controller.error("Source error".into())?;
+                controller.error("Source error".into());
                 Ok(())
             }
         }
@@ -387,7 +387,7 @@ async fn controller_errors_stream_correctly() {
                 *self.sent_items.borrow_mut() = true;
                 Ok(())
             } else {
-                controller.error("Controller error".into())?;
+                controller.error("Controller error".into());
                 Ok(())
             }
         }

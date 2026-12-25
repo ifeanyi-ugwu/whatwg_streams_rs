@@ -1,11 +1,14 @@
 use super::error::StreamError;
 use crate::platform::SharedPtr;
-use futures::future::poll_fn;
+use futures::future::{Either, poll_fn, select};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
+/// What a call on a stream, or a hook of a source, sink or transformer, returns.
 pub type StreamResult<T> = Result<T, StreamError>;
 
 /// How much more a queue can take before it reaches its high-water mark, or the nearest value to
@@ -92,6 +95,19 @@ impl Drop for WakerSlot {
     }
 }
 
+/// Implements `Debug` with the name of the type alone. A derive would ask for `Debug` of the chunk, the
+/// source or the sink, and few of those have it.
+macro_rules! debug_by_name {
+    ($([$($generics:tt)*])? $name:ident $($rest:tt)*) => {
+        impl $(<$($generics)*>)? std::fmt::Debug for $name $($rest)* {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+pub(crate) use debug_by_name;
+
 #[derive(Default)]
 struct AbortInner {
     aborted: AtomicBool,
@@ -101,18 +117,21 @@ struct AbortInner {
 
 /// Read-only side of an abort, handed to whoever needs to react to it.
 ///
-/// Pass one to [`pipe_to`] via [`StreamPipeOptions::signal`] to make the pipe
-/// abortable. Unlike `futures::future::AbortRegistration`, the reason supplied
-/// to [`AbortController::abort`] survives here: [`pipe_to`] reads it back with
+/// A sink gets one from [`WritableStreamDefaultController::signal`]. Pass one to [`pipe_to`] via
+/// [`StreamPipeOptions::signal`] to make the pipe abortable.
+///
+/// Unlike `futures::future::AbortRegistration`, the reason supplied to
+/// [`AbortController::abort`] survives here: [`pipe_to`] reads it back with
 /// [`reason()`], passes it to the source's `cancel()` and the destination's
 /// `abort()`, and returns it as its own error.
 ///
 /// Clones share one abort state, so a signal can be observed from several
 /// places at once.
 ///
-/// [`pipe_to`]: crate::streams::ReadableStream::pipe_to
-/// [`StreamPipeOptions::signal`]: crate::streams::StreamPipeOptions::signal
+/// [`pipe_to`]: crate::ReadableStream::pipe_to
+/// [`StreamPipeOptions::signal`]: crate::StreamPipeOptions::signal
 /// [`reason()`]: AbortSignal::reason
+/// [`WritableStreamDefaultController::signal`]: crate::WritableStreamDefaultController::signal
 #[derive(Clone, Default)]
 pub struct AbortSignal {
     inner: SharedPtr<AbortInner>,
@@ -133,7 +152,7 @@ impl AbortSignal {
 
     /// A future that resolves once the signal is aborted (immediately if it
     /// already has been).
-    pub fn aborted_future(&self) -> impl Future<Output = ()> + 'static {
+    pub fn aborted_future(&self) -> impl Future<Output = ()> + use<> {
         let inner = self.inner.clone();
         let waiter = inner.wakers.slot();
         poll_fn(move |cx| {
@@ -149,6 +168,38 @@ impl AbortSignal {
                 Poll::Pending
             }
         })
+    }
+
+    /// Races a future against the signal.
+    ///
+    /// If the signal fires first, drops the future and returns the reason, or
+    /// [`StreamError::Aborted`] if there is none. Otherwise returns what the future does, in an `Ok`. A
+    /// future that is ready at once wins, even if the signal has fired already.
+    ///
+    /// The result does not borrow the signal, and can move into a task of its own.
+    ///
+    /// ```
+    /// use whatwg_streams::{AbortController, StreamError};
+    ///
+    /// # futures::executor::block_on(async {
+    /// let controller = AbortController::new();
+    /// let answer = controller.signal().with_abort(std::future::pending::<u32>());
+    /// controller.abort(None);
+    ///
+    /// assert_eq!(answer.await, Err(StreamError::Aborted));
+    /// # });
+    /// ```
+    pub fn with_abort<F: Future>(
+        &self,
+        fut: F,
+    ) -> impl Future<Output = StreamResult<F::Output>> + use<F> {
+        let signal = self.clone();
+        async move {
+            match select(pin!(fut), pin!(signal.aborted_future())).await {
+                Either::Left((output, _)) => Ok(output),
+                Either::Right(((), _)) => Err(signal.reason().unwrap_or(StreamError::Aborted)),
+            }
+        }
     }
 
     /// First abort wins; later calls are no-ops so the reason can't be
@@ -168,6 +219,15 @@ impl AbortSignal {
     }
 }
 
+impl fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbortSignal")
+            .field("aborted", &self.aborted())
+            .field("reason", &self.reason())
+            .finish()
+    }
+}
+
 /// Trigger side of an abort.
 ///
 /// Hand the paired [`AbortSignal`] (from [`signal()`]) to an abortable
@@ -176,7 +236,7 @@ impl AbortSignal {
 ///
 /// [`signal()`]: AbortController::signal
 /// [`abort()`]: AbortController::abort
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AbortController {
     signal: AbortSignal,
 }

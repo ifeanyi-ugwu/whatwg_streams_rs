@@ -1,18 +1,24 @@
 use super::{WritableSink, WritableStream};
-use crate::platform::MaybeSend;
+use crate::platform::{MaybeSend, MaybeSync};
+use crate::streams::shared::debug_by_name;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
 
+/// Sets up a [`WritableStream`], which [`spawn`](Self::spawn) or [`prepare`](Self::prepare) makes.
+/// [`WritableStream::builder`] returns it.
+#[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct WritableStreamBuilder<T, Sink>
 where
     T: MaybeSend + 'static,
     Sink: WritableSink<T> + 'static,
 {
     sink: Sink,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
+    strategy: crate::platform::BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> T>,
 }
+
+debug_by_name!([T: MaybeSend + 'static, Sink: WritableSink<T> + 'static] WritableStreamBuilder<T, Sink>);
 
 impl<T: MaybeSend + 'static, Sink> WritableStreamBuilder<T, Sink>
 where
@@ -26,7 +32,11 @@ where
         }
     }
 
-    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    /// Sets how much a writer can write ahead of the sink. The default is one chunk.
+    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.strategy = Box::new(s);
         self
     }
@@ -36,20 +46,14 @@ where
         WritableStream::new_inner(self.sink, self.strategy)
     }
 
-    /// Spawn with an owned spawner function
+    /// Hands the stream's task to `spawn_fn` and returns the stream.
+    ///
+    /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
+    /// drop, such as `smol::spawn`, has to detach it:
+    /// `.spawn(|task| smol::spawn(task).detach())`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, fut) = self.prepare();
-        spawn_fn(Box::pin(fut));
-        stream
-    }
-
-    /// Spawn using a static spawner function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> WritableStream<T>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
         let (stream, fut) = self.prepare();
         spawn_fn(Box::pin(fut));

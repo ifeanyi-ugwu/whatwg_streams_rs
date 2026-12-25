@@ -4,34 +4,32 @@ mod controller;
 mod handle;
 mod pipe;
 mod reader;
+mod sources;
 mod task;
 mod tee;
 
 pub use self::{
-    builder::{ReadableStreamBuilder, TryAsyncStreamSource},
+    builder::ReadableStreamBuilder,
     byte::{ByobRequest, ReadableByteStreamController, ReadableStreamBYOBReader},
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},
     reader::ReadableStreamDefaultReader,
-    tee::{BackpressureMode, TeeBuilder, TeeConfig, TeeSource},
+    tee::{BackpressureMode, TeeBuilder},
 };
-pub use super::{
-    byte_source_trait::ReadableByteSource,
-    byte_state::ByteStreamState,
-    error::StreamError,
-    transform::{TransformReadableSource, TransformStream},
-    writable::{WritableSink, WritableStream},
+use super::{
+    byte_source_trait::ReadableByteSource, byte_state::ByteStreamState, error::StreamError,
+    transform::TransformStream, writable::WritableStream,
 };
 
 use self::{
     controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
-use super::shared::StreamResult;
+use super::shared::{StreamResult, debug_by_name};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
     io::AsyncRead,
-    stream::{Stream, StreamExt},
+    stream::Stream,
 };
 use std::{
     future::Future,
@@ -47,7 +45,12 @@ enum StreamState {
     Errored,
 }
 
+/// The kind of a stream of any chunks.
+#[derive(Debug)]
 pub struct DefaultStream;
+
+/// The kind of a stream of bytes, which can be read into buffers of the reader's.
+#[derive(Debug)]
 pub struct ByteStream;
 
 mod sealed {
@@ -59,6 +62,7 @@ mod sealed {
 /// The kind of a [`ReadableStream`]: [`DefaultStream`] or [`ByteStream`]. No other type can
 /// implement it.
 pub trait StreamTypeMarker: sealed::Sealed + MaybeSend + 'static {
+    /// What a source is given to put chunks into its stream.
     type Controller<T: MaybeSend + 'static>: MaybeSend + MaybeSync + Clone + 'static;
 
     /// The controller, for a stream type whose state lives behind the default controller. Lets the
@@ -91,6 +95,9 @@ impl StreamTypeMarker for ByteStream {
 /// became, is dropped, even if `start` or `pull` is still running. Put cleanup that must always
 /// happen in `Drop`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
+    /// Called once, when the stream's task first runs. The stream is not pulled until this finishes, and
+    /// fails if this does. To push chunks from outside [`pull`](Self::pull), keep a clone of the
+    /// controller.
     fn start(
         &mut self,
         #[allow(unused)] controller: &mut ReadableStreamDefaultController<T>,
@@ -170,6 +177,8 @@ pub struct ReadableStream<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultS
     poll_read: PollRead<T>,
 }
 
+debug_by_name!([T: MaybeSend + 'static, K: StreamTypeMarker] ReadableStream<T, K>);
+
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn from_handle(handle: ReadableHandle<T, K>) -> Self {
         Self {
@@ -184,6 +193,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
         self.handle
     }
 
+    /// Tells the source to stop, and discards the chunks still queued. Returns what the source's
+    /// [`cancel`](ReadableSource::cancel) returned.
+    ///
+    /// The source is not called if the stream has already ended: a closed stream returns `Ok` and a
+    /// failed one its error.
     pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.handle.cancel(reason).await
     }
@@ -289,52 +303,6 @@ impl<T: MaybeSend + 'static> AsyncRead for ReadableStream<T, ByteStream> {
         let result = ready!(read.poll_read_into(cx, buf));
         *in_flight = None;
         Poll::Ready(result.map_err(Into::into))
-    }
-}
-
-pub struct IteratorSource<I: MaybeSend + 'static> {
-    iter: I,
-}
-
-impl<I: MaybeSend + 'static, T: MaybeSend + 'static> ReadableSource<T> for IteratorSource<I>
-where
-    I: Iterator<Item = T> + MaybeSend + 'static,
-{
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<T>,
-    ) -> StreamResult<()> {
-        let Some(item) = self.iter.next() else {
-            return controller.close();
-        };
-        controller.enqueue(item)?;
-        // Closing now, if the iterator can tell, spares the reader another read to find the end.
-        // Calling `next()` to find out could block, with this item still undelivered.
-        if self.iter.size_hint().1 == Some(0) {
-            controller.close()?;
-        }
-        Ok(())
-    }
-}
-
-pub struct AsyncStreamSource<S: MaybeSend + 'static> {
-    stream: S,
-}
-
-impl<S: MaybeSend + 'static, T: MaybeSend + 'static> ReadableSource<T> for AsyncStreamSource<S>
-where
-    S: Stream<Item = T> + Unpin + MaybeSend + 'static,
-{
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<T>,
-    ) -> StreamResult<()> {
-        if let Some(item) = self.stream.next().await {
-            controller.enqueue(item)?;
-        } else {
-            controller.close()?;
-        }
-        Ok(())
     }
 }
 

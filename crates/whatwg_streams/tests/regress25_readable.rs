@@ -679,7 +679,7 @@ mod cancel_order {
     fn an_error_wins_over_a_later_cancel() {
         run(|| async {
             for queued in [0, 1] {
-                let error = |controller: &Controller| controller.error("boom".into()).unwrap();
+                let error = |controller: &Controller| controller.error("boom".into());
                 let (outcome, cancels) = cancel_after(queued, error).await;
                 assert_eq!(outcome.unwrap_err().to_string(), "boom", "{queued} queued");
                 assert_eq!(cancels, 0, "{queued} queued");

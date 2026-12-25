@@ -307,10 +307,7 @@ async fn main() {
     LocalSet::new()
         .run_until(async {
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
 
             let mut source = ReadableStream::from_iterator(0..).spawn(spawn_local);
             let mut destination = WritableStream::builder(StopAfter {
@@ -462,6 +459,8 @@ async fn main() {
 }
 ```
 
+A byte stream always counts bytes. Its builder takes the mark alone, as `.high_water_mark(bytes)`.
+
 ## Errors
 
 Operations return `StreamError`. Its `Other` variant wraps an error from your
@@ -470,7 +469,7 @@ The remaining variants name what happened to the stream, such as `Aborted`,
 `Closed` or `TaskDropped`, or a value that a call cannot take.
 
 `impl_stream_error_from!` lets `?` convert your own error types, and
-`try_from_stream` takes any `Unpin` stream of `Result`s whose error converts.
+`try_from_stream` takes any stream of `Result`s whose error converts.
 `downcast_ref` gives such an error back with its own type, also at the far end of a
 pipeline:
 

@@ -44,6 +44,8 @@ impl AbortSignal { fn reason(&self) -> Option<StreamError>; }
 impl WritableStreamDefaultController { fn abort_reason(&self) -> Option<StreamError>; }
 ```
 
+[ADR 0004](0004-public-surface.md) replaces the last of these with `controller.signal().reason()`.
+
 **The reason is the error.** `abort(Some(e))` fails the stream with `e` itself.
 `StreamError::Aborted` carries nothing, and is what an abort without a reason fails with.
 Wrapping the reason, as `Aborted(Some(e))`, would add a layer for each pipe the error
@@ -142,7 +144,7 @@ Costs and limits:
 | `reason.as_deref()` | `reason.map(\|r\| r.to_string())`, and `.as_deref()` on that |
 | `reason.unwrap_or_default()` | `reason.map(\|r\| r.to_string()).unwrap_or_default()` |
 | `matches!(error, StreamError::Aborted(_))` | `signal.aborted()`, or a comparison with the reason. `StreamError::Aborted` matches only an abort without one |
-| `Err(StreamError::Aborted(controller.abort_reason()))` in a sink | `Err(controller.abort_reason().unwrap_or(StreamError::Aborted))` |
+| `Err(StreamError::Aborted(controller.abort_reason()))` in a sink | `Err(controller.signal().reason().unwrap_or(StreamError::Aborted))` |
 | `StreamError::Other(e) => e.downcast_ref::<E>()` | `error.downcast_ref::<E>()` |
 | `StreamError::Other(e.into())` with a boxed error | `StreamError::other_boxed(e)` |
 | `error.source()` to reach the wrapped error | `error.downcast_ref::<E>()` |

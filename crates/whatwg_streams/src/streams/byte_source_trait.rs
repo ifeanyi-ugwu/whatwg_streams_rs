@@ -7,6 +7,9 @@ use crate::platform::MaybeSend;
 /// became, is dropped, even if `start` or `pull` is still running. It is also dropped once the stream
 /// has closed or errored and no call is running. Put cleanup that must always happen in `Drop`.
 pub trait ReadableByteSource: MaybeSend + 'static {
+    /// Called once, when the stream's task first runs. The stream is not pulled until this finishes, and
+    /// fails if this does. To push chunks from outside [`pull`](Self::pull), keep a clone of the
+    /// controller.
     fn start(
         &mut self,
         #[allow(unused)] controller: &mut ReadableByteStreamController,

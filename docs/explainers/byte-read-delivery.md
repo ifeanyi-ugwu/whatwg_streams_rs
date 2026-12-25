@@ -101,6 +101,8 @@ justified. Two things follow:
 - A pull that produces nothing is not repeated, even though the read that wanted it still
   waits. An idle source is called once, and then has to enqueue when it has something. Polling
   the same read again, or getting a buffer back from a dropped request, does not ask again.
+  `enqueue` refuses an empty chunk, as the spec does. Such a pull would otherwise produce nothing,
+  and leave the read waiting with no sign of why.
 - A read that arrives while a pull is running is not forgotten. Its request is still set when
   the pull ends.
 

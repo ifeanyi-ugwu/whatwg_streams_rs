@@ -19,7 +19,7 @@ use std::{
 ///
 /// No waker is woken and no chunk is dropped under that lock. Either can run user code that calls
 /// back into the stream.
-pub struct ByteStreamState {
+pub(crate) struct ByteStreamState {
     inner: Mutex<ByteInner>,
     ready_wakers: WakerSet,
     closed_wakers: WakerSet,
@@ -395,8 +395,6 @@ impl ByteStreamState {
         result
     }
 
-    // ----------- For the controllers -----------
-
     pub(crate) fn desired_size(&self) -> Option<isize> {
         let inner = self.inner.lock();
         match inner.state {
@@ -415,6 +413,11 @@ impl ByteStreamState {
     }
 
     pub(crate) fn enqueue(&self, chunk: Bytes) -> StreamResult<()> {
+        if chunk.is_empty() {
+            return Err(StreamError::InvalidArgument(
+                "enqueue() must be given at least one byte; close() ends the stream",
+            ));
+        }
         // Taken only if it is accepted, so that a refused chunk drops after the lock is released.
         let mut chunk = Some(chunk);
         self.update(|inner, effects| {
@@ -424,7 +427,7 @@ impl ByteStreamState {
                 State::Closed => return Err(StreamError::Closed),
                 State::Errored(_) => return Err(StreamError::Errored),
             }
-            let Some(chunk) = chunk.take_if(|chunk| !chunk.is_empty()) else {
+            let Some(chunk) = chunk.take() else {
                 return Ok(());
             };
             inner.queued += chunk.len() as u64;
@@ -518,8 +521,6 @@ impl ByteStreamState {
         })
     }
 
-    // ----------- For the task -----------
-
     pub(crate) fn mark_started(&self) {
         self.update(|inner, effects| {
             if !inner.started {
@@ -577,8 +578,6 @@ impl ByteStreamState {
             inner.serve(effects);
         });
     }
-
-    // ----------- For the readers -----------
 
     /// `None` while the stream is still open.
     fn outcome(&self) -> Option<StreamResult<()>> {
@@ -640,10 +639,9 @@ impl ByteStreamState {
         buf: BytesMut,
     ) -> StreamResult<(BytesMut, usize)> {
         if buf.is_empty() {
-            return match self.outcome() {
-                Some(Err(err)) => Err(err),
-                _ => Ok((buf, 0)),
-            };
+            return Err(StreamError::InvalidArgument(
+                "read_owned() fills the length of its buffer, which is 0; use BytesMut::zeroed(n)",
+            ));
         }
         let mut read = ByteRead::new(self.clone());
         let mut buf = Some(buf);

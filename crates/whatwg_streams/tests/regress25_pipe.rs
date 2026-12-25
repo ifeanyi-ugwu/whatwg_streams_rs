@@ -104,7 +104,7 @@ fn tee_bytes(mode: BackpressureMode, high_water_mark: usize, last: u32) -> Tee<B
     .spawn(spawn)
     .tee()
     .backpressure_mode(mode)
-    .strategy(CountQueuingStrategy::new(high_water_mark))
+    .high_water_mark(high_water_mark)
     .spawn(spawn);
     Tee {
         fast: fast.get_reader(),
@@ -464,10 +464,7 @@ impl WritableSink<u32> for Writing {
 }
 
 fn with_signal(controller: &AbortController) -> Option<StreamPipeOptions> {
-    Some(StreamPipeOptions {
-        signal: Some(controller.signal()),
-        ..Default::default()
-    })
+    Some(StreamPipeOptions::new().signal(controller.signal()))
 }
 
 /// What a pipe returns once this controller has stopped it.
@@ -524,7 +521,7 @@ fn a_signal_that_fires_while_the_pipe_runs_outranks_the_failure_it_causes() {
     impl QueuingStrategy<Bytes> for StopsWhenMeasured {
         fn size(&self, _chunk: &Bytes) -> usize {
             self.controller.abort(Some("stop".into()));
-            self.source.error("request failed".into()).unwrap();
+            self.source.error("request failed".into());
             1
         }
 
@@ -586,7 +583,7 @@ fn a_fired_signal_leaves_a_failing_destination_alone() {
         let mut source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
         let pipe = source.pipe_to(&mut dest, with_signal(&controller));
         assert_eq!(timeout(pipe).await, stopped(&controller));
-        assert!(!sink.controller().is_aborted());
+        assert!(!sink.controller().signal().aborted());
         sink.finish.notify_one();
     });
 }
@@ -603,7 +600,7 @@ fn a_fired_signal_ends_the_write_of_a_destination_that_has_failed() {
             controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
             *self.0.lock().unwrap() = Some(controller.clone());
-            controller.abort_future().await;
+            controller.signal().aborted_future().await;
             Err("write stopped".into())
         }
     }
@@ -659,7 +656,8 @@ impl ReadableSource<u32> for FailsInStart {
         &mut self,
         controller: &mut ReadableStreamDefaultController<u32>,
     ) -> StreamResult<()> {
-        controller.error("source".into())
+        controller.error("source".into());
+        Ok(())
     }
 }
 
@@ -715,10 +713,7 @@ fn a_destination_that_is_still_failing_reports_its_own_error() {
             let result = pipe_between_failed_ends(settle_first, false, Default::default()).await;
             assert_eq!(result, Err("destination".into()), "{settle_first}");
 
-            let options = StreamPipeOptions {
-                prevent_abort: true,
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().prevent_abort(true);
             let result = pipe_between_failed_ends(settle_first, false, options).await;
             assert_eq!(result, Err("source".into()), "{settle_first}");
         }

@@ -153,7 +153,7 @@ async fn processes_sink_operations_in_order() {
     sink_handle.start_send_unpin("item2".to_string()).unwrap();
     sink_handle.start_send_unpin("item3".to_string()).unwrap();
 
-    sink_handle.flush().await.unwrap();
+    SinkExt::flush(&mut sink_handle).await.unwrap();
 
     let received = sink.get_received_items();
     assert_eq!(received, vec!["item1", "item2", "item3"]);
@@ -332,7 +332,7 @@ async fn flush_waits_for_all_pending_writes() {
     sink_handle.start_send_unpin("item3".to_string()).unwrap();
 
     let start = std::time::Instant::now();
-    sink_handle.flush().await.unwrap();
+    SinkExt::flush(&mut sink_handle).await.unwrap();
     let elapsed = start.elapsed();
 
     assert!(

@@ -143,7 +143,7 @@ async fn controller_error_puts_stream_in_errored_state() {
             &mut self,
             controller: &mut ReadableStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.error("controller error".into())?;
+            controller.error("controller error".into());
             Ok(())
         }
     }
@@ -177,7 +177,7 @@ async fn controller_error_rejects_pending_read() {
         ) -> StreamResult<()> {
             self.fire.notified().await;
             *self.errored.lock().unwrap() = true;
-            controller.error("fired error".into())?;
+            controller.error("fired error".into());
             Ok(())
         }
     }
@@ -269,7 +269,7 @@ async fn controller_error_rejects_closed_promise() {
             &mut self,
             controller: &mut ReadableStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.error("bad".into())?;
+            controller.error("bad".into());
             Ok(())
         }
     }
@@ -293,8 +293,8 @@ async fn controller_surplus_error_is_noop_first_wins() {
             &mut self,
             controller: &mut ReadableStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.error("first".into())?;
-            let _ = controller.error("second".into());
+            controller.error("first".into());
+            controller.error("second".into());
             Ok(())
         }
     }
@@ -324,7 +324,7 @@ async fn controller_error_after_close_is_noop() {
         ) -> StreamResult<()> {
             controller.close()?;
             // Error after close — must be ignored by the implementation
-            let _ = controller.error("too late".into());
+            controller.error("too late".into());
             Ok(())
         }
     }
@@ -360,7 +360,7 @@ async fn controller_desired_size_is_none_after_error() {
         ) -> StreamResult<()> {
             // Clone shares Arc-backed atomics — reads correct value once task updates them
             *self.captured.lock().unwrap() = Some(controller.clone());
-            controller.error("err".into())?;
+            controller.error("err".into());
             Ok(())
         }
     }
@@ -805,7 +805,7 @@ async fn default_controller_desired_size_when_closed_and_errored() {
             &mut self,
             controller: &mut ReadableStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.error("boom".into())?;
+            controller.error("boom".into());
             *self.after_error.lock().unwrap() = controller.desired_size();
             Ok(())
         }
@@ -919,7 +919,7 @@ async fn controller_enqueue_on_errored_stream_returns_error() {
         ) -> StreamResult<()> {
             // error() sets error_requested synchronously before sending ControllerMsg::Error,
             // so enqueue() in the same frame sees error_requested=true and returns Err.
-            controller.error("boom".into())?;
+            controller.error("boom".into());
             let ok = controller.enqueue(99u32).is_ok();
             *self.enqueue_result.lock().unwrap() = Some(ok);
             Ok(())

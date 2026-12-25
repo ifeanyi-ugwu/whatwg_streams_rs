@@ -5,19 +5,19 @@ mod task;
 mod writer;
 
 pub use self::{
-    builder::WritableStreamBuilder, controller::WritableStreamDefaultController,
+    builder::WritableStreamBuilder, controller::WritableStreamDefaultController, io::FromByteSlice,
     writer::WritableStreamDefaultWriter,
 };
 
 use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
-use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
+use super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
+use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
-use parking_lot::{Mutex, ReentrantMutex};
+use parking_lot::Mutex;
 use pin_project::pin_project;
 use std::future::Future;
 use std::task::{Context, Poll};
@@ -49,9 +49,9 @@ impl StreamState {
 struct Shared<T> {
     status: Mutex<Status>,
     requests: Requests,
-    /// Handles measure their own chunks. Reentrant because `size()` is user code that may hold
-    /// a writer for this stream and use it.
-    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
+    /// Handles measure their own chunks. No lock is held during `size()`, which is user code and may
+    /// use a writer of this stream or of another one.
+    strategy: BoxedStrategy<T>,
     high_water_mark: usize,
     ready_wakers: WakerSet,
     closed_wakers: WakerSet,
@@ -95,10 +95,10 @@ impl Status {
 }
 
 impl<T> Shared<T> {
-    fn new(strategy: BoxedStrategyStatic<T>, requests: Requests) -> Self {
+    fn new(strategy: BoxedStrategy<T>, requests: Requests) -> Self {
         Self {
             high_water_mark: strategy.high_water_mark(),
-            strategy: ReentrantMutex::new(strategy),
+            strategy,
             status: Mutex::new(Status {
                 state: StreamState::Writable,
                 closing: false,
@@ -358,7 +358,7 @@ impl<T> WritableHandle<T> {
 
     /// Hands a chunk to the task, however full the queue is.
     fn submit_write(&self, chunk: T, completion: Option<Completion>) -> Result<(), Refused<T>> {
-        let size = self.shared.strategy.lock().size(&chunk);
+        let size = self.shared.strategy.size(&chunk);
         let request = match self.shared.accept(size) {
             Ok(request) => request,
             Err(error) => return Err(Refused { chunk, error }),
@@ -458,7 +458,7 @@ impl<T> WritableObserver<T> {
 ///
 /// - [`get_writer`](Self::get_writer) turns the stream into its writer, and
 ///   [`release_lock`](WritableStreamDefaultWriter::release_lock) turns that back into the stream.
-/// - [`pipe_to`](super::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
+/// - [`pipe_to`](crate::ReadableStream::pipe_to) borrows the stream for as long as the pipe runs.
 ///
 /// Code that shares a stream shares the writer, in an `Arc` or an `Rc`: its methods take `&self`.
 ///
@@ -480,6 +480,8 @@ pub struct WritableStream<T: MaybeSend + 'static> {
     ready_waiter: WakerSlot,
 }
 
+debug_by_name!([T: MaybeSend + 'static] WritableStream<T>);
+
 impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Abort the stream: it takes no more chunks, and the sink's [`abort`](WritableSink::abort)
     /// runs once the write in progress, if any, has finished. Queued writes then reject with
@@ -492,13 +494,29 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     ///
     /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
-    /// [`WritableStreamDefaultController::abort_future`] to give up early, `close` included.
+    /// [`WritableStreamDefaultController::signal`] to give up early, `close` included.
     pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.handle.abort(reason).await
     }
 
+    /// Closes the stream once every accepted chunk is written. See
+    /// [`WritableStreamDefaultWriter::close`].
     pub async fn close(&self) -> StreamResult<()> {
         self.handle.close().await
+    }
+
+    /// Waits until every chunk accepted so far has been written by the sink. See
+    /// [`WritableStreamDefaultWriter::flush`].
+    ///
+    /// `stream.flush()` calls this method rather than the ones of `futures::SinkExt` and
+    /// `futures::AsyncWriteExt`, which would be ambiguous where both traits are in scope.
+    pub async fn flush(&self) -> StreamResult<()> {
+        let (completion, result) = oneshot::channel();
+        self.handle
+            .send_command(StreamCommand::Flush { completion })?;
+        result
+            .await
+            .unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
     /// Turns the stream into its writer. [`release_lock`](WritableStreamDefaultWriter::release_lock)
@@ -600,7 +618,7 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
 /// called once `close` has started**: the outcome of `close` decides how the stream ends,
 /// and an `abort()` that arrives in the meantime waits for that outcome and returns it. A
 /// `close` that may take long can still react to such an abort by watching
-/// [`abort_future`](WritableStreamDefaultController::abort_future) on a controller cloned
+/// the [`signal`](WritableStreamDefaultController::signal) of a controller cloned
 /// in `start`.
 ///
 /// For cleanup that must run no matter how the stream ends — normal close, abort, or

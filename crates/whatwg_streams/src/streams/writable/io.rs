@@ -2,10 +2,13 @@ use super::{PendingFlush, StreamCommand, StreamState, WritableStream};
 use crate::platform::MaybeSend;
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
+use bytes::{Bytes, BytesMut};
 use futures::channel::oneshot;
 use futures::{AsyncWrite, FutureExt};
 use std::io::{Error as IoError, ErrorKind};
 use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
@@ -90,9 +93,72 @@ fn io_error(error: StreamError) -> IoError {
     }
 }
 
+/// A chunk that can be made by copying bytes.
+///
+/// A [`WritableStream`] of such chunks is an [`AsyncWrite`], and makes one chunk of each write.
+/// Implement it for a chunk type of your own to use a stream of them that way:
+///
+/// ```
+/// use whatwg_streams::{Bytes, FromByteSlice};
+///
+/// struct Frame {
+///     payload: Bytes,
+/// }
+///
+/// impl FromByteSlice for Frame {
+///     fn from_byte_slice(bytes: &[u8]) -> Self {
+///         Self {
+///             payload: Bytes::from_byte_slice(bytes),
+///         }
+///     }
+/// }
+/// ```
+// A bound of `for<'a> From<&'a [u8]>` would leave out `Bytes`, which has only
+// `From<&'static [u8]>`, because it takes such a slice without a copy.
+pub trait FromByteSlice {
+    /// `bytes` is never empty when the stream calls this.
+    fn from_byte_slice(bytes: &[u8]) -> Self;
+}
+
+impl FromByteSlice for Vec<u8> {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        bytes.into()
+    }
+}
+
+impl FromByteSlice for Box<[u8]> {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        bytes.into()
+    }
+}
+
+impl FromByteSlice for Rc<[u8]> {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        bytes.into()
+    }
+}
+
+impl FromByteSlice for Arc<[u8]> {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        bytes.into()
+    }
+}
+
+impl FromByteSlice for Bytes {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        Self::copy_from_slice(bytes)
+    }
+}
+
+impl FromByteSlice for BytesMut {
+    fn from_byte_slice(bytes: &[u8]) -> Self {
+        bytes.into()
+    }
+}
+
 impl<T> AsyncWrite for WritableStream<T>
 where
-    T: for<'a> From<&'a [u8]> + MaybeSend + 'static,
+    T: FromByteSlice + MaybeSend + 'static,
 {
     /// Takes the bytes as one chunk as soon as the queue has room, without waiting for the
     /// sink. If the sink then fails to write them, the next write, flush or close says so.
@@ -106,7 +172,7 @@ where
         }
         ready!(self.handle.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
         self.handle
-            .submit_write(T::from(buf), None)
+            .submit_write(T::from_byte_slice(buf), None)
             .map_err(|refused| io_error(refused.error))?;
         Poll::Ready(Ok(buf.len()))
     }

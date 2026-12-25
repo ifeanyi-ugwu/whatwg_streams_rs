@@ -6,9 +6,6 @@
 //! - `send` feature (default): Uses Arc and requires Send+Sync bounds
 //! - `local` feature: Uses Rc and removes Send+Sync requirements
 
-// ============================================================================
-// MULTI-THREADED (send feature - default)
-// ============================================================================
 #[cfg(feature = "send")]
 pub use std::sync::Arc as SharedPtr;
 
@@ -36,14 +33,8 @@ pub type PlatformBoxFutureStatic<T> =
 
 // Type alias for boxed QueuingStrategy trait objects
 #[cfg(feature = "send")]
-pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send + 'static>;
+pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send + Sync>;
 
-#[cfg(feature = "send")]
-pub type BoxedStrategyStatic<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send>;
-
-// ============================================================================
-// SINGLE-THREADED (local feature)
-// ============================================================================
 #[cfg(feature = "local")]
 pub use std::rc::Rc as SharedPtr;
 
@@ -70,7 +61,4 @@ pub type PlatformBoxFutureStatic<T> =
 
 // Type alias for boxed QueuingStrategy trait objects without Send
 #[cfg(feature = "local")]
-pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + 'static>;
-
-#[cfg(feature = "local")]
-pub type BoxedStrategyStatic<T> = Box<dyn crate::streams::QueuingStrategy<T>>;
+pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T>>;

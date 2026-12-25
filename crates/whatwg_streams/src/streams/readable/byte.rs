@@ -4,9 +4,8 @@ use super::{
     ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
 };
 use crate::platform::{PlatformBoxFuture, SharedPtr};
-use crate::streams::QueuingStrategy;
 use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::StreamResult;
+use crate::streams::shared::{StreamResult, debug_by_name};
 use bytes::{Bytes, BytesMut};
 use futures::{
     channel::{
@@ -53,8 +52,10 @@ pub struct ReadableByteStreamController {
     byte_state: SharedPtr<ByteStreamState>,
 }
 
+debug_by_name!(ReadableByteStreamController);
+
 impl ReadableByteStreamController {
-    pub fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
+    fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
         Self { byte_state }
     }
 
@@ -74,19 +75,21 @@ impl ReadableByteStreamController {
         self.byte_state.close()
     }
 
-    /// Adds bytes to the stream, for a waiting read or for the queue. An empty chunk is ignored.
+    /// Adds bytes to the stream, for a waiting read or for the queue.
     ///
     /// `Bytes`, `Vec<u8>` and `&'static [u8]` move in without a copy. Fails once the stream is
     /// closing, closed or errored. Dropping the stream, or the reader it became, closes it too, which
     /// is how a source that pushes from outside `pull()` finds out that nobody is left to read.
+    ///
+    /// An empty chunk fails with [`StreamError::InvalidArgument`] and changes nothing. After reading
+    /// 0 bytes from a file or a socket, call [`close`](Self::close).
     pub fn enqueue(&self, chunk: impl Into<Bytes>) -> StreamResult<()> {
         self.byte_state.enqueue(chunk.into())
     }
 
     /// Errors the stream and discards the queue. Does nothing if it has already closed or errored.
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    pub fn error(&self, error: StreamError) {
         self.byte_state.error(error);
-        Ok(())
     }
 
     /// If a [`read_owned`](ReadableStreamBYOBReader::read_owned) is waiting, returns its buffer for
@@ -122,6 +125,8 @@ pub struct ByobRequest {
     buffer: Option<BytesMut>,
     byte_state: SharedPtr<ByteStreamState>,
 }
+
+debug_by_name!(ByobRequest);
 
 impl ByobRequest {
     /// Hand the filled buffer back to the waiting reader; `n` is the number of
@@ -161,10 +166,10 @@ impl Drop for ByobRequest {
 impl ReadableStream<Bytes, ByteStream> {
     pub(crate) fn new_bytes_inner<Source: ReadableByteSource>(
         source: Source,
-        strategy: Box<dyn QueuingStrategy<Bytes> + 'static>,
+        high_water_mark: usize,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let state = ByteStreamState::new(strategy.high_water_mark());
+        let state = ByteStreamState::new(high_water_mark);
         let controller = ReadableByteStreamController::new(state.clone());
         let task = ByteStreamTask::new(source, state.clone(), command_rx);
 
@@ -192,12 +197,16 @@ impl ReadableStream<Bytes, ByteStream> {
 /// reads into buffers of the caller's. Dropping the reader drops the stream with it.
 pub struct ReadableStreamBYOBReader(ReadableHandle<Bytes, ByteStream>);
 
+debug_by_name!(ReadableStreamBYOBReader);
+
 impl ReadableStreamBYOBReader {
-    pub async fn closed(&self) -> Result<(), StreamError> {
+    /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
+    pub async fn closed(&self) -> StreamResult<()> {
         self.0.byte_stream().closed().await
     }
 
-    pub async fn cancel(&self, reason: Option<StreamError>) -> Result<(), StreamError> {
+    /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns 0 bytes.
+    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.0.cancel(reason).await
     }
 
@@ -222,9 +231,13 @@ impl ReadableStreamBYOBReader {
     ///
     /// `BytesMut` is the transfer unit — Rust's analog of a transferred
     /// `ArrayBuffer`: ownership leaves the caller for the duration and returns
-    /// here, so the source can fill it safely across tasks. The buffer's length
-    /// bounds how many bytes a single read takes; `freeze()` the result for
+    /// here, so the source can fill it safely across tasks. `freeze()` the result for
     /// zero-copy onward use, or reuse the buffer across reads.
+    ///
+    /// The buffer's length bounds how many bytes a single read takes, and its capacity does not
+    /// count. A buffer of length 0, such as `BytesMut::with_capacity(n)` returns, fails with
+    /// [`StreamError::InvalidArgument`], because an `n` of 0 would read as the end of the stream.
+    /// `BytesMut::zeroed(n)` has a length of `n`.
     ///
     /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
     /// them. With several reads in flight, a read that already has later bytes keeps them, and the

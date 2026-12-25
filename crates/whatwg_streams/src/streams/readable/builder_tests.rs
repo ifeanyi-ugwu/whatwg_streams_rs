@@ -57,9 +57,10 @@ fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
 }
 
 #[tokio_localset_test::localset_test]
-async fn builder_spawn_ref_works_with_function_pointer() {
+async fn builder_spawn_takes_a_function_by_reference() {
     let source = TestSource::new(vec!["reference".to_string()]);
-    let stream = ReadableStream::builder(source).spawn_ref(&spawn_local_fn);
+    let spawner = &spawn_local_fn;
+    let stream = ReadableStream::builder(source).spawn(spawner);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("reference".to_string()));
@@ -83,7 +84,7 @@ async fn builder_accepts_custom_strategy() {
 #[tokio_localset_test::localset_test]
 async fn builds_from_vec_data() {
     let data = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-    let stream = ReadableStreamBuilder::from_vec(data).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_vec(data).spawn(tokio::task::spawn_local);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("a".to_string()));
@@ -95,8 +96,7 @@ async fn builds_from_vec_data() {
 #[tokio_localset_test::localset_test]
 async fn builds_from_iterator_data() {
     let numbers = vec![1, 2, 3];
-    let stream =
-        ReadableStreamBuilder::from_iterator(numbers.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(numbers).spawn(tokio::task::spawn_local);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));
@@ -108,7 +108,7 @@ async fn builds_from_iterator_data() {
 #[tokio_localset_test::localset_test]
 async fn builds_from_async_stream() {
     let async_stream = futures::stream::iter(vec!["x", "y", "z"]);
-    let stream = ReadableStreamBuilder::from_stream(async_stream).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_stream(async_stream).spawn(tokio::task::spawn_local);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some("x"));

@@ -3,10 +3,10 @@ use super::{
     ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError,
     StreamTypeMarker,
 };
-use crate::platform::{MaybeSend, SharedPtr};
+use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use crate::streams::byte_state::ByteStreamState;
-use crate::streams::shared::StreamResult;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy};
+use crate::streams::shared::{StreamResult, debug_by_name};
+use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::{
     future::{Either, maybe_done, poll_fn, select},
@@ -22,33 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-// ===== Tee implementation =====
-//
 // The tee follows the spec model (whatwg ReadableStreamDefaultTee): the coordinator
 // reads one chunk from the source and enqueues it directly into both branch
 // controllers. Each branch is a real ReadableStream whose only buffer is its own
 // queue, so pulling is gated by the branches' real `desiredSize` — pull counts are
 // exact and backpressure is automatic. Each branch's `TeeSource` is a pure signal that
 // asks the coordinator for a chunk when the branch wants data.
-
-#[derive(Debug, Clone)]
-pub struct TeeConfig {
-    pub backpressure_mode: BackpressureMode,
-    pub branch1_hwm: Option<usize>,
-    pub branch2_hwm: Option<usize>,
-    pub max_buffer_per_branch: Option<usize>,
-}
-
-impl Default for TeeConfig {
-    fn default() -> Self {
-        Self {
-            backpressure_mode: BackpressureMode::Unbounded,
-            branch1_hwm: None,
-            branch2_hwm: None,
-            max_buffer_per_branch: Some(1000),
-        }
-    }
-}
 
 /// How the tee decides when to pull, when the two branches consume at different rates.
 ///
@@ -65,6 +44,7 @@ impl Default for TeeConfig {
 /// chunk ends even if the other one is full. A source that closes only when it is pulled again
 /// after its last chunk has not closed yet, and that pull waits for space like any other.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
     ///
@@ -227,7 +207,7 @@ trait TeeBranch<T>: Clone {
     /// Wakes `waker` once `desired_size()` has grown.
     fn wake_on_room(&self, waker: &Waker);
     fn close(&self) -> StreamResult<()>;
-    fn error(&self, error: StreamError) -> StreamResult<()>;
+    fn error(&self, error: StreamError);
 }
 
 impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T> {
@@ -243,8 +223,8 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     fn close(&self) -> StreamResult<()> {
         ReadableStreamDefaultController::close(self)
     }
-    fn error(&self, error: StreamError) -> StreamResult<()> {
-        ReadableStreamDefaultController::error(self, error)
+    fn error(&self, error: StreamError) {
+        ReadableStreamDefaultController::error(self, error);
     }
 }
 
@@ -261,16 +241,15 @@ impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
     fn close(&self) -> StreamResult<()> {
         ByteStreamState::close(self)
     }
-    fn error(&self, error: StreamError) -> StreamResult<()> {
+    fn error(&self, error: StreamError) {
         ByteStreamState::error(self, error);
-        Ok(())
     }
 }
 
 /// The source of one tee branch. It holds no buffer: its `pull()` only signals the
 /// coordinator that this branch wants a chunk, and the coordinator enqueues into the
 /// branch's controller externally. The branch's own queue is the single buffer.
-pub struct TeeSource<T: MaybeSend + 'static> {
+struct TeeSource<T: MaybeSend + 'static> {
     shared: SharedPtr<TeeShared>,
     /// Which branch this is, as an index into [`TeeState::branches`].
     branch: usize,
@@ -421,7 +400,7 @@ where
 
     fn error_branches(&self, err: StreamError) {
         for branch in &self.branches {
-            let _ = branch.error(err.clone());
+            branch.error(err.clone());
         }
     }
 
@@ -561,6 +540,9 @@ fn tee_sources<T: MaybeSend + 'static>(
     (source(0), source(1))
 }
 
+/// Sets up the two branches of a [`tee`](ReadableStream::tee), which `spawn`, `spawn_parts` or
+/// `prepare` makes.
+#[must_use = "nothing reads the stream until `spawn` or `prepare` makes the branches"]
 pub struct TeeBuilder<T, K = DefaultStream>
 where
     T: MaybeSend + Clone + 'static,
@@ -569,9 +551,11 @@ where
     mode: BackpressureMode,
     stream: ReadableStream<T, K>,
     /// `None` takes the default, which depends on the type of stream.
-    branch1_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
-    branch2_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
+    branch1_strategy: Option<crate::platform::BoxedStrategy<T>>,
+    branch2_strategy: Option<crate::platform::BoxedStrategy<T>>,
 }
+
+debug_by_name!([T: MaybeSend + Clone + 'static, K: StreamTypeMarker] TeeBuilder<T, K>);
 
 impl<T, K> TeeBuilder<T, K>
 where
@@ -587,20 +571,18 @@ where
         }
     }
 
-    fn strategy_or_default(
-        strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
-        high_water_mark: usize,
-    ) -> crate::platform::BoxedStrategyStatic<T> {
-        strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(high_water_mark)))
-    }
-
+    /// Sets how the branches share the demand on the source. The default is
+    /// [`BackpressureMode::SpecCompliant`].
     pub fn backpressure_mode(mut self, mode: BackpressureMode) -> Self {
         self.mode = mode;
         self
     }
+}
 
-    /// Set queuing strategy for the first branch
-    pub fn branch1_strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static>(
+// Terminal methods for a default-stream tee: the branches are default streams.
+impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
+    /// Sets the queuing strategy of the first branch.
+    pub fn branch1_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -608,8 +590,8 @@ where
         self
     }
 
-    /// Set queuing strategy for the second branch
-    pub fn branch2_strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static>(
+    /// Sets the queuing strategy of the second branch.
+    pub fn branch2_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -617,8 +599,8 @@ where
         self
     }
 
-    /// Set the same queuing strategy for both branches
-    pub fn strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static + Clone>(
+    /// Sets the queuing strategy of both branches.
+    pub fn strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static + Clone>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -626,10 +608,7 @@ where
         self.branch2_strategy = Some(Box::new(strategy));
         self
     }
-}
 
-// Terminal methods for a default-stream tee: the branches are default streams.
-impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     /// Prepare without spawning: returns streams + futures for coordinator and branches
     pub fn prepare(
         self,
@@ -640,12 +619,12 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
         impl Future<Output = ()>, // branch1 future
         impl Future<Output = ()>, // branch2 future
     ) {
-        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 1);
-        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 1);
+        let [strategy1, strategy2] = [self.branch1_strategy, self.branch2_strategy]
+            .map(|strategy| strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(1))));
         self.stream.tee_inner(self.mode, strategy1, strategy2)
     }
 
-    /// Spawn the coordinator and both branches in a single task using owned closures
+    /// Spawn the coordinator and both branches in a single task
     pub fn spawn<F, R>(self, spawn_fn: F) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
@@ -658,20 +637,7 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
         (stream1, stream2)
     }
 
-    /// Spawn the coordinator and both branches in a single task using a 'static function reference.
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> (ReadableStream<T>, ReadableStream<T>)
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
-        let fut = async move {
-            futures::join!(coord_fut, rfut1, rfut2);
-        };
-        spawn_fn(Box::pin(fut));
-        (stream1, stream2)
-    }
-
-    /// Spawn each part separately using owned closures
+    /// Spawn each part separately
     pub fn spawn_parts<R1, R2, R3, F1, F2, F3>(
         self,
         coordinator_spawn: F1,
@@ -689,31 +655,29 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
         branch2_spawn(Box::pin(rfut2));
         (stream1, stream2)
     }
-
-    /// Spawn each part separately using static function references
-    pub fn spawn_parts_ref<R1, R2, R3, F1, F2, F3>(
-        self,
-        coordinator_spawn: &'static F1,
-        branch1_spawn: &'static F2,
-        branch2_spawn: &'static F3,
-    ) -> (ReadableStream<T>, ReadableStream<T>)
-    where
-        F1: Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        F2: Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        F3: Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
-    {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
-        coordinator_spawn(Box::pin(coord_fut));
-        branch1_spawn(Box::pin(rfut1));
-        branch2_spawn(Box::pin(rfut2));
-        (stream1, stream2)
-    }
 }
 
 // Terminal methods for a byte-stream tee: the branches are byte streams, so a consumer
-// can `get_byob_reader()` on either branch. Config (backpressure_mode/strategies) is
-// shared with the default tee via the universal TeeBuilder impl above.
+// can `get_byob_reader()` on either branch.
 impl TeeBuilder<Bytes, ByteStream> {
+    /// Sets the high-water mark of the first branch, in bytes. The default is 0.
+    pub fn branch1_high_water_mark(mut self, bytes: usize) -> Self {
+        self.branch1_strategy = Some(Box::new(ByteLengthQueuingStrategy::new(bytes)));
+        self
+    }
+
+    /// Sets the high-water mark of the second branch, in bytes. The default is 0.
+    pub fn branch2_high_water_mark(mut self, bytes: usize) -> Self {
+        self.branch2_strategy = Some(Box::new(ByteLengthQueuingStrategy::new(bytes)));
+        self
+    }
+
+    /// Sets the high-water mark of both branches, in bytes. The default is 0.
+    pub fn high_water_mark(self, bytes: usize) -> Self {
+        self.branch1_high_water_mark(bytes)
+            .branch2_high_water_mark(bytes)
+    }
+
     /// Prepare without spawning: returns byte branches + futures for coordinator and branches
     pub fn prepare(
         self,
@@ -724,12 +688,12 @@ impl TeeBuilder<Bytes, ByteStream> {
         impl Future<Output = ()>, // branch1 future
         impl Future<Output = ()>, // branch2 future
     ) {
-        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 0);
-        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 0);
-        self.stream.tee_inner_bytes(self.mode, strategy1, strategy2)
+        let high_water_marks = [self.branch1_strategy, self.branch2_strategy]
+            .map(|strategy| strategy.map_or(0, |strategy| strategy.high_water_mark()));
+        self.stream.tee_inner_bytes(self.mode, high_water_marks)
     }
 
-    /// Spawn the coordinator and both branches in a single task using owned closures
+    /// Spawn the coordinator and both branches in a single task
     pub fn spawn<F, R>(
         self,
         spawn_fn: F,
@@ -748,26 +712,7 @@ impl TeeBuilder<Bytes, ByteStream> {
         (stream1, stream2)
     }
 
-    /// Spawn the coordinator and both branches in a single task using a 'static function reference.
-    pub fn spawn_ref<F, R>(
-        self,
-        spawn_fn: &'static F,
-    ) -> (
-        ReadableStream<Bytes, ByteStream>,
-        ReadableStream<Bytes, ByteStream>,
-    )
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
-        let fut = async move {
-            futures::join!(coord_fut, rfut1, rfut2);
-        };
-        spawn_fn(Box::pin(fut));
-        (stream1, stream2)
-    }
-
-    /// Spawn each part separately using owned closures
+    /// Spawn each part separately
     pub fn spawn_parts<R1, R2, R3, F1, F2, F3>(
         self,
         coordinator_spawn: F1,
@@ -788,36 +733,14 @@ impl TeeBuilder<Bytes, ByteStream> {
         branch2_spawn(Box::pin(rfut2));
         (stream1, stream2)
     }
-
-    /// Spawn each part separately using static function references
-    pub fn spawn_parts_ref<R1, R2, R3, F1, F2, F3>(
-        self,
-        coordinator_spawn: &'static F1,
-        branch1_spawn: &'static F2,
-        branch2_spawn: &'static F3,
-    ) -> (
-        ReadableStream<Bytes, ByteStream>,
-        ReadableStream<Bytes, ByteStream>,
-    )
-    where
-        F1: Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        F2: Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        F3: Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
-    {
-        let (stream1, stream2, coord_fut, rfut1, rfut2) = self.prepare();
-        coordinator_spawn(Box::pin(coord_fut));
-        branch1_spawn(Box::pin(rfut1));
-        branch2_spawn(Box::pin(rfut2));
-        (stream1, stream2)
-    }
 }
 
 impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn tee_inner(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategyStatic<T>,
-        branch2_strategy: crate::platform::BoxedStrategyStatic<T>,
+        branch1_strategy: crate::platform::BoxedStrategy<T>,
+        branch2_strategy: crate::platform::BoxedStrategy<T>,
     ) -> (
         ReadableStream<T>,
         ReadableStream<T>,
@@ -881,8 +804,7 @@ impl ReadableStream<Bytes, ByteStream> {
     fn tee_inner_bytes(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
-        branch2_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
+        high_water_marks: [usize; 2],
     ) -> (
         ReadableStream<Bytes, ByteStream>,
         ReadableStream<Bytes, ByteStream>,
@@ -894,13 +816,9 @@ impl ReadableStream<Bytes, ByteStream> {
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources::<Bytes>(&shared);
-        let high_water_marks = [
-            branch1_strategy.high_water_mark(),
-            branch2_strategy.high_water_mark(),
-        ];
 
-        let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, branch1_strategy);
-        let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, branch2_strategy);
+        let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, high_water_marks[0]);
+        let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, high_water_marks[1]);
 
         let coordinator = TeeCoordinator {
             reader,

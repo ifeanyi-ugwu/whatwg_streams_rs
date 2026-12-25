@@ -111,11 +111,12 @@ fn spawn_local_fn(fut: crate::platform::PlatformFuture<'static, ()>) {
 }
 
 #[tokio_localset_test::localset_test]
-async fn builder_spawn_ref_works_with_function_pointer() {
+async fn builder_spawn_takes_a_function_by_reference() {
     let sink = TestSink::new();
     let written_data = crate::platform::SharedPtr::clone(&sink.written_data);
 
-    let stream = WritableStream::builder(sink).spawn_ref(&spawn_local_fn);
+    let spawner = &spawn_local_fn;
+    let stream = WritableStream::builder(sink).spawn(spawner);
     let writer = stream.get_writer();
 
     writer.write("reference".to_string()).await.unwrap();

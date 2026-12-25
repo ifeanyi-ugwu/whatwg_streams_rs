@@ -42,7 +42,6 @@ async fn unless_cancelled(
     }
 }
 
-// ----------- Stream Task Implementation -----------
 pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     command_rx: UnboundedReceiver<StreamCommand<T>>,
     controller: ReadableStreamDefaultController<T>,

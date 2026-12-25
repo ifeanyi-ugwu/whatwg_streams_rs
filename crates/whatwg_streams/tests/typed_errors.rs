@@ -105,7 +105,7 @@ fn an_io_error_gives_back_the_stream_error_it_holds() {
             let mut buf = [0; 8];
             let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
             assert_eq!(read.unwrap(), 1);
-            source.controller().error(error.clone()).unwrap();
+            source.controller().error(error.clone());
             let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
             assert_eq!(StreamError::from(read.unwrap_err()), error);
 
@@ -178,7 +178,7 @@ macro_rules! assert_refusals_name_the_state {
             let reader = stream.get_reader();
             timeout(reader.ready()).await.unwrap();
             let controller = source.controller();
-            controller.error(BadRecord(2).into()).unwrap();
+            controller.error(BadRecord(2).into());
             assert_eq!(controller.enqueue($chunk), Err(StreamError::Errored));
             assert_eq!(controller.close(), Err(StreamError::Errored));
         })
@@ -462,10 +462,7 @@ fn prevent_abort_hides_the_source_error_from_the_reader() {
     run(|| async {
         let items = futures::stream::iter([Err::<u32, _>(BadRecord(2))]);
         let transform = TransformStream::builder(Recorder::default()).spawn(spawn);
-        let options = StreamPipeOptions {
-            prevent_abort: true,
-            ..Default::default()
-        };
+        let options = StreamPipeOptions::new().prevent_abort(true);
         let output = ReadableStream::try_from_stream(items)
             .spawn(spawn)
             .pipe_through(transform, Some(options))
@@ -504,10 +501,7 @@ fn signal_reason_is_the_pipe_error() {
     run(|| async {
         for reason in [Some(StreamError::from(BadRecord(5))), None] {
             let controller = AbortController::new();
-            let options = StreamPipeOptions {
-                signal: Some(controller.signal()),
-                ..Default::default()
-            };
+            let options = StreamPipeOptions::new().signal(controller.signal());
             let (source, sink) = (Recorder::default(), Recorder::default());
             let mut readable = ReadableStream::builder(source.clone()).spawn(spawn);
             let mut writable = WritableStream::builder(sink.clone()).spawn(spawn);
@@ -570,10 +564,7 @@ fn tee_forwards_a_reason_shared_by_both_branches_unchanged() {
         let (mut first, mut second) = stream.tee().spawn(spawn);
         let mut sinks = [Discard, Discard].map(|sink| WritableStream::builder(sink).spawn(spawn));
         let controller = AbortController::new();
-        let options = || StreamPipeOptions {
-            signal: Some(controller.signal()),
-            ..Default::default()
-        };
+        let options = || StreamPipeOptions::new().signal(controller.signal());
         let [left, right] = &mut sinks;
         let mut pipes = Box::pin(futures::future::join(
             first.pipe_to(left, Some(options())),

@@ -4,7 +4,7 @@ use super::{
     readable::{ReadableSource, ReadableStream, ReadableStreamDefaultController},
     writable::{WritableSink, WritableStream, WritableStreamDefaultController},
 };
-use crate::platform::{MaybeSend, SharedPtr};
+use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
     FutureExt,
     channel::{
@@ -14,13 +14,14 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
+use std::marker::PhantomData;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll};
 
-use super::shared::{StreamResult, remaining_capacity};
+use super::shared::{StreamResult, debug_by_name, remaining_capacity};
 
 /// Commands sent from the writable side to the transform task
 #[derive(Debug)]
@@ -72,6 +73,8 @@ pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O>,
     writable: WritableStream<I>,
 }
+
+debug_by_name!([I: MaybeSend + 'static, O: MaybeSend + 'static] TransformStream<I, O>);
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     /// Internal builder that wires everything up but does not spawn anything.
@@ -150,7 +153,9 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     }
 }
 
-/// Controller for transform operations
+/// How a [`Transformer`] puts chunks into the readable side, and ends or errors both sides.
+///
+/// A clone can be kept outside the transformer.
 pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
     shared: SharedPtr<Shared>,
@@ -159,6 +164,8 @@ pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     // not readable synchronously.
     errored_with: SharedPtr<std::sync::Mutex<Option<StreamError>>>,
 }
+
+debug_by_name!([O: MaybeSend + 'static] TransformStreamDefaultController<O>);
 
 // Hand-written rather than derived so it does not require `O: Clone` — every field is a
 // `SharedPtr`, so cloning shares the same controllers. A transformer can capture a clone in
@@ -199,14 +206,13 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     ///
     /// Does nothing once [`terminate`](Self::terminate) has closed the readable side, which takes
     /// effect when the chunks queued before it have been read.
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    pub fn error(&self, error: StreamError) {
         self.errored_with
             .lock()
             .unwrap()
             .get_or_insert_with(|| error.clone());
-        let result = self.readable_controller.error(error.clone());
+        self.readable_controller.error(error.clone());
         self.error_writable(error);
-        result
     }
 
     /// How a `flush()` or `cancel()` that returned `result` ended. The spec looks at the stream's
@@ -241,12 +247,11 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// Closes the readable side, and errors the writable side with [`StreamError::Terminated`].
     ///
     /// Chunks already enqueued can still be read. A side that is already closing, closed or errored
-    /// stays as it is, so calling this again does nothing. It always returns `Ok`.
-    pub fn terminate(&self) -> StreamResult<()> {
+    /// stays as it is, so calling this again does nothing.
+    pub fn terminate(&self) {
         // Fails only for a side that has ended or is about to, which the spec passes over.
         let _ = self.readable_controller.close();
         self.error_writable(StreamError::Terminated);
-        Ok(())
     }
 
     /// How much more the readable side can take before it reaches its high-water mark, by the
@@ -275,7 +280,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         }
         futures::select! {
             _ = poll_fn(|cx| self.shared.poll_released(cx, &self.readable_controller)).fuse() => {}
-            _ = self.shared.writable_controller.abort_future().fuse() => {}
+            _ = self.shared.writable_controller.signal().aborted_future().fuse() => {}
         }
         self.shared.writable_error().map_or(Ok(()), Err)
     }
@@ -394,10 +399,10 @@ impl Shared {
 
     fn writable_error(&self) -> Option<StreamError> {
         self.raised_error().or_else(|| {
-            let controller = &self.writable_controller;
-            controller
-                .is_aborted()
-                .then(|| controller.abort_reason().unwrap_or(StreamError::Aborted))
+            let signal = self.writable_controller.signal();
+            signal
+                .aborted()
+                .then(|| signal.reason().unwrap_or(StreamError::Aborted))
         })
     }
 
@@ -567,7 +572,7 @@ fn poll_registered(
 /// - `pull()` releases backpressure (readable has room → transform can proceed)
 /// - `cancel()` invokes `Transformer::cancel()` via the cancel channel, after which the
 ///   transform task errors the writable side
-pub struct TransformReadableSource<O: MaybeSend + 'static> {
+struct TransformReadableSource<O: MaybeSend + 'static> {
     cancel_tx: CancelTx,
     shared: SharedPtr<Shared>,
     cancelled: bool,
@@ -639,7 +644,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
 }
 
 /// Writable sink
-pub struct TransformWritableSink<I: MaybeSend + 'static> {
+struct TransformWritableSink<I: MaybeSend + 'static> {
     transform_tx: UnboundedSender<TransformCommand<I>>,
     /// Closes once the transformer's `start()` is over, however it ended.
     started: oneshot::Receiver<()>,
@@ -751,7 +756,7 @@ impl<O: MaybeSend + 'static> Drop for TaskEnd<O> {
         } = &self.0;
         // An error would discard what a readable side that is about to end still has queued.
         if !readable_controller.is_closed_or_errored() {
-            let _ = readable_controller.error(StreamError::TaskDropped);
+            readable_controller.error(StreamError::TaskDropped);
         }
         shared.error_writable(StreamError::TaskDropped);
     }
@@ -900,10 +905,10 @@ where
             Some(TransformCommand::Close { completion }) => {
                 let flushed = transformer.flush(controller).await;
                 let outcome = controller.outcome(flushed).await;
-                let _ = match &outcome {
+                match &outcome {
                     Ok(()) => controller.terminate(),
                     Err(error) => controller.error(error.clone()),
-                };
+                }
                 controller.shared.finish(&outcome);
                 let _ = completion.send(outcome.clone());
                 return outcome;
@@ -966,14 +971,14 @@ async fn fail<O: MaybeSend + 'static>(
     cancel_rx: &mut CancelRx,
     error: &StreamError,
 ) -> Option<CancelRequest> {
-    let _ = controller.readable_controller.error(error.clone());
+    controller.readable_controller.error(error.clone());
     let request = if controller.readable_controller.ended_by_cancel().await {
         cancel_rx.next().await
     } else {
         None
     };
     if request.is_none() {
-        let _ = controller.error(error.clone());
+        controller.error(error.clone());
     }
     request
 }
@@ -996,7 +1001,7 @@ where
         Ok(()) => reason.unwrap_or(StreamError::Aborted),
         Err(error) => error.clone(),
     };
-    let _ = controller.error(error);
+    controller.error(error);
     outcome
 }
 
@@ -1044,17 +1049,28 @@ where
     finished
 }
 
-/// An identity transformer that passes chunks through unchanged.
+/// A [`Transformer`] that passes chunks on unchanged, as a transform stream without a transformer does
+/// in the spec.
+///
+/// It turns a writable side into a readable one, as a channel does, and its strategies make a buffer
+/// between two parts of a pipeline.
 pub struct IdentityTransformer<T> {
-    _phantom: std::marker::PhantomData<T>,
+    _phantom: PhantomData<fn(T) -> T>,
 }
 
+debug_by_name!([T] IdentityTransformer<T>);
+
 impl<T> IdentityTransformer<T> {
-    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            _phantom: std::marker::PhantomData,
+            _phantom: PhantomData,
         }
+    }
+}
+
+impl<T> Default for IdentityTransformer<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1069,11 +1085,16 @@ impl<T: MaybeSend + 'static> Transformer<T, T> for IdentityTransformer<T> {
     }
 }
 
+/// Sets up a [`TransformStream`], which `spawn`, `spawn_parts` or `prepare` makes.
+/// [`TransformStream::builder`] returns it.
+#[must_use = "the stream does not exist until `spawn` or `prepare` makes it"]
 pub struct TransformStreamBuilder<I, O, T> {
     transformer: T,
-    writable_strategy: crate::platform::BoxedStrategyStatic<I>,
-    readable_strategy: crate::platform::BoxedStrategyStatic<O>,
+    writable_strategy: crate::platform::BoxedStrategy<I>,
+    readable_strategy: crate::platform::BoxedStrategy<O>,
 }
+
+debug_by_name!([I, O, T] TransformStreamBuilder<I, O, T>);
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'static>
     TransformStreamBuilder<I, O, T>
@@ -1087,12 +1108,21 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         }
     }
 
-    pub fn writable_strategy<S: QueuingStrategy<I> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    /// Sets how many chunks a writer can write ahead of the transformer. The default is one chunk.
+    pub fn writable_strategy<S: QueuingStrategy<I> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.writable_strategy = Box::new(s);
         self
     }
 
-    pub fn readable_strategy<S: QueuingStrategy<O> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    /// Sets how many chunks the transformer can make ahead of a reader. The default is none, so the
+    /// transformer is called only once the readable side is read.
+    pub fn readable_strategy<S: QueuingStrategy<O> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.readable_strategy = Box::new(s);
         self
     }
@@ -1113,23 +1143,10 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         )
     }
 
-    /// Spawn bundled into one task
+    /// Hands the tasks of both sides and of the transformer to `spawn_fn` as one, and returns the stream.
     pub fn spawn<F, R>(self, spawn_fn: F) -> TransformStream<I, O>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,
-    {
-        let (stream, rfut, wfut, tfut) = self.prepare();
-        let fut = async move {
-            futures::join!(rfut, wfut, tfut);
-        };
-        spawn_fn(Box::pin(fut));
-        stream
-    }
-
-    /// Spawn using a static function reference
-    pub fn spawn_ref<F, R>(self, spawn_fn: &'static F) -> TransformStream<I, O>
-    where
-        F: Fn(crate::platform::PlatformFuture<'static, ()>) -> R,
     {
         let (stream, rfut, wfut, tfut) = self.prepare();
         let fut = async move {
@@ -1151,20 +1168,6 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         F2: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R2,
         F3: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R3,
     {
-        let (stream, rfut, wfut, tfut) = self.prepare();
-        rf(Box::pin(rfut));
-        wf(Box::pin(wfut));
-        tf(Box::pin(tfut));
-        stream
-    }
-
-    /// Spawn each part separately using static function references
-    pub fn spawn_parts_ref<R1, R2, R3>(
-        self,
-        rf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R1,
-        wf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R2,
-        tf: &'static dyn Fn(crate::platform::PlatformFuture<'static, ()>) -> R3,
-    ) -> TransformStream<I, O> {
         let (stream, rfut, wfut, tfut) = self.prepare();
         rf(Box::pin(rfut));
         wf(Box::pin(wfut));
