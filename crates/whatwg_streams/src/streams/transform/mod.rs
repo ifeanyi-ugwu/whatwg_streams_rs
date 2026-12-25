@@ -50,13 +50,16 @@ enum TransformCommand<I> {
 ///
 /// Dropping every handle to the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
-/// [`cancel`](Transformer::cancel) does not run. A call to the transformer that is in progress
-/// continues, because an `abort()` can still come.
+/// [`cancel`](Transformer::cancel) does not run, unless an `abort()` of the writable side had been
+/// requested before. A call to the transformer that is in progress continues for as long as the
+/// writable side has a handle. An `abort()` requested during that time waits for the call too, but
+/// does not reach the transformer.
 ///
-/// Dropping every handle to both sides drops the transformer, along with a
-/// [`start`](Transformer::start) or [`transform`](Transformer::transform) in progress.
-/// [`cancel`](Transformer::cancel) runs first only if an `abort()` had been requested. A
-/// `pipe_through` holds the writable side until it ends, so the pipe has to end or be dropped too.
+/// Dropping every handle to both sides also drops a [`start`](Transformer::start) or
+/// [`transform`](Transformer::transform) in progress, and then the transformer. A
+/// [`flush`](Transformer::flush) or [`cancel`](Transformer::cancel) in progress runs to its end
+/// first, and so does the `cancel` of an `abort()` requested before the readable side was dropped.
+/// A `pipe_through` holds the writable side until it ends, so the pipe has to end or be dropped too.
 pub struct TransformStream<I: MaybeSend + 'static, O: MaybeSend + 'static> {
     readable: ReadableStream<O, TransformReadableSource<O>, DefaultStream, Unlocked>,
     writable: WritableStream<I, TransformWritableSink<I>, Unlocked>,
@@ -291,8 +294,8 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 /// [is gone](TransformStream#dropping-one-side). State that has to stay consistent across an
 /// `.await` belongs in `self`, where `cancel` and [`Drop`] can deal with it.
 ///
-/// [`flush`](Self::flush) is not interrupted, and an `abort()` of the writable side waits for the
-/// call in progress.
+/// [`flush`](Self::flush) and [`cancel`](Self::cancel) are not interrupted, and an `abort()` of the
+/// writable side waits for the call in progress.
 pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend + 'static {
     /// Called once when the transform stream is created
     fn start(
@@ -829,7 +832,8 @@ where
         // algorithm is in flight (cancel.any.js test 5).
         //
         // `select_next_some` passes over the end of the channel. That is the readable side being
-        // dropped, which errors the writable side by itself, and an abort() may still be coming.
+        // dropped, which errors the writable side by itself. An abort() requested before that may
+        // still be on its way.
         let command = futures::select_biased! {
             request = cancel_rx.select_next_some() => {
                 return cancel(transformer, controller, request).await;

@@ -241,6 +241,29 @@ mod stuck_call {
         });
     }
 
+    /// The writable side fails when the readable side is dropped, and an `abort()` of a failed
+    /// stream does not reach its sink.
+    #[test]
+    fn an_abort_after_the_readable_was_dropped_does_not_reach_the_transformer() {
+        run(|| async {
+            let (stream, events) = stuck_in(Call::Transform);
+            let (readable, writable) = stream.split();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                writer.enqueue(1).unwrap();
+                settle().await;
+                drop(readable);
+                settle().await;
+                let mut abort = Box::pin(writer.abort(Some("stop".into())));
+                let _ = futures::poll!(&mut abort);
+                settle().await;
+            }
+            drop(writable);
+            settle().await;
+            assert_eq!(events.seen(), ["call dropped", "transformer dropped"]);
+        });
+    }
+
     /// The writable side has not started while the transformer has not, so the close is still
     /// queued when the abort comes.
     #[test]
