@@ -540,6 +540,19 @@ mod dropped_side {
             assert_eq!(inner.cancelled_with(), [reason]);
         });
     }
+
+    #[test]
+    fn dropped_writable_errors_readable_at_the_largest_mark() {
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Identity::default())
+                .readable_strategy(CountQueuingStrategy::new(usize::MAX))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            drop(writable);
+            assert_dropped_writable(timeout(reader.read()).await);
+        });
+    }
 }
 
 /// `reader.cancel()` arriving while the transformer is busy with another call.

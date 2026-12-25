@@ -17,7 +17,7 @@ use futures::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
-use super::shared::StreamResult;
+use super::shared::{StreamResult, remaining_capacity};
 
 /// Commands sent from the writable side to the transform task
 #[derive(Debug)]
@@ -458,8 +458,8 @@ impl Backpressure {
     fn new(high_water_mark: usize) -> Self {
         Self {
             round: AtomicUsize::new(0),
-            // Wraps as `desired_size()` does, which `has_room` compares it with.
-            high_water_mark: high_water_mark as isize,
+            // What `desired_size()` reports for an empty queue.
+            high_water_mark: remaining_capacity(high_water_mark, 0),
             task_waker: futures::task::AtomicWaker::new(),
             pull_waker: futures::task::AtomicWaker::new(),
         }
