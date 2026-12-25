@@ -156,9 +156,9 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     /// that many ahead of the reads.
     pub fn from_stream<S>(stream: S) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
-        S: Stream<Item = T> + Unpin + MaybeSend + 'static,
+        S: Stream<Item = T> + MaybeSend + 'static,
     {
-        ReadableStreamBuilder::on_demand(AsyncStreamSource { stream })
+        ReadableStreamBuilder::on_demand(AsyncStreamSource::new(stream))
     }
 
     /// Returns a builder for a stream of the `Ok` items of a fallible stream. The first `Err` item
@@ -171,10 +171,10 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     /// that many ahead of the reads.
     pub fn try_from_stream<S>(stream: S) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
-        S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
+        S: TryStream<Ok = T> + MaybeSend + 'static,
         S::Error: Into<StreamError>,
     {
-        ReadableStreamBuilder::on_demand(TryAsyncStreamSource { stream })
+        ReadableStreamBuilder::on_demand(TryAsyncStreamSource::new(stream))
     }
 }
 
