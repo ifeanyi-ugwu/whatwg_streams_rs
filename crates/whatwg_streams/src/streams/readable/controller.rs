@@ -204,7 +204,7 @@ impl<T> SharedState<T> {
         self.stored_error
             .read()
             .clone()
-            .unwrap_or_else(|| "Stream is errored".into())
+            .unwrap_or(StreamError::Errored)
     }
 
     /// `None` while the stream is still readable.
@@ -254,6 +254,25 @@ impl<T> SharedState<T> {
 
     pub(super) fn is_ready_awaited(&self) -> bool {
         self.ready_waiting.load(Ordering::Acquire) > 0
+    }
+
+    /// Which end the stream has come to or is coming to, as a refused controller call reports it.
+    fn ended_with(&self) -> Option<StreamError> {
+        // An error can still reach a stream that is closing, so it is looked for first.
+        if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
+            Some(StreamError::Errored)
+        } else if self.closed.load(Ordering::Acquire) {
+            Some(StreamError::Closed)
+        } else if self.close_requested.load(Ordering::Acquire) {
+            // With nothing queued the stream is closed at once, even if its task has yet to run.
+            Some(if self.inbox.lock().queued_size == 0 {
+                StreamError::Closed
+            } else {
+                StreamError::Closing
+            })
+        } else {
+            None
+        }
     }
 
     pub(super) fn desired_size(&self) -> Option<isize> {
@@ -325,9 +344,13 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     }
 
     pub fn close(&self) -> StreamResult<()> {
-        self.request_end(ControllerMsg::Close).map_err(|_| {
-            StreamError::from("Cannot close a ReadableStream that is already closed or errored")
-        })
+        self.request_end(ControllerMsg::Close)
+            .map_err(|_refused| self.refusal())
+    }
+
+    /// Why the stream refused a chunk or a `close()`.
+    fn refusal(&self) -> StreamError {
+        self.shared.ended_with().unwrap_or(StreamError::TaskDropped)
     }
 
     /// Queues the message that ends the stream, unless it is ending or has ended.
@@ -351,7 +374,9 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     /// that nobody is left to read.
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         // A refused chunk is not measured.
-        self.check_can_enqueue()?;
+        if let Some(ended) = self.shared.ended_with() {
+            return Err(ended);
+        }
         let size = self.shared.measure(&chunk);
         self.shared
             .post(ControllerMsg::Enqueue { chunk, size }, |inbox| {
@@ -362,31 +387,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
                 }
                 open
             })
-            .map_err(|_refused| {
-                self.check_can_enqueue()
-                    .err()
-                    .unwrap_or(StreamError::TaskDropped)
-            })
-    }
-
-    fn check_can_enqueue(&self) -> StreamResult<()> {
-        // Per spec §3.6.4: ReadableStreamDefaultControllerCanCloseOrEnqueue
-        // returns false when closeRequested or state is not "readable".
-        if self.shared.close_requested.load(Ordering::Acquire)
-            || self.shared.closed.load(Ordering::Acquire)
-        {
-            return Err(StreamError::from(
-                "Cannot enqueue a chunk into a closed ReadableStream",
-            ));
-        }
-        if self.shared.error_requested.load(Ordering::Acquire)
-            || self.shared.errored.load(Ordering::Acquire)
-        {
-            return Err(StreamError::from(
-                "Cannot enqueue a chunk into an errored ReadableStream",
-            ));
-        }
-        Ok(())
+            .map_err(|_refused| self.refusal())
     }
 
     pub fn error(&self, error: StreamError) -> StreamResult<()> {

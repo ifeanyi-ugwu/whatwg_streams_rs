@@ -425,10 +425,10 @@ mod dropped_side {
     use super::*;
 
     fn assert_dropped_writable(result: StreamResult<Option<u32>>) {
-        let error = result.expect_err("a dropped writable is not a clean end");
-        assert!(
-            error.to_string().contains("without being closed"),
-            "unexpected error: {error}"
+        assert_eq!(
+            result,
+            Err(StreamError::WritableDropped),
+            "a dropped writable is not a clean end"
         );
     }
 

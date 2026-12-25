@@ -161,8 +161,6 @@ mod pipe {
         }
     }
 
-    const CLOSED: &str = "cannot pipe to a closed writable stream";
-
     #[test]
     fn a_closing_destination_costs_the_source_nothing() {
         run(|| async {
@@ -185,7 +183,7 @@ mod pipe {
                     ..Default::default()
                 };
                 let result = timeout(source.pipe_to(&dest, Some(options))).await;
-                assert_eq!(outcome(result), Err(CLOSED.into()), "{prevent_close}");
+                assert_eq!(result, Err(StreamError::Closed), "{prevent_close}");
                 assert_eq!(taken.load(SeqCst), 0, "{prevent_close}");
                 sink.finish.notify_one();
                 assert_eq!(timeout(close).await, Ok(()));
@@ -217,8 +215,9 @@ mod pipe {
 
             let mut close = Box::pin(dest.close());
             assert!(poll!(&mut close).is_pending());
-            assert_eq!(outcome(timeout(pipe).await), Err(CLOSED.into()));
-            assert_eq!(push.log.events(), [format!("cancel Some({CLOSED:?})")]);
+            assert_eq!(timeout(pipe).await, Err(StreamError::Closed));
+            let reason = StreamError::Closed.to_string();
+            assert_eq!(push.log.events(), [format!("cancel Some({reason:?})")]);
         });
     }
 

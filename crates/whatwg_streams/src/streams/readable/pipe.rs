@@ -172,10 +172,9 @@ where
                 Err(err)
             }
             End::DestinationClosed => {
-                let reason = "cannot pipe to a closed writable stream";
-                let cancel = cancel_source(Some(reason.to_string()));
+                let cancel = cancel_source(Some(StreamError::Closed.to_string()));
                 join(cancel, writes_settled).await.0?;
-                Err(reason.into())
+                Err(StreamError::Closed)
             }
             End::DestinationErrored(err) => {
                 let cancel = cancel_source(Some(err.to_string()));
@@ -219,8 +218,9 @@ where
     /// Moves every chunk into `destination`, then closes it.
     ///
     /// If the source fails, the destination is aborted. If the destination fails, or someone else
-    /// starts to close it, the source is cancelled. Either way the pipe returns the error.
-    /// [`StreamPipeOptions`] can turn off each of these effects on the other end.
+    /// starts to close it, the source is cancelled. Either way the pipe returns the error, which is
+    /// [`StreamError::Closed`] for a destination that is closing or closed. [`StreamPipeOptions`] can
+    /// turn off each of these effects on the other end.
     ///
     /// The pipe returns only when the destination has settled every chunk it was given. With
     /// `prevent_close`, a chunk that could not be written is still reported as an error.

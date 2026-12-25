@@ -8,16 +8,30 @@ type DynError = dyn Error;
 
 /// Why a stream, or a call on one, failed.
 ///
-/// A stream keeps the first error it fails with, and every later call returns a clone of it. Two
-/// [`Other`](Self::Other) errors are equal only if they are clones of the same one, whatever their
-/// messages say.
+/// A stream keeps the first error it fails with, and later reads, writes and `closed()` return a
+/// clone of it. Two [`Other`](Self::Other) errors are equal only if they are clones of the same one,
+/// whatever their messages say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StreamError {
     Canceled,
     Aborted(Option<String>),
+    /// The stream takes nothing more, because its `close()` has been called.
     Closing,
+    /// The stream has closed.
     Closed,
+    /// The stream failed earlier. A controller's calls return this. The error it failed with is what
+    /// the reader or the writer gets.
+    Errored,
+    /// The writable side of a transform fails with this once the transformer has called
+    /// [`terminate`](crate::TransformStreamDefaultController::terminate).
+    Terminated,
+    /// The readable side of a transform ends with this if every handle to the writable side was
+    /// dropped without a `close()`.
+    WritableDropped,
+    /// A call was given a value it cannot take. The text says which and why.
+    InvalidArgument(&'static str),
+    /// The task that drives the stream panicked, or its runtime dropped it.
     TaskDropped,
     /// An error from a source, a sink, a transformer or a caller.
     /// [`downcast_ref`](Self::downcast_ref) returns it with its own type.
@@ -214,6 +228,13 @@ impl fmt::Display for StreamError {
             StreamError::Aborted(None) => write!(f, "Stream was aborted"),
             StreamError::Closing => write!(f, "Stream is closing"),
             StreamError::Closed => write!(f, "Stream is closed"),
+            StreamError::Errored => write!(f, "Stream has failed"),
+            StreamError::Terminated => write!(f, "Transform stream was terminated"),
+            StreamError::WritableDropped => write!(
+                f,
+                "The writable side of the transform stream was dropped without being closed"
+            ),
+            StreamError::InvalidArgument(problem) => f.write_str(problem),
             StreamError::TaskDropped => write!(f, "Stream task was dropped"),
             StreamError::Other(err) => fmt::Display::fmt(err, f),
         }

@@ -181,7 +181,8 @@ impl<T> Shared<T> {
                 self.ready_wakers.wake_all();
                 Ok(request)
             }
-            _ => Err("stream is already closing or closed".into()),
+            StreamState::Closed => Err(StreamError::Closed),
+            _ => Err(StreamError::Closing),
         }
     }
 

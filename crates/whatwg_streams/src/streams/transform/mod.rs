@@ -48,8 +48,8 @@ enum TransformCommand<I> {
 /// Dropping every handle to the writable side without closing it is not a clean end. The
 /// transformer still gets the chunks already accepted, but neither
 /// [`flush`](Transformer::flush) nor [`cancel`](Transformer::cancel) runs. Reads return what is
-/// left on the readable side and then an error. This is also how a `pipe_through` with
-/// `prevent_close` ends, because the pipe owns the writable side.
+/// left on the readable side and then [`StreamError::WritableDropped`]. This is also how a
+/// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side.
 ///
 /// Dropping every handle to the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
@@ -248,19 +248,18 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 
     /// Ends the readable side for a writable side that went away without closing.
     fn writable_dropped(&self) {
-        self.readable_controller.error_once_drained(
-            "The writable side of the TransformStream was dropped without being closed".into(),
-        );
+        self.readable_controller
+            .error_once_drained(StreamError::WritableDropped);
     }
 
-    /// Closes the readable side and errors the writable side of the stream.
+    /// Closes the readable side, and errors the writable side with [`StreamError::Terminated`].
     ///
     /// Chunks already enqueued can still be read. A side that is already closing, closed or errored
     /// stays as it is, so calling this again does nothing. It always returns `Ok`.
     pub fn terminate(&self) -> StreamResult<()> {
         // Fails only for a side that has ended or is about to, which the spec passes over.
         let _ = self.readable_controller.close();
-        self.error_writable("Terminated".into());
+        self.error_writable(StreamError::Terminated);
         Ok(())
     }
 

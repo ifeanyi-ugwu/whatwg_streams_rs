@@ -400,8 +400,9 @@ impl ByteStreamState {
         self.update(|inner, effects| {
             match inner.state {
                 State::Readable => {}
-                State::Closing | State::Closed => return Err("Stream is closed".into()),
-                State::Errored(_) => return Err("Stream is errored".into()),
+                State::Closing => return Err(StreamError::Closing),
+                State::Closed => return Err(StreamError::Closed),
+                State::Errored(_) => return Err(StreamError::Errored),
             }
             let Some(chunk) = chunk.take_if(|chunk| !chunk.is_empty()) else {
                 return Ok(());
@@ -424,8 +425,9 @@ impl ByteStreamState {
                 inner.close_if_drained(effects);
                 Ok(())
             }
-            State::Closing | State::Closed => Err("Stream is already closed".into()),
-            State::Errored(_) => Err("Stream is errored".into()),
+            State::Closing => Err(StreamError::Closing),
+            State::Closed => Err(StreamError::Closed),
+            State::Errored(_) => Err(StreamError::Errored),
         })
     }
 
@@ -468,16 +470,16 @@ impl ByteStreamState {
         self.update(|inner, effects| {
             let result = match &inner.state {
                 State::Errored(err) => return Err(err.clone()),
-                State::Closed if len > 0 => {
-                    Err("respond() must be given 0 once the stream is closed".into())
-                }
+                State::Closed if len > 0 => Err(StreamError::InvalidArgument(
+                    "respond() must be given 0 once the stream is closed",
+                )),
                 State::Closed => Ok(()),
-                _ if len == 0 => {
-                    Err("respond(0) does not end the stream; call close() on the controller".into())
-                }
-                _ if len > buffer.len() => {
-                    Err("respond() byte count exceeds the request buffer".into())
-                }
+                _ if len == 0 => Err(StreamError::InvalidArgument(
+                    "respond(0) does not end the stream; call close() on the controller",
+                )),
+                _ if len > buffer.len() => Err(StreamError::InvalidArgument(
+                    "respond() byte count exceeds the request buffer",
+                )),
                 _ => {
                     let delivery = Delivery::Filled { id, buffer, len };
                     if let Some(read) = inner.waiting.remove(&id) {
