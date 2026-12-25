@@ -333,7 +333,8 @@ The transform suite already covers passthrough/type-change/filter, terminate, ca
 backpressure, and desiredSize. Added: a flush() error errors both sides; a start()
 rejection errors the stream; the writable abort() reason reaches the readable error;
 close() waits for an in-flight transform before closing the readable; and enqueue()
-after terminate() is rejected. All passed — the transform error and ordering paths
+after terminate() is rejected, while a second terminate() does nothing
+(`a_second_terminate_does_nothing`). All passed — the transform error and ordering paths
 hold. Also pinned: closing the writable with no queued chunks closes the readable
 even under readable-side backpressure (explicit readable HWM 0), via
 `closing_writable_closes_readable_under_backpressure` — the explicit-backpressure

@@ -1,8 +1,11 @@
-//! Transform streams whose transformer is stuck in a call.
+//! Transform streams whose transformer is stuck in a call, and repeated `terminate()`.
 
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering::SeqCst},
+};
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
@@ -371,6 +374,103 @@ mod stuck_call {
                 events.seen(),
                 ["call dropped", "cancel(disk full)", "transformer dropped"]
             );
+        });
+    }
+}
+
+mod terminate {
+    use super::*;
+
+    /// Terminates twice in `transform()`, and fails if the second call does.
+    struct Twice {
+        enqueue_first: bool,
+    }
+    impl Transformer<u32, u32> for Twice {
+        async fn transform(&mut self, chunk: u32, controller: &mut Controller) -> StreamResult<()> {
+            if self.enqueue_first {
+                controller.enqueue(chunk)?;
+            }
+            controller.terminate()?;
+            controller.terminate()
+        }
+    }
+
+    #[test]
+    fn a_second_terminate_does_nothing() {
+        run(|| async {
+            for enqueue_first in [false, true] {
+                let (readable, writable) = TransformStream::builder(Twice { enqueue_first })
+                    .readable_strategy(CountQueuingStrategy::new(1))
+                    .spawn(spawn)
+                    .split();
+                let (_locked, reader) = readable.get_reader().unwrap();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                assert_eq!(timeout(writer.write(1)).await, Ok(()));
+                if enqueue_first {
+                    assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+                }
+                assert_eq!(timeout(reader.read()).await, Ok(None));
+                assert_eq!(message(timeout(writer.closed()).await), "Terminated");
+            }
+        });
+    }
+
+    #[test]
+    fn terminate_after_error_keeps_the_error() {
+        struct ErrorsFirst;
+        impl Transformer<u32, u32> for ErrorsFirst {
+            async fn transform(&mut self, _: u32, controller: &mut Controller) -> StreamResult<()> {
+                controller.error("bad chunk".into())?;
+                controller.terminate()
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(ErrorsFirst)
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            assert_eq!(timeout(writer.write(1)).await, Ok(()));
+            assert_eq!(message(timeout(writer.closed()).await), "bad chunk");
+            assert_eq!(message(timeout(reader.read()).await), "bad chunk");
+        });
+    }
+
+    /// A cancelled readable side is closed already, and the writable side still has to fail.
+    #[test]
+    fn terminate_during_cancel_errors_the_writable() {
+        #[derive(Default)]
+        struct InCancel {
+            controller: Option<Controller>,
+            terminated: Arc<AtomicBool>,
+        }
+        impl Transformer<u32, u32> for InCancel {
+            async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+                self.controller = Some(controller.clone());
+                Ok(())
+            }
+
+            async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+                Ok(())
+            }
+
+            async fn cancel(&mut self, _: Option<String>) -> StreamResult<()> {
+                let result = self.controller.as_ref().unwrap().terminate();
+                self.terminated.store(result.is_ok(), SeqCst);
+                Ok(())
+            }
+        }
+        run(|| async {
+            let transformer = InCancel::default();
+            let terminated = transformer.terminated.clone();
+            let (readable, writable) = TransformStream::builder(transformer).spawn(spawn).split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            settle().await;
+            let _ = timeout(reader.cancel(Some("enough".into()))).await;
+            assert!(terminated.load(SeqCst), "terminate() failed");
+            assert_eq!(message(timeout(writer.closed()).await), "Terminated");
         });
     }
 }

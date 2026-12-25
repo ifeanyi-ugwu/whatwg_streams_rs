@@ -233,9 +233,13 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         );
     }
 
-    /// Closes the readable side and errors the writable side of the stream
+    /// Closes the readable side and errors the writable side of the stream.
+    ///
+    /// Chunks already enqueued can still be read. A side that is already closing, closed or errored
+    /// stays as it is, so calling this again does nothing. It always returns `Ok`.
     pub fn terminate(&self) -> StreamResult<()> {
-        self.readable_controller.close()?;
+        // Fails only for a side that has ended or is about to, which the spec passes over.
+        let _ = self.readable_controller.close();
         self.error_writable("Terminated".into());
         Ok(())
     }
