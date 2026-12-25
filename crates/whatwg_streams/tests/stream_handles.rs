@@ -378,6 +378,24 @@ mod held_chunk {
     }
 }
 
+/// Gives one chunk, and then does what the function does.
+struct OneThen<F>(bool, F);
+
+impl<F> ReadableSource<u32> for OneThen<F>
+where
+    F: Fn(&ReadableStreamDefaultController<u32>) -> StreamResult<()> + Send + 'static,
+{
+    async fn pull(
+        &mut self,
+        controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        if !std::mem::replace(&mut self.0, true) {
+            return controller.enqueue(1);
+        }
+        (self.1)(controller)
+    }
+}
+
 mod stuck_transform {
     use super::*;
     use futures::poll;
@@ -402,24 +420,6 @@ mod stuck_transform {
             .readable_strategy(CountQueuingStrategy::new(1))
             .spawn(spawn);
         (alive, transform)
-    }
-
-    /// Gives one chunk, and then does what `then` does.
-    struct OneThen<F>(bool, F);
-
-    impl<F> ReadableSource<u32> for OneThen<F>
-    where
-        F: Fn(&ReadableStreamDefaultController<u32>) -> StreamResult<()> + Send + 'static,
-    {
-        async fn pull(
-            &mut self,
-            controller: &mut ReadableStreamDefaultController<u32>,
-        ) -> StreamResult<()> {
-            if !std::mem::replace(&mut self.0, true) {
-                return controller.enqueue(1);
-            }
-            (self.1)(controller)
-        }
     }
 
     /// Drops the output of a `pipe_through` while its transform is stuck, and returns what the pipe
@@ -495,6 +495,109 @@ mod stuck_transform {
             drop(destination);
             settle().await;
             assert_eq!(Arc::strong_count(&alive), 1);
+        });
+    }
+}
+
+mod late_signal {
+    use super::*;
+    use futures::poll;
+    use whatwg_streams::AbortController;
+
+    /// Ends a write only when it is told to abort.
+    #[derive(Clone, Default)]
+    struct UntilAborted(Arc<Mutex<Option<WritableStreamDefaultController>>>);
+
+    impl UntilAborted {
+        fn controller(&self) -> WritableStreamDefaultController {
+            self.0.lock().unwrap().clone().expect("a write has started")
+        }
+    }
+
+    impl WritableSink<u32> for UntilAborted {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            controller.abort_future().await;
+            Ok(())
+        }
+    }
+
+    /// Fails the destination while it is stuck on a write and fires the signal after that. Returns
+    /// what the pipe returned and the reason the sink was given. The source does what `then` does
+    /// after its first chunk.
+    async fn fire_late(
+        then: impl Fn(&ReadableStreamDefaultController<u32>) -> StreamResult<()> + Send + 'static,
+    ) -> (String, String) {
+        let mut source = ReadableStream::builder(OneThen(false, then)).spawn(spawn);
+        let sink = UntilAborted::default();
+        let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
+        let controller = AbortController::new();
+        let options = StreamPipeOptions {
+            signal: Some(controller.signal()),
+            ..Default::default()
+        };
+        let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
+        for _ in 0..4 {
+            assert!(poll!(&mut pipe).is_pending());
+            settle().await;
+        }
+        sink.controller().error("disk full".into());
+        for _ in 0..4 {
+            settle().await;
+            assert!(poll!(&mut pipe).is_pending());
+        }
+
+        controller.abort(Some("enough".into()));
+        let error = timeout(pipe).await.unwrap_err();
+        let reason = sink.controller().abort_reason();
+        (error.to_string(), reason.unwrap().to_string())
+    }
+
+    #[test]
+    fn late_signal_ends_a_stuck_write() {
+        run(|| async {
+            let expected = |error: &str| (error.to_string(), "enough".to_string());
+
+            assert_eq!(fire_late(|_| Ok(())).await, expected("disk full"));
+
+            let closed = fire_late(|controller| controller.close()).await;
+            assert_eq!(closed, expected("disk full"));
+
+            let failed = fire_late(|controller| controller.error("no disk".into())).await;
+            assert_eq!(failed, expected("no disk"));
+        });
+    }
+
+    #[test]
+    fn late_signal_with_prevent_abort_leaves_the_sink_alone() {
+        run(|| async {
+            let mut source = ReadableStream::from_vec(vec![1]).spawn(spawn);
+            let sink = UntilAborted::default();
+            let mut destination = WritableStream::builder(sink.clone()).spawn(spawn);
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                prevent_abort: true,
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
+            for _ in 0..4 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            sink.controller().error("disk full".into());
+            settle().await;
+            assert!(poll!(&mut pipe).is_pending());
+            controller.abort(None);
+            for _ in 0..4 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            assert!(!sink.controller().is_aborted());
         });
     }
 }

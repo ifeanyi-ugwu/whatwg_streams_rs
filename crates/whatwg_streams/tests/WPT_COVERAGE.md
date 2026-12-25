@@ -289,9 +289,10 @@ unprocessed and `closed()`/`ready()` never settled. The task now polls `ctrl_rx`
 waker, fixing that whole class (also pinned directly, independent of piping, by
 `controller_error_while_idle_rejects_closed_promptly`).
 
-Once the pipe has begun to shut down, a signal changes nothing: one that fires while the
+Once the pipe has begun to shut down, a signal does not change its result: one that fires while the
 destination runs its final `close()` leaves the pipe's result to that close
-(`signal_during_final_close_is_ignored` in `regress_c.rs`).
+(`signal_during_final_close_is_ignored` in `regress_c.rs`). If the destination has failed and is still
+writing, the sink is told of the abort (`late_signal_ends_a_stuck_write` in `stream_handles.rs`).
 
 Skipped: the teed-byte-stream priority case (byte sources are a separate area), and
 the JS getter/duck-typing checks shared with pipe-through.

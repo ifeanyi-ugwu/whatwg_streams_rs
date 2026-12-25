@@ -7,10 +7,10 @@ use crate::streams::shared::{AbortSignal, StreamResult};
 use crate::streams::writable::WritableHandle;
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, join, join3, maybe_done, poll_fn, select},
+    future::{Either, join, join3, maybe_done, pending, poll_fn, select},
     stream::FuturesUnordered,
 };
-use std::{borrow::Borrow, future::Future, pin::pin, task::Poll};
+use std::{borrow::Borrow, convert::Infallible, future::Future, pin::pin, task::Poll};
 
 /// Why a pipe stopped moving chunks.
 enum End {
@@ -146,8 +146,7 @@ where
 
     let end = match &options.signal {
         // The signal is polled first, so one that has already fired stops the pipe before it
-        // does any work. From here on it is not watched: a shutdown that has started runs to
-        // its end.
+        // does any work. A shutdown that has started runs to its end, whatever the signal does.
         Some(signal) => match select(pin!(signal.aborted_future()), pin!(transfer)).await {
             Either::Left(_) => End::Signalled(signal.reason()),
             // It fired after it was polled here, and whatever ended the transfer in the same
@@ -159,13 +158,32 @@ where
     };
 
     let observer = writer.observe();
-    let has_writes = !writes.is_empty();
-    let writes_settled = async {
-        let mut outcome = Ok(());
-        while let Some(result) = writes.next().await {
-            outcome = outcome.and(result);
+    let failed_first = observer.failure().is_some();
+    let passed_on_signal = options.signal.as_ref().filter(|_| {
+        let aborts_by_itself = matches!(end, End::Signalled(_)) && !failed_first;
+        !options.prevent_abort && !aborts_by_itself
+    });
+    // The write in the sink may end only when the sink is told to abort. If the destination has
+    // failed, nothing but the signal is left to say so.
+    let pass_on_abort = async {
+        if let Some(signal) = passed_on_signal {
+            join(signal.aborted_future(), observer.failed()).await;
+            observer.pass_on_abort(signal.reason());
         }
-        outcome
+        pending::<Infallible>().await
+    };
+    let writes_settled = async {
+        let settled = async {
+            let mut outcome = Ok(());
+            while let Some(result) = writes.next().await {
+                outcome = outcome.and(result);
+            }
+            outcome
+        };
+        match select(pin!(settled), pin!(pass_on_abort)).await {
+            Either::Left((outcome, _)) => outcome,
+            Either::Right((never, _)) => match never {},
+        }
     };
     let cancel_source = |reason| async {
         if options.prevent_cancel {
@@ -230,14 +248,11 @@ where
             // The signal acts only on an end that is still open. One that failed first, even
             // while the request was on its way to it, has nothing to add to the result.
             let aborted_with = reason.clone().unwrap_or(StreamError::Aborted);
-            let failed_first = observer.failure().is_some();
-            // The pipe still waits for its writes, and one of them may end only on the sink's
-            // abort signal.
-            let abort = (!options.prevent_abort && (!failed_first || has_writes))
+            let abort = (!options.prevent_abort && !failed_first)
                 .then(|| writer.start_abort(reason.clone()));
             drop(destination);
             let abort = async {
-                let Some(aborted) = abort.filter(|_| !failed_first) else {
+                let Some(aborted) = abort else {
                     return Ok(());
                 };
                 let result = match aborted {
@@ -447,7 +462,11 @@ pub struct StreamPipeOptions {
     /// Stops the pipe: the source is cancelled and the destination aborted, both with the signal's
     /// reason, and chunks still queued in the destination are rejected. The pipe then returns that
     /// reason, or [`StreamError::Aborted`] if there is none, even if an end has failed by the time it
-    /// sees the signal. If the `cancel()` or `abort()` fails, it returns that error instead. Ignored
-    /// once the pipe has begun to shut down because one of its ends closed or failed.
+    /// sees the signal. If the `cancel()` or `abort()` fails, it returns that error instead.
+    ///
+    /// Once the pipe has begun to shut down because one of its ends closed or failed, the signal does
+    /// not change what it returns. If the destination has failed while a chunk is still being written,
+    /// the sink is told of the abort, unless `prevent_abort` is set, because it may end that write only
+    /// then.
     pub signal: Option<AbortSignal>,
 }

@@ -415,6 +415,7 @@ impl<T> WritableHandle<T> {
     pub(crate) fn observe(&self) -> WritableObserver<T> {
         WritableObserver {
             shared: SharedPtr::clone(&self.shared),
+            controller: WritableStreamDefaultController::clone(&self.controller),
         }
     }
 }
@@ -423,12 +424,21 @@ impl<T> WritableHandle<T> {
 /// count as a handle itself.
 pub(crate) struct WritableObserver<T> {
     shared: SharedPtr<Shared<T>>,
+    /// A controller of its own, because the shared pointer to the stream's is what is counted.
+    controller: WritableStreamDefaultController,
 }
 
 impl<T> WritableObserver<T> {
     /// The error that ended the stream, even if the sink is still running.
     pub(crate) fn failure(&self) -> Option<StreamError> {
         self.shared.state().error().cloned()
+    }
+
+    /// Tells the sink of an abort, for a stream that has failed already. The outcome is of no interest,
+    /// because it is that of the failure.
+    pub(crate) fn pass_on_abort(&self, reason: Option<StreamError>) {
+        let (completion, _) = oneshot::channel();
+        let _task_gone = self.controller.send_abort(reason, completion);
     }
 
     /// Resolves with the [`failure`](Self::failure), and stays pending if there never is one.
