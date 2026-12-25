@@ -7,6 +7,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
+use std::time::Duration;
 use support::{run, spawn, timeout};
 use tokio::{
     sync::{Notify, Semaphore},
@@ -555,6 +556,15 @@ mod tee {
     pub type Branch =
         ReadableStream<u32, whatwg_streams::streams::readable::TeeSource<u32>, DefaultStream>;
 
+    fn modes() -> [BackpressureMode; 4] {
+        [
+            BackpressureMode::SpecCompliant,
+            BackpressureMode::Unbounded,
+            BackpressureMode::SlowestConsumer,
+            BackpressureMode::Aggregate,
+        ]
+    }
+
     /// Tees a source that never produces anything, once the tee has begun to read from it.
     async fn tee_idle(push: &Push) -> (Branch, Branch) {
         // It pulls only for a read, so a pull shows that the tee is reading.
@@ -709,6 +719,61 @@ mod tee {
             }
             settle().await;
             assert_eq!(alive(50), 0, "nothing is kept for a branch that is gone");
+        });
+    }
+
+    #[test]
+    fn tee_hwm_zero_delivers_in_every_mode() {
+        run(|| async {
+            for mode in modes() {
+                let name = format!("{mode:?}");
+                let source = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+                let (first, second) = source
+                    .tee()
+                    .backpressure_mode(mode)
+                    .strategy(CountQueuingStrategy::new(0))
+                    .spawn(spawn)
+                    .unwrap();
+                let (_locked, first) = first.get_reader().unwrap();
+                let (_locked, second) = second.get_reader().unwrap();
+                for expected in [Some(1), Some(2), None] {
+                    let reads = async { futures::join!(first.read(), second.read()) };
+                    let read = tokio::time::timeout(Duration::from_secs(1), reads).await;
+                    assert_eq!(read, Ok((Ok(expected), Ok(expected))), "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn tee_hwm_zero_reads_only_on_demand() {
+        run(|| async {
+            for mode in modes() {
+                let name = format!("{mode:?}");
+                let pulls = Arc::new(AtomicUsize::new(0));
+                let counted = pulls.clone();
+                let source = ReadableStream::from_iterator((1u32..).inspect(move |_| {
+                    counted.fetch_add(1, SeqCst);
+                }))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+                let (first, second) = source
+                    .tee()
+                    .backpressure_mode(mode)
+                    .strategy(CountQueuingStrategy::new(0))
+                    .spawn(spawn)
+                    .unwrap();
+                let (_locked, first) = first.get_reader().unwrap();
+                let (_locked, second) = second.get_reader().unwrap();
+                settle().await;
+                assert_eq!(pulls.load(SeqCst), 0, "{name}: nobody has read");
+                for read in 1..=3 {
+                    let reads = async { futures::join!(first.read(), second.read()) };
+                    let _ = timeout(reads).await;
+                    settle().await;
+                    assert_eq!(pulls.load(SeqCst), read, "{name}: one chunk per read");
+                }
+            }
         });
     }
 }

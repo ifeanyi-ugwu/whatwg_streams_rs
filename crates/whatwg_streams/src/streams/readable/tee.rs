@@ -49,6 +49,9 @@ impl Default for TeeConfig {
 /// is a known, discussed limitation — see whatwg/streams #506 (does teeing assume
 /// unlimited internal buffering?), #1235 (backpressure should follow the slowest
 /// branch), and #1186 (bounded/realtime buffering). The non-spec modes below address it.
+///
+/// A branch with a high-water mark of 0 never has buffer space. It has demand while a read is
+/// waiting on it, and that read counts as space for one chunk.
 #[derive(Debug, Clone)]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
@@ -71,6 +74,7 @@ pub enum BackpressureMode {
     /// - Prevents unbounded buffering.  
     /// - Sacrifices throughput if one branch is consistently slower.  
     /// - Useful when strict fairness between consumers is required.
+    /// - With high-water marks of 0, a chunk is pulled only while both branches are being read.
     SlowestConsumer,
 
     /// Pulls based on the *combined demand* of both branches.
@@ -80,6 +84,8 @@ pub enum BackpressureMode {
     ///   multiple of a single buffer size.
     /// - Balances throughput and safety by allowing temporary imbalance,
     ///   while preventing total buffer growth from exceeding the combined limit.
+    /// - With high-water marks of 0, a branch that holds an unread chunk holds the other one back
+    ///   until it has taken that chunk and reads again.
     Aggregate,
 }
 
@@ -91,6 +97,8 @@ enum Departure {
 
 #[derive(Default)]
 struct BranchState {
+    /// Its `pull()` has run since the last chunk went out.
+    wants_chunk: bool,
     left: Option<Departure>,
 }
 
@@ -134,13 +142,12 @@ struct TeeShared {
 }
 
 impl TeeShared {
-    fn ask(&self) {
-        self.state.lock().changed = true;
+    fn ask(&self, branch: usize) {
+        let mut state = self.state.lock();
+        state.branches[branch].wants_chunk = true;
+        state.changed = true;
+        drop(state);
         self.coordinator.wake();
-    }
-
-    fn is_active(&self, branch: usize) -> bool {
-        self.state.lock().branches[branch].left.is_none()
     }
 
     /// Records that a branch has left, unless it already had. Returns whether both have now.
@@ -251,7 +258,7 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
         // default task's pull gate is edge-triggered (spec [[pullAgain]]), so it won't
         // re-fire until that enqueue (or a read) re-arms it — one signal per demand, no
         // busy loop, so nothing to wait on here.
-        self.shared.ask();
+        self.shared.ask(self.branch);
         Ok(())
     }
 
@@ -269,7 +276,7 @@ impl ReadableByteSource for TeeSource<Bytes> {
     async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         // As in the default branch: ask the coordinator and return. A pull that enqueues
         // nothing is not repeated until there is new demand.
-        self.shared.ask();
+        self.shared.ask(self.branch);
         Ok(())
     }
 
@@ -286,6 +293,7 @@ where
 {
     reader: ReadableStreamDefaultReader<T, Source, StreamType, LockState>,
     branches: [B; 2],
+    high_water_marks: [usize; 2],
     backpressure_mode: BackpressureMode,
     shared: SharedPtr<TeeShared>,
 }
@@ -301,10 +309,18 @@ where
     /// than the branches can hold. `unwrap_or(0)`: an errored branch (None) has no demand.
     fn should_pull(&self) -> bool {
         // How many more chunks each branch can take, or `None` once it has left.
-        let room = [0, 1].map(|i| {
-            let active = self.shared.is_active(i);
-            active.then(|| self.branches[i].desired_size().unwrap_or(0))
-        });
+        let room = {
+            let state = self.shared.state.lock();
+            [0, 1].map(|i| {
+                let branch = &state.branches[i];
+                // A queue that holds nothing never has room, so the read waiting on it, which is
+                // why the branch asked, counts as room for one chunk.
+                let waiting_read = self.high_water_marks[i] == 0 && branch.wants_chunk;
+                branch.left.is_none().then_some(isize::from(waiting_read))
+            })
+        };
+        let room = [0, 1]
+            .map(|i| room[i].map(|extra| self.branches[i].desired_size().unwrap_or(0) + extra));
         let mut active = room.into_iter().flatten().peekable();
         if active.peek().is_none() {
             return false;
@@ -319,12 +335,21 @@ where
     }
 
     fn distribute_chunk(&self, chunk: T) {
+        let active = {
+            let mut state = self.shared.state.lock();
+            // This chunk answers what was asked so far. Cleared before the chunk goes out, so
+            // that a branch which wants another one after it is heard.
+            state.branches.each_mut().map(|branch| {
+                branch.wants_chunk = false;
+                branch.left.is_none()
+            })
+        };
         // Enqueue fails only if a branch is already closed or errored. Its TeeSource reports that it
         // has left, so nothing is recorded here.
-        if self.shared.is_active(0) {
+        if active[0] {
             let _ = self.branches[0].enqueue(chunk.clone());
         }
-        if self.shared.is_active(1) {
+        if active[1] {
             let _ = self.branches[1].enqueue(chunk);
         }
     }
@@ -749,6 +774,10 @@ where
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources(&shared);
+        let high_water_marks = [
+            branch1_strategy.high_water_mark(),
+            branch2_strategy.high_water_mark(),
+        ];
 
         // Build the branch streams first, then clone their controllers for the
         // coordinator to enqueue into.
@@ -758,6 +787,7 @@ where
         let coordinator = TeeCoordinator {
             reader,
             branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            high_water_marks,
             backpressure_mode: mode,
             shared,
         };
@@ -805,6 +835,10 @@ where
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources::<Bytes>(&shared);
+        let high_water_marks = [
+            branch1_strategy.high_water_mark(),
+            branch2_strategy.high_water_mark(),
+        ];
 
         let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, branch1_strategy);
         let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, branch2_strategy);
@@ -812,6 +846,7 @@ where
         let coordinator = TeeCoordinator {
             reader,
             branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            high_water_marks,
             backpressure_mode: mode,
             shared,
         };
