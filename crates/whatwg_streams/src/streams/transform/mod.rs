@@ -84,6 +84,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             writable_error: std::sync::Mutex::new(None),
             unclosed: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
+            finished: std::sync::Mutex::new(None),
         });
 
         let readable_source = TransformReadableSource::new(cancel_tx, shared.clone());
@@ -280,7 +281,8 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     ///
     /// Returning `Err`, or calling
     /// [`error`](TransformStreamDefaultController::error) on the controller, rejects the
-    /// `close()` and errors both sides.
+    /// `close()` and errors both sides. A `cancel()` of the readable side that arrives during this
+    /// call returns the same error, and [`cancel`](Self::cancel) does not run for it.
     fn flush(
         &mut self,
         #[allow(unused)] controller: &mut TransformStreamDefaultController<O>,
@@ -325,6 +327,9 @@ struct Shared {
     unclosed: AtomicBool,
     /// `terminate()` closed the readable side.
     terminated: AtomicBool,
+    /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
+    /// overlapped with either has the same outcome.
+    finished: std::sync::Mutex<Option<StreamResult<()>>>,
 }
 
 impl Shared {
@@ -345,6 +350,15 @@ impl Shared {
                 .is_aborted()
                 .then(|| StreamError::Aborted(controller.abort_reason()))
         })
+    }
+
+    fn finish(&self, outcome: &StreamResult<()>) {
+        *self.finished.lock().unwrap() = Some(outcome.clone());
+    }
+
+    /// The outcome of a `cancel()` that the transformer no longer hears of.
+    fn late_cancel(&self) -> StreamResult<()> {
+        self.finished.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
     /// What the readable side fails with if the writable side went away without closing and
@@ -555,7 +569,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
             Ok(()) => result_rx.await.unwrap_or(Err(StreamError::TaskDropped)),
             Err(_) => {
                 self.shared.error_writable(cancel_error(reason));
-                Ok(())
+                self.shared.late_cancel()
             }
         }
     }
@@ -669,11 +683,10 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             Err(error)
         }
     };
-    // A cancel() that came too late to matter succeeds. It has to be told so, because one left
-    // without an answer takes it that this task has died.
+    // A cancel() left without an answer takes it that this task has died.
     cancel_rx.close();
     while let Some((_, completion)) = cancel_rx.next().await {
-        let _ = completion.send(Ok(()));
+        let _ = completion.send(controller.shared.late_cancel());
     }
 
     // The writable side can start one more sink call before it takes in how the stream ended.
@@ -756,6 +769,7 @@ where
                     Ok(()) => controller.terminate(),
                     Err(error) => controller.error(error.clone()),
                 };
+                controller.shared.finish(&outcome);
                 let _ = completion.send(outcome.clone());
                 return outcome;
             }
@@ -773,6 +787,7 @@ where
                 };
                 let _ = controller.error(error);
                 // Per spec: abort() resolves/rejects with the cancel algorithm result.
+                controller.shared.finish(&outcome);
                 let _ = completion.send(outcome.clone());
                 return outcome;
             }

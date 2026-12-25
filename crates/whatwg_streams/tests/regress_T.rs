@@ -555,6 +555,40 @@ mod cancel_during_a_call {
             assert_eq!(message(timeout(writer.closed()).await), "enough");
         });
     }
+
+    #[test]
+    fn cancel_during_a_failing_flush_reports_its_error() {
+        run(|| async {
+            let inner = Identity::default();
+            let gate = Arc::new(Notify::new());
+            let (readable, writable) = TransformStream::builder(Gated {
+                inner: inner.clone(),
+                gate: gate.clone(),
+            })
+            .spawn(spawn)
+            .split();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (closed, cancelled, ()) = timeout(async {
+                futures::join!(
+                    writer.close(),
+                    async {
+                        settle().await;
+                        reader.cancel(None).await
+                    },
+                    async {
+                        settle().await;
+                        settle().await;
+                        gate.notify_one();
+                    }
+                )
+            })
+            .await;
+            assert_eq!(message(closed), "bad trailer");
+            assert_eq!(message(cancelled), "bad trailer");
+            assert_eq!(inner.cancelled_with(), [], "flush() ran instead");
+        });
+    }
 }
 
 mod task_end {
