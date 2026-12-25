@@ -14,7 +14,7 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use super::shared::{StreamResult, remaining_capacity};
@@ -82,8 +82,6 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             backpressure: Backpressure::new(high_water_mark),
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
-            terminated: AtomicBool::new(false),
-            terminated_empty: AtomicBool::new(false),
             finished: std::sync::Mutex::new(None),
         });
 
@@ -180,51 +178,36 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// Does nothing once [`terminate`](Self::terminate) has closed the readable side, which takes
     /// effect when the chunks queued before it have been read.
     pub fn error(&self, error: StreamError) -> StreamResult<()> {
-        if self.shared.terminated_empty.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        self.errored_with
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| error.clone());
         let result = self.readable_controller.error(error.clone());
-        // An errored stream has no desired size. After a cancel the readable side stays closed, but
-        // the error still counts as the cancel's outcome.
-        let closed = self.readable_controller.desired_size().is_some();
-        if !(closed && self.shared.terminated.load(Ordering::Acquire)) {
-            self.record_error(&error);
-        }
         self.error_writable(error);
         result
     }
 
-    fn record_error(&self, error: &StreamError) {
-        let mut guard = self.errored_with.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(error.clone());
-        }
-    }
-
     /// How a `flush()` or `cancel()` that returned `result` ended. The spec looks at the stream's
     /// stored error once either fulfils, so calling `error()` fails it as returning `Err` does.
-    fn outcome(&self, result: StreamResult<()>) -> StreamResult<()> {
+    async fn outcome(&self, result: StreamResult<()>) -> StreamResult<()> {
         result?;
-        self.errored_with
-            .lock()
-            .unwrap()
-            .clone()
-            .map_or(Ok(()), Err)
+        let error = self.errored_with.lock().unwrap().clone();
+        let Some(error) = error else {
+            return Ok(());
+        };
+        // After terminate() has closed the readable side, error() does nothing. A cancel leaves it
+        // closed too, but there the error is the outcome.
+        if self.readable_controller.ended_closed().await {
+            Ok(())
+        } else {
+            Err(error)
+        }
     }
 
     /// Error only the writable side (spec `TransformStreamErrorWritableAndUnblockWrite`), leaving
     /// the readable to be closed by its own cancel path.
     fn error_writable(&self, error: StreamError) {
         self.shared.error_writable(error);
-    }
-
-    /// Whether the readable side closed from its own end: it was cancelled, or every handle to it
-    /// was dropped. Its source then sends a cancel request or goes away.
-    fn is_readable_gone(&self) -> bool {
-        // An errored stream has no desired size.
-        self.readable_controller.is_closed_or_errored()
-            && self.readable_controller.desired_size().is_some()
-            && !self.shared.terminated.load(Ordering::Acquire)
     }
 
     /// Ends the readable side for a writable side that went away without closing.
@@ -236,12 +219,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 
     /// Closes the readable side and errors the writable side of the stream
     pub fn terminate(&self) -> StreamResult<()> {
-        let is_empty = self.shared.is_empty(&self.readable_controller);
         self.readable_controller.close()?;
-        self.shared
-            .terminated_empty
-            .store(is_empty, Ordering::Release);
-        self.shared.terminated.store(true, Ordering::Release);
         self.error_writable("Terminated".into());
         Ok(())
     }
@@ -330,11 +308,6 @@ struct Shared {
     /// The first error sent to the writable side from here. The writable side stores it only when
     /// its own task runs, and a write waiting in the transform has to fail with it before that.
     writable_error: std::sync::Mutex<Option<StreamError>>,
-    /// `terminate()` closed the readable side.
-    terminated: AtomicBool,
-    /// It did so with nothing queued, which leaves no chunk to wait for: the readable side is
-    /// closed although its task may not know yet.
-    terminated_empty: AtomicBool,
     /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
     /// overlapped with either has the same outcome.
     finished: std::sync::Mutex<Option<StreamResult<()>>>,
@@ -367,14 +340,6 @@ impl Shared {
     /// The outcome of a `cancel()` that the transformer no longer hears of.
     fn late_cancel(&self) -> StreamResult<()> {
         self.finished.lock().unwrap().clone().unwrap_or(Ok(()))
-    }
-
-    /// Whether an open readable side has nothing queued.
-    fn is_empty<O: MaybeSend + 'static>(
-        &self,
-        readable: &ReadableStreamDefaultController<O>,
-    ) -> bool {
-        readable.desired_size() == Some(self.backpressure.high_water_mark)
     }
 
     /// Resolves once the `round` that a `pull()` released is over, or no chunk will end it.
@@ -746,17 +711,11 @@ where
                 if let Err(error) = &result {
                     // The call often fails because a cancel closed the readable side under it.
                     // That cancel still runs, as it would have in the spec, during the call.
-                    let request = if controller.is_readable_gone() {
-                        cancel_rx.next().await
-                    } else {
-                        None
-                    };
-                    if let Some(request) = request {
+                    if let Some(request) = fail(controller, cancel_rx, error).await {
                         let finished = cancel(transformer, controller, request).await;
                         let _ = completion.send(result);
                         return finished;
                     }
-                    let _ = controller.error(error.clone());
                 }
                 let _ = completion.send(result.clone());
                 result?;
@@ -764,7 +723,7 @@ where
 
             Some(TransformCommand::Close { completion }) => {
                 let flushed = transformer.flush(controller).await;
-                let outcome = controller.outcome(flushed);
+                let outcome = controller.outcome(flushed).await;
                 let _ = match &outcome {
                     Ok(()) => controller.terminate(),
                     Err(error) => controller.error(error.clone()),
@@ -777,7 +736,8 @@ where
             Some(TransformCommand::Abort { reason, completion }) => {
                 // Call Transformer::cancel() — spec §6.3.2 uses the same
                 // [[cancelAlgorithm]] for both readable.cancel() and writable.abort().
-                let outcome = controller.outcome(transformer.cancel(reason.clone()).await);
+                let cancelled = transformer.cancel(reason.clone()).await;
+                let outcome = controller.outcome(cancelled).await;
                 // A clean cancel errors both sides with the abort reason. If the cancel
                 // failed or errored the controller, that error already stands on both
                 // sides — do not overwrite the readable's stored error with the reason.
@@ -800,6 +760,25 @@ where
     }
 }
 
+/// Errors both sides for a failed call to the transformer, unless a cancel of the readable side
+/// came first. Returns that cancel, which still has to run.
+async fn fail<O: MaybeSend + 'static>(
+    controller: &TransformStreamDefaultController<O>,
+    cancel_rx: &mut CancelRx,
+    error: &StreamError,
+) -> Option<CancelRequest> {
+    let _ = controller.readable_controller.error(error.clone());
+    let request = if controller.readable_controller.ended_by_cancel().await {
+        cancel_rx.next().await
+    } else {
+        None
+    };
+    if request.is_none() {
+        let _ = controller.error(error.clone());
+    }
+    request
+}
+
 /// The spec's TransformStreamDefaultSourceCancelAlgorithm, which `readable.cancel()` waits for.
 ///
 /// The readable is already closed by its own cancel path. The writable errors with the
@@ -812,7 +791,8 @@ async fn cancel<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
 where
     T: Transformer<I, O>,
 {
-    let outcome = controller.outcome(transformer.cancel(reason.clone()).await);
+    let cancelled = transformer.cancel(reason.clone()).await;
+    let outcome = controller.outcome(cancelled).await;
     let error = match &outcome {
         Ok(()) => cancel_error(reason),
         Err(error) => error.clone(),

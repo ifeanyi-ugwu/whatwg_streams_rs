@@ -1,4 +1,4 @@
-use super::controller::{ControllerMsg, SharedState};
+use super::controller::{ControllerMsg, SharedState, StreamEnd};
 use super::{
     ReadableSource, ReadableStreamDefaultController, StreamCommand, StreamError, StreamState,
 };
@@ -147,7 +147,20 @@ where
 
     /// Nobody can read any more. A cancel that was requested first still runs to its end.
     fn is_abandoned(&self) -> bool {
-        self.handles_dropped && self.cancel_request.is_none() && self.cancel_call.is_none()
+        self.handles_dropped && !self.is_cancelling()
+    }
+
+    fn is_cancelling(&self) -> bool {
+        self.cancel_request.is_some() || self.cancel_call.is_some()
+    }
+
+    fn ended(&self) -> Option<StreamEnd> {
+        match self.state {
+            StreamState::Readable => None,
+            StreamState::Closed if self.is_cancelling() => Some(StreamEnd::Cancelling),
+            StreamState::Closed => Some(StreamEnd::Closed),
+            StreamState::Errored => Some(StreamEnd::Errored),
+        }
     }
 
     /// Ends the task, which drops the source. Closing tells a controller kept outside it.
@@ -185,6 +198,9 @@ where
                 ControllerMsg::Close => self.end_once_drained(Ok(())),
                 ControllerMsg::ErrorOnceDrained(err) => self.end_once_drained(Err(err)),
                 ControllerMsg::Error(err) => self.error(err),
+                ControllerMsg::ReportEnd(report) => {
+                    let _ = report.send(self.ended());
+                }
             }
         }
     }
@@ -327,6 +343,7 @@ where
     /// closing counts as readable (the terminate()-then-throw case).
     fn error(&mut self, err: StreamError) {
         if self.state != StreamState::Readable {
+            self.shared.error_ignored();
             return;
         }
         self.discard_queue();

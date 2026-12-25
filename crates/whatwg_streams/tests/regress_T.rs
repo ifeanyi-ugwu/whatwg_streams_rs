@@ -284,6 +284,47 @@ mod flush {
             assert_eq!(message(timeout(reader.read()).await), "too late");
         });
     }
+
+    #[test]
+    fn error_after_terminate_does_nothing_once_a_read_took_the_last_chunk() {
+        run(|| async {
+            let slot = Slot::default();
+            let (readable, writable) = TransformStream::builder(LastChunk(slot.clone()))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            let (_locked, writer) = writable.get_writer().unwrap();
+            let (read, closed) = timeout(async {
+                futures::join!(reader.read(), async {
+                    settle().await;
+                    writer.close().await
+                })
+            })
+            .await;
+            assert_eq!(read, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+            assert_eq!(closed, Ok(()));
+            let controller = slot.lock().unwrap().take().unwrap();
+            assert_eq!(controller.desired_size(), Some(0));
+        });
+    }
+
+    type Slot = Arc<Mutex<Option<Controller>>>;
+
+    /// Enqueues a chunk, terminates, then errors, all in `flush()`.
+    struct LastChunk(Slot);
+    impl Transformer<u32, u32> for LastChunk {
+        async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn flush(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            controller.enqueue(1)?;
+            controller.terminate()?;
+            controller.error("too late".into())
+        }
+    }
 }
 
 mod parked_write {
@@ -729,6 +770,45 @@ mod cancel_during_a_call {
             assert_eq!(message(closed), "bad trailer");
             assert_eq!(message(cancelled), "bad trailer");
             assert_eq!(inner.cancelled_with(), [], "flush() ran instead");
+        });
+    }
+
+    #[cfg(feature = "send")]
+    #[test]
+    fn terminate_on_another_thread_does_not_hang_the_write() {
+        /// Hands out its controller, then enqueues until that fails.
+        struct Flood(std::sync::mpsc::Sender<Controller>);
+        impl Transformer<u32, u32> for Flood {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut Controller,
+            ) -> StreamResult<()> {
+                self.0.send(controller.clone()).unwrap();
+                loop {
+                    controller.enqueue(chunk)?;
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for _ in 0..500 {
+                let (controllers, received) = std::sync::mpsc::channel();
+                let (_readable, writable) = TransformStream::builder(Flood(controllers))
+                    .readable_strategy(CountQueuingStrategy::new(1))
+                    .spawn_parts(spawn, spawn, spawn)
+                    .split();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let write = writer.write(1);
+                let terminated =
+                    std::thread::spawn(move || received.recv().unwrap().terminate().unwrap());
+                timeout(write).await.expect_err("the enqueue failed");
+                terminated.join().unwrap();
+            }
         });
     }
 }

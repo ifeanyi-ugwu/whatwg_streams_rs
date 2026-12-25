@@ -1,7 +1,10 @@
 use super::StreamError;
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
 use crate::streams::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
-use futures::{channel::mpsc::UnboundedSender, future::poll_fn};
+use futures::{
+    channel::{mpsc::UnboundedSender, oneshot},
+    future::poll_fn,
+};
 use parking_lot::{ReentrantMutex, RwLock};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,6 +17,16 @@ pub(super) enum ControllerMsg<T> {
     Close,
     Error(StreamError),
     ErrorOnceDrained(StreamError),
+    ReportEnd(oneshot::Sender<Option<StreamEnd>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamEnd {
+    /// By its controller, or because nobody was left to read.
+    Closed,
+    /// By a `cancel()` that has yet to settle.
+    Cancelling,
+    Errored,
 }
 
 /// What the stream task, the controllers and the readers of one default stream all see.
@@ -96,6 +109,11 @@ impl<T> SharedState<T> {
         *self.stored_error.write() = Some(error);
         self.errored.store(true, Ordering::Release);
         self.wake_all();
+    }
+
+    /// The stream had ended before an error got to it, and does not report one.
+    pub(super) fn error_ignored(&self) {
+        self.error_requested.store(false, Ordering::Release);
     }
 
     fn wake_all(&self) {
@@ -282,6 +300,28 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             .unbounded_send(ControllerMsg::Error(error))
             .map_err(|_| StreamError::from("Failed to error stream"))?;
         Ok(())
+    }
+
+    /// How the stream ended, once everything asked of it through a controller so far has been
+    /// applied. `None` if it is still readable, or if its task is gone.
+    ///
+    /// Only the task knows which of a `close()`, an `error()` and a `cancel()` came first, because
+    /// that depends on the reads it has served and on calls from other threads.
+    async fn end(&self) -> Option<StreamEnd> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.unbounded_send(ControllerMsg::ReportEnd(tx)).ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Whether the stream closed, other than by a `cancel()` in progress, before any error
+    /// reached it.
+    pub(crate) async fn ended_closed(&self) -> bool {
+        self.end().await == Some(StreamEnd::Closed)
+    }
+
+    /// Whether a `cancel()` ended the stream and has yet to settle.
+    pub(crate) async fn ended_by_cancel(&self) -> bool {
+        self.end().await == Some(StreamEnd::Cancelling)
     }
 
     /// Ends the stream as [`close`](Self::close) does, but with an error in place of the clean
