@@ -67,4 +67,17 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
     pub(super) async fn read(&self) -> StreamResult<Option<T>> {
         self.begin_read()?.await
     }
+
+    /// Puts the chunk that was read last back in front of the others. For the pipe, which is alone
+    /// in reading and reads one chunk at a time.
+    pub(super) fn unread(&self, chunk: T) {
+        match &self.byte_state {
+            Some(byte_state) => byte_state.unread(chunk),
+            None => {
+                let _task_gone = self
+                    .command_tx
+                    .unbounded_send(StreamCommand::Unread { chunk });
+            }
+        }
+    }
 }

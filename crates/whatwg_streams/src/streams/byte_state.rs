@@ -283,6 +283,22 @@ impl ByteInner {
         self.serve(effects);
     }
 
+    /// Puts back the bytes that were taken last. No read may be in line or have bytes delivered.
+    fn unread(&mut self, bytes: Bytes, effects: &mut Effects) {
+        if self.cancelled || matches!(self.state, State::Errored(_)) {
+            effects.discarded.push(bytes);
+            return;
+        }
+        // Places order the bytes of reads in flight, and there are none. A chunk that kept its place
+        // would come before this one, which has none.
+        for chunk in &mut self.queue {
+            chunk.place = None;
+        }
+        self.queued += bytes.len() as u64;
+        self.queue.push_front(Chunk { bytes, place: None });
+        effects.ready = true;
+    }
+
     /// Gives a read back the buffer it lent to the source.
     fn return_buffer(&mut self, id: u64, buffer: BytesMut, effects: &mut Effects) {
         if let Some(read) = self.waiting.get_mut(&id)
@@ -572,6 +588,10 @@ impl ByteStreamState {
 
     pub(crate) fn ready_waiter(&self) -> WakerSlot {
         self.ready_wakers.slot()
+    }
+
+    pub(crate) fn unread(&self, bytes: Bytes) {
+        self.update(|inner, effects| inner.unread(bytes, effects));
     }
 
     pub(crate) fn poll_ready(

@@ -28,6 +28,7 @@ pub(super) struct ByteStreamHandle<T> {
     state: SharedPtr<ByteStreamState>,
     /// A `ReadableStream` is generic over its chunks, but a byte stream's are always `Bytes`.
     into_chunk: fn(Bytes) -> T,
+    into_bytes: fn(T) -> Bytes,
 }
 
 impl<T> ByteStreamHandle<T> {
@@ -37,6 +38,10 @@ impl<T> ByteStreamHandle<T> {
 
     pub(super) fn begin_read(&self) -> PendingRead<T> {
         PendingRead::Byte(ByteRead::new(self.state.clone()), self.into_chunk)
+    }
+
+    pub(super) fn unread(&self, chunk: T) {
+        self.state.unread((self.into_bytes)(chunk));
     }
 }
 
@@ -172,6 +177,7 @@ impl ReadableStream<Bytes, ByteStream> {
             byte_state: Some(ByteStreamHandle {
                 state,
                 into_chunk: std::convert::identity,
+                into_bytes: std::convert::identity,
             }),
         });
 

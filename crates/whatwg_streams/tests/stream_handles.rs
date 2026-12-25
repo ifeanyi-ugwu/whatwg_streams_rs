@@ -1,4 +1,4 @@
-//! One handle per stream: what a stream, its writer and a pipe over it give back.
+//! The one handle to each stream: its type, and what a pipe or a writer leaves in it.
 
 mod support;
 
@@ -178,4 +178,201 @@ fn writer_desired_size_goes_negative() {
         timeout(last).await.unwrap();
         assert_eq!(writer.desired_size(), Some(1));
     });
+}
+
+mod held_chunk {
+    use super::*;
+    use futures::poll;
+    #[cfg(feature = "send")]
+    use whatwg_streams::QueuingStrategy;
+    use whatwg_streams::{ReadableByteSource, ReadableByteStreamController};
+
+    async fn settle() {
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    impl ReadableByteSource for Once {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            controller.enqueue(vec![self.0 as u8])?;
+            controller.close()
+        }
+    }
+
+    /// Hands out its controller, and never gets a chunk because its queue has no room for one.
+    #[derive(Clone, Default)]
+    struct Full(Arc<Mutex<Option<WritableStreamDefaultController>>>);
+
+    impl Full {
+        fn stream<T: Send + 'static>(&self) -> WritableStream<T> {
+            WritableStream::builder(self.clone())
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn)
+        }
+
+        fn fail(&self) {
+            let controller = self.0.lock().unwrap().clone().unwrap();
+            controller.error("disk full".into());
+        }
+    }
+
+    impl<T: Send + 'static> WritableSink<T> for Full {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: T,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            unreachable!("the queue has no room")
+        }
+    }
+
+    // A closed source holds a chunk only if an abandoned read gave it back. The pipe takes such a
+    // chunk before the destination has room for it. The two kinds of stream have no type in common
+    // that could name them here.
+    macro_rules! check {
+        ($source:expr, $chunk:expr) => {
+            for fail in [false, true] {
+                let reader = $source.get_reader();
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                settle().await;
+                drop(read);
+                timeout(reader.closed()).await.unwrap();
+
+                let mut source = reader.release_lock();
+                let sink = Full::default();
+                let mut destination = sink.stream();
+                let options = StreamPipeOptions {
+                    prevent_cancel: true,
+                    ..Default::default()
+                };
+                let mut pipe = Box::pin(source.pipe_to(&mut destination, Some(options)));
+                for _ in 0..8 {
+                    assert!(poll!(&mut pipe).is_pending());
+                    settle().await;
+                }
+                if fail {
+                    sink.fail();
+                    let error = timeout(&mut pipe).await.unwrap_err();
+                    assert_eq!(error.to_string(), "disk full");
+                }
+                drop(pipe);
+
+                let reader = source.get_reader();
+                let read = timeout(reader.read()).await;
+                assert_eq!(read, Ok(Some($chunk)), "destination failed: {fail}");
+                assert_eq!(timeout(reader.read()).await, Ok(None));
+            }
+        };
+    }
+
+    #[test]
+    fn dropped_pipe_returns_its_held_chunk() {
+        run(|| async {
+            check!(ReadableStream::builder(Once(1)).spawn(spawn), 1);
+        });
+    }
+
+    #[test]
+    fn dropped_pipe_returns_its_held_bytes() {
+        run(|| async {
+            check!(
+                ReadableStream::builder_bytes(Once(1)).spawn(spawn),
+                "\x01".into()
+            );
+        });
+    }
+
+    /// Fails the stream while the first chunk is being measured, and returns once it has failed.
+    #[cfg(feature = "send")]
+    struct FailsMeanwhile {
+        sink: Full,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(feature = "send")]
+    impl QueuingStrategy<u32> for FailsMeanwhile {
+        fn size(&self, _chunk: &u32) -> usize {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            self.sink.fail();
+            let start = std::time::Instant::now();
+            while !self.dropped.load(SeqCst) && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            1
+        }
+    }
+
+    #[cfg(feature = "send")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_write_returns_the_chunk_to_the_source() {
+        struct TellsOfDrop(Full, Arc<std::sync::atomic::AtomicBool>);
+
+        impl Drop for TellsOfDrop {
+            fn drop(&mut self) {
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        impl WritableSink<u32> for TellsOfDrop {
+            async fn start(
+                &mut self,
+                controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                WritableSink::<u32>::start(&mut self.0, controller).await
+            }
+
+            async fn write(
+                &mut self,
+                _chunk: u32,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                unreachable!("the write is refused")
+            }
+        }
+
+        let sink = Full::default();
+        let dropped = Arc::default();
+        let mut destination =
+            WritableStream::builder(TellsOfDrop(sink.clone(), Arc::clone(&dropped)))
+                .strategy(FailsMeanwhile {
+                    sink: sink.clone(),
+                    dropped,
+                })
+                .spawn(spawn);
+        timeout(async {
+            while sink.0.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        let mut source = ReadableStream::from_vec(vec![1, 2]).spawn(spawn);
+        let options = StreamPipeOptions {
+            prevent_cancel: true,
+            ..Default::default()
+        };
+        let error = timeout(source.pipe_to(&mut destination, Some(options)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert_eq!(read_all(source).await, [1, 2]);
+    }
 }

@@ -77,7 +77,8 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     ///
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn write(&self, chunk: T) -> impl Future<Output = StreamResult<()>> + use<T> {
-        self.stream.handle.write(chunk)
+        let accepted = self.stream.handle.write(chunk).map_err(StreamError::from);
+        async move { accepted?.await }
     }
 
     /// Waits for the stream to be ready (i.e., no backpressure) before performing a write.
@@ -159,7 +160,7 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
-        self.stream.handle.submit_write(chunk, None)
+        Ok(self.stream.handle.submit_write(chunk, None)?)
     }
 
     /// Close the stream once every accepted chunk is written.

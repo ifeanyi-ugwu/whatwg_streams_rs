@@ -133,7 +133,8 @@ enum StreamCommand<T> {
         reason: Option<StreamError>,
         completion: oneshot::Sender<StreamResult<()>>,
     },
-    /// A chunk whose read was dropped after the chunk had reached it.
+    /// A chunk whose read was dropped after the chunk had reached it, or that a pipe could not
+    /// write.
     Unread { chunk: T },
 }
 

@@ -283,6 +283,18 @@ enum StreamCommand<T> {
     Close(PendingClose),
 }
 
+/// A chunk that the stream did not take, and why.
+pub(crate) struct Refused<T> {
+    pub(crate) chunk: T,
+    pub(crate) error: StreamError,
+}
+
+impl<T> From<Refused<T>> for StreamError {
+    fn from(refused: Refused<T>) -> Self {
+        refused.error
+    }
+}
+
 /// The link to a stream's task that a stream, its writer and a pipe all act through.
 pub(crate) struct WritableHandle<T> {
     /// Declared before `command_tx`, so it drops first. The task wakes when the last `command_tx`
@@ -315,25 +327,38 @@ impl<T> WritableHandle<T> {
         Ok(result)
     }
 
-    pub(crate) fn write(&self, chunk: T) -> impl Future<Output = StreamResult<()>> + use<T> {
+    /// Returns a future for the result of the write, which has been queued already.
+    pub(crate) fn write(
+        &self,
+        chunk: T,
+    ) -> Result<impl Future<Output = StreamResult<()>> + use<T>, Refused<T>> {
         let (completion, result) = oneshot::channel();
-        let accepted = self.submit_write(chunk, Some(completion));
-        async move {
-            accepted?;
-            result.await.unwrap_or(Err(StreamError::TaskDropped))
-        }
+        self.submit_write(chunk, Some(completion))?;
+        Ok(async move { result.await.unwrap_or(Err(StreamError::TaskDropped)) })
     }
 
     /// Hands a chunk to the task, however full the queue is.
-    fn submit_write(&self, chunk: T, completion: Option<Completion>) -> StreamResult<()> {
+    fn submit_write(&self, chunk: T, completion: Option<Completion>) -> Result<(), Refused<T>> {
         let size = self.shared.strategy.lock().size(&chunk);
-        let request = self.shared.accept(size)?;
-        self.send_command(StreamCommand::Write(PendingWrite {
+        let request = match self.shared.accept(size) {
+            Ok(request) => request,
+            Err(error) => return Err(Refused { chunk, error }),
+        };
+        let write = StreamCommand::Write(PendingWrite {
             chunk,
             size,
             request,
             completion,
-        }))
+        });
+        self.command_tx
+            .unbounded_send(write)
+            .map_err(|unsent| match unsent.into_inner() {
+                StreamCommand::Write(PendingWrite { chunk, .. }) => Refused {
+                    chunk,
+                    error: StreamError::TaskDropped,
+                },
+                StreamCommand::Flush { .. } | StreamCommand::Close(_) => unreachable!(),
+            })
     }
 
     fn send_command(&self, command: StreamCommand<T>) -> StreamResult<()> {

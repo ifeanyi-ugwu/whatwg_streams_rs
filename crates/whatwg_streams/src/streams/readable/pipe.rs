@@ -1,5 +1,6 @@
 use super::{
     DefaultStream, ReadableStream, StreamError, StreamTypeMarker, TransformStream, WritableStream,
+    handle::ReadableHandle,
 };
 use crate::platform::MaybeSend;
 use crate::streams::shared::{AbortSignal, StreamResult};
@@ -25,6 +26,21 @@ impl End {
     }
 }
 
+/// A chunk that has been read and waits to be written. Goes back to the source if it is dropped
+/// before that.
+struct HeldChunk<'a, T: MaybeSend + 'static, K: StreamTypeMarker> {
+    source: &'a ReadableHandle<T, K>,
+    chunk: Option<T>,
+}
+
+impl<T: MaybeSend + 'static, K: StreamTypeMarker> Drop for HeldChunk<'_, T, K> {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.chunk.take() {
+            self.source.unread(chunk);
+        }
+    }
+}
+
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     async fn pipe_to_inner(
         &mut self,
@@ -41,7 +57,10 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
             // Keeps its result, because the loop comes back to it after a chunk is written.
             let mut source_closed = pin!(maybe_done(reader.closed()));
             let mut destination_closing = pin!(writer.closing().fuse());
-            let mut left_over = None;
+            let mut left_over = HeldChunk {
+                source: reader,
+                chunk: None,
+            };
             loop {
                 // A write fails only if the destination has failed or is closing, and that is
                 // checked next.
@@ -49,7 +68,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 
                 // A destination may never have room, so both ends are watched while waiting for
                 // it. The order of the checks decides which end is reported when both are over.
-                let holds_chunk = left_over.is_some();
+                let holds_chunk = left_over.chunk.is_some();
                 let mut ready = pin!(writer.ready());
                 let end = poll_fn(|cx| {
                     let _ = source_closed.as_mut().poll(cx);
@@ -75,7 +94,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
                     // Such a chunk waits here for room like any other.
                     Some(End::SourceClosed) => match reader.read().await {
                         Ok(Some(chunk)) => {
-                            left_over = Some(chunk);
+                            left_over.chunk = Some(chunk);
                             continue;
                         }
                         Ok(None) => return End::SourceClosed,
@@ -84,7 +103,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
                     Some(end) => return end,
                 }
 
-                let chunk = match left_over.take() {
+                let chunk = match left_over.chunk.take() {
                     Some(chunk) => chunk,
                     None => {
                         let mut read = pin!(reader.read());
@@ -110,7 +129,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
                     }
                 };
                 // Not awaited yet: the spec fills the destination's queue ahead of the sink.
-                writes.push(writer.write(chunk));
+                match writer.write(chunk) {
+                    Ok(write) => writes.push(write),
+                    // The destination has failed or is closing, and that is checked next.
+                    Err(refused) => reader.unread(refused.chunk),
+                }
             }
         };
 
@@ -222,7 +245,8 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// # Using the ends afterwards
     ///
     /// Both ends are the caller's again once the pipe has returned or been dropped. Dropping it closes
-    /// and cancels nothing, and a chunk whose read it leaves behind stays with the source.
+    /// and cancels nothing. However the pipe ends, a chunk that the destination has not accepted is
+    /// still in the source, unless the source was cancelled or has failed.
     ///
     /// ```
     /// # use futures::StreamExt;

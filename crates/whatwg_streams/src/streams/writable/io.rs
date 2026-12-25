@@ -17,7 +17,7 @@ impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
         // `poll_ready` answered for a moment that has passed, and a writer may have filled the queue
         // since. Its promise still holds: a full queue does not reject the item.
-        self.handle.submit_write(item, None)
+        Ok(self.handle.submit_write(item, None)?)
     }
 
     /// Finishes once every write accepted by the stream has reached the sink, those made through a
@@ -107,7 +107,7 @@ where
         ready!(self.handle.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
         self.handle
             .submit_write(T::from(buf), None)
-            .map_err(io_error)?;
+            .map_err(|refused| io_error(refused.error))?;
         Poll::Ready(Ok(buf.len()))
     }
 
