@@ -28,7 +28,7 @@ async fn settle() {
     }
 }
 
-/// Produces 1, 2, 3 and so on up to `last`, one per pull, and then closes.
+/// Produces 1, 2, 3 and so on up to `last`, one per pull, and closes with the last.
 struct Numbers {
     pulls: Arc<AtomicU32>,
     last: u32,
@@ -40,20 +40,22 @@ impl ReadableSource<u32> for Numbers {
         controller: &mut ReadableStreamDefaultController<u32>,
     ) -> StreamResult<()> {
         let next = self.pulls.fetch_add(1, SeqCst) + 1;
-        if next > self.last {
-            return controller.close();
+        controller.enqueue(next)?;
+        if next == self.last {
+            controller.close()?;
         }
-        controller.enqueue(next)
+        Ok(())
     }
 }
 
 impl ReadableByteSource for Numbers {
     async fn pull(&mut self, controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         let next = self.pulls.fetch_add(1, SeqCst) + 1;
-        if next > self.last {
-            return controller.close();
+        controller.enqueue(vec![next as u8])?;
+        if next == self.last {
+            controller.close()?;
         }
-        controller.enqueue(vec![next as u8])
+        Ok(())
     }
 }
 
@@ -167,6 +169,109 @@ fn aggregate_without_queues_needs_only_the_unread_chunk_taken() {
         let mode = BackpressureMode::Aggregate;
         check_that_room_in_one_branch_serves_the_other(tee_numbers(mode.clone(), 0, 100), 1).await;
         check_that_room_in_one_branch_serves_the_other(tee_bytes(mode, 0, 100), 1).await;
+    });
+}
+
+async fn check_that_a_full_branch_does_not_withhold_the_end<T, S>(tee: Tee<T, S>, last: u32)
+where
+    T: Send + PartialEq + Debug + 'static,
+    S: StreamTypeMarker,
+{
+    let Tee {
+        fast, slow, chunk, ..
+    } = tee;
+    for n in 1..=last {
+        assert_eq!(timeout(fast.read()).await, Ok(Some(chunk(n))), "{last}");
+    }
+    assert_eq!(timeout(fast.read()).await, Ok(None), "{last}");
+    assert_eq!(timeout(fast.closed()).await, Ok(()), "{last}");
+    for n in 1..=last {
+        assert_eq!(timeout(slow.read()).await, Ok(Some(chunk(n))), "{last}");
+    }
+    assert_eq!(timeout(slow.read()).await, Ok(None), "{last}");
+}
+
+#[test]
+fn slowest_consumer_ends_a_branch_that_has_every_chunk() {
+    run(|| async {
+        for high_water_mark in [1, 3] {
+            let last = high_water_mark as u32;
+            let mode = BackpressureMode::SlowestConsumer;
+            let tee = tee_numbers(mode.clone(), high_water_mark, last);
+            check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
+            let tee = tee_bytes(mode, high_water_mark, last);
+            check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
+        }
+    });
+}
+
+// The slow branch holds as many chunks as both may, so there is no room for another.
+#[test]
+fn aggregate_ends_a_branch_that_has_every_chunk() {
+    run(|| async {
+        for high_water_mark in [0, 1, 3] {
+            let last = (2 * high_water_mark as u32).max(1);
+            let mode = BackpressureMode::Aggregate;
+            let tee = tee_numbers(mode.clone(), high_water_mark, last);
+            check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
+            let tee = tee_bytes(mode, high_water_mark, last);
+            check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
+        }
+    });
+}
+
+/// A closed stream that still holds 1, 2 and 3, because the reads that took them were dropped.
+async fn closed_with_chunks() -> ReadableStream<u32, Numbers, DefaultStream> {
+    let source = Numbers {
+        pulls: Arc::default(),
+        last: 3,
+    };
+    let (_locked, reader) = ReadableStream::builder(source)
+        .spawn(spawn)
+        .get_reader()
+        .unwrap();
+    let mut reads: Vec<_> = (0..3).map(|_| Box::pin(reader.read())).collect();
+    for read in &mut reads {
+        assert!(poll!(read).is_pending());
+    }
+    settle().await;
+    assert_eq!(timeout(reader.closed()).await, Ok(()));
+    // Each one goes back to the front of the queue.
+    while let Some(read) = reads.pop() {
+        drop(read);
+        settle().await;
+    }
+    drop(reads);
+    reader.release_lock()
+}
+
+#[test]
+fn chunks_left_in_a_closed_source_still_wait_for_room() {
+    run(|| async {
+        let (fast, slow) = closed_with_chunks()
+            .await
+            .tee()
+            .backpressure_mode(BackpressureMode::SlowestConsumer)
+            .spawn(spawn)
+            .unwrap();
+        let (_locked, fast) = fast.get_reader().unwrap();
+        let (_locked, slow) = slow.get_reader().unwrap();
+        for n in 1..=3 {
+            let mut read = Box::pin(fast.read());
+            assert_eq!(timeout(&mut read).await, Ok(Some(n)));
+            let mut next = Box::pin(fast.read());
+            assert!(poll!(&mut next).is_pending());
+            settle().await;
+            let end = if n == 3 {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Pending
+            };
+            assert_eq!(poll!(&mut next), end, "the slow branch still holds {n}");
+            drop(next);
+            assert_eq!(timeout(slow.read()).await, Ok(Some(n)));
+        }
+        assert_eq!(timeout(slow.read()).await, Ok(None));
     });
 }
 
