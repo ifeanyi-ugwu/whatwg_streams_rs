@@ -811,6 +811,97 @@ mod cancel_during_a_call {
             }
         });
     }
+
+    /// Waits in `start()`, then fails there or enqueues.
+    struct SlowStart {
+        inner: Identity,
+        gate: Arc<Notify>,
+        fails: bool,
+    }
+
+    impl Transformer<u32, u32> for SlowStart {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            self.gate.notified().await;
+            if self.fails {
+                return Err("start failed".into());
+            }
+            controller.enqueue(0)
+        }
+
+        async fn transform(&mut self, chunk: u32, controller: &mut Controller) -> StreamResult<()> {
+            self.inner.transform(chunk, controller).await
+        }
+
+        async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+            self.inner.cancel(reason).await
+        }
+    }
+
+    #[test]
+    fn cancel_during_a_failing_start_reaches_the_transformer() {
+        run(|| async {
+            for fails in [true, false] {
+                let inner = Identity::default();
+                let gate = Arc::new(Notify::new());
+                let (readable, writable) = TransformStream::builder(SlowStart {
+                    inner: inner.clone(),
+                    gate: gate.clone(),
+                    fails,
+                })
+                .spawn(spawn)
+                .split();
+                let (_locked, reader) = readable.get_reader().unwrap();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let reason = Some("stop".to_string());
+                let (cancelled, ()) = timeout(async {
+                    futures::join!(reader.cancel(reason.clone()), async {
+                        settle().await;
+                        gate.notify_one();
+                    })
+                })
+                .await;
+                assert_eq!(inner.cancelled_with(), [reason], "start fails: {fails}");
+                assert_eq!(cancelled, Ok(()));
+                assert_eq!(message(timeout(writer.closed()).await), "stop");
+            }
+        });
+    }
+
+    #[test]
+    fn abort_during_a_failing_start_reaches_the_transformer() {
+        run(|| async {
+            for with_a_write in [false, true] {
+                let inner = Identity::default();
+                let gate = Arc::new(Notify::new());
+                let (readable, writable) = TransformStream::builder(SlowStart {
+                    inner: inner.clone(),
+                    gate: gate.clone(),
+                    fails: true,
+                })
+                .spawn(spawn)
+                .split();
+                let (_locked, reader) = readable.get_reader().unwrap();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let write = with_a_write.then(|| writer.write(1));
+                settle().await;
+                let reason = Some("stop".to_string());
+                let (aborted, ()) = timeout(async {
+                    futures::join!(writer.abort(reason.clone()), async {
+                        settle().await;
+                        gate.notify_one();
+                    })
+                })
+                .await;
+                assert_eq!(inner.cancelled_with(), [reason], "write: {with_a_write}");
+                assert_eq!(message(aborted), "start failed");
+                assert_eq!(message(timeout(reader.read()).await), "start failed");
+                if let Some(write) = write {
+                    timeout(write).await.expect_err("nothing transformed it");
+                }
+                assert_eq!(inner.transformed(), 0);
+            }
+        });
+    }
 }
 
 mod task_end {
