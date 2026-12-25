@@ -457,6 +457,67 @@ mod stuck_call {
     }
 }
 
+/// A write that finds room is in the transformer's hands, whatever happens to the stream next.
+mod started_write {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Records {
+        transformed: Arc<Mutex<Vec<u32>>>,
+        controller: Arc<Mutex<Option<Controller>>>,
+    }
+
+    impl Transformer<u32, u32> for Records {
+        async fn start(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn transform(&mut self, chunk: u32, _: &mut Controller) -> StreamResult<()> {
+            self.transformed.lock().unwrap().push(chunk);
+            Ok(())
+        }
+    }
+
+    /// The room comes from a waiting read or from the queue.
+    fn write_then(fail: impl Fn(&Controller) -> bool + Copy + Send + 'static) {
+        run(move || async move {
+            for high_water_mark in [0, 1] {
+                let transformer = Records::default();
+                let (readable, writable) = TransformStream::builder(transformer.clone())
+                    .readable_strategy(CountQueuingStrategy::new(high_water_mark))
+                    .spawn(spawn)
+                    .split();
+                let (_locked, reader) = readable.get_reader().unwrap();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let mut read = Box::pin(reader.read());
+                assert!(futures::poll!(&mut read).is_pending());
+                settle().await;
+
+                let write = writer.write(1);
+                let controller = transformer.controller.lock().unwrap().clone().unwrap();
+                if !fail(&controller) {
+                    assert_eq!(timeout(writer.abort(None)).await, Ok(()));
+                }
+                assert_eq!(timeout(write).await, Ok(()), "mark: {high_water_mark}");
+                let transformed = transformer.transformed.lock().unwrap().clone();
+                assert_eq!(transformed, [1], "mark: {high_water_mark}");
+                assert!(timeout(read).await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn an_abort_does_not_overtake_it() {
+        write_then(|_| false);
+    }
+
+    #[test]
+    fn a_controller_error_does_not_overtake_it() {
+        write_then(|controller| controller.error("too late".into()).is_ok());
+    }
+}
+
 mod terminate {
     use super::*;
 

@@ -27,6 +27,9 @@ use super::shared::{StreamResult, remaining_capacity};
 enum TransformCommand<I> {
     Write {
         chunk: I,
+        /// The readable side had asked for a chunk when the write started. Such a write goes to the
+        /// transformer even if the stream fails before the transform task takes it up.
+        requested: bool,
         completion: oneshot::Sender<StreamResult<()>>,
     },
     Close {
@@ -272,9 +275,19 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     }
 
     /// Waits until the transformer may be given a chunk, and fails with the writable side's error
-    /// once it never will be. A readable side that is being cancelled does neither: the transform
-    /// task hears of that through its cancel channel.
-    async fn wait_for_readable_space(&self) -> StreamResult<()> {
+    /// once it never will be. A chunk that was `requested` when its write started does not wait, and
+    /// a failure since then does not stop it. A readable side that is being cancelled does neither:
+    /// the transform task hears of that through its cancel channel.
+    async fn wait_for_readable_space(&self, requested: bool) -> StreamResult<()> {
+        // A chunk enqueued since the request can have filled the queue of an open readable side.
+        let has_room = || {
+            let readable = &self.readable_controller;
+            readable.is_closed_or_errored()
+                || self.shared.backpressure.has_room(readable.desired_size())
+        };
+        if requested && has_room() {
+            return Ok(());
+        }
         futures::select! {
             _ = poll_fn(|cx| self.shared.poll_released(cx, &self.readable_controller)).fuse() => {}
             _ = self.shared.writable_controller.abort_future().fuse() => {}
@@ -709,8 +722,15 @@ impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
         chunk: I,
         _controller: &mut WritableStreamDefaultController,
     ) -> StreamResult<()> {
-        self.request(|completion| TransformCommand::Write { chunk, completion })
-            .await
+        let shared = self.shared.get();
+        let requested =
+            shared.is_some_and(|shared| Backpressure::is_released(shared.backpressure.round()));
+        self.request(|completion| TransformCommand::Write {
+            chunk,
+            requested,
+            completion,
+        })
+        .await
     }
 
     async fn close(self) -> StreamResult<()> {
@@ -841,12 +861,16 @@ where
             command = transform_rx.next() => command,
         };
         match command {
-            Some(TransformCommand::Write { chunk, completion }) => {
+            Some(TransformCommand::Write {
+                chunk,
+                requested,
+                completion,
+            }) => {
                 let space = futures::select_biased! {
                     request = cancel_rx.select_next_some() => {
                         return cancel_write(transformer, controller, request, completion).await;
                     }
-                    space = controller.wait_for_readable_space().fuse() => space,
+                    space = controller.wait_for_readable_space(requested).fuse() => space,
                 };
                 if let Err(error) = space {
                     // An abort() that caused this still has to reach the transformer.
