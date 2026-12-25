@@ -996,7 +996,7 @@ mod tee {
         run(|| async {
             let chunks: Vec<_> = (0..100).map(Arc::new).collect();
             let weak: Vec<_> = chunks.iter().map(Arc::downgrade).collect();
-            let source = ReadableStream::from_iterator(chunks.into_iter()).spawn(spawn);
+            let source = ReadableStream::from_iterator(chunks).spawn(spawn);
             let (kept, dropped) = source.tee().spawn(spawn);
             let reader = kept.get_reader();
 

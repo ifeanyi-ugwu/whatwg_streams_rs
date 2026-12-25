@@ -96,7 +96,7 @@ async fn builds_from_vec_data() {
 #[tokio_localset_test::localset_test]
 async fn builds_from_iterator_data() {
     let numbers = vec![1, 2, 3];
-    let stream = ReadableStream::from_iterator(numbers.into_iter()).spawn(tokio::task::spawn_local);
+    let stream = ReadableStream::from_iterator(numbers).spawn(tokio::task::spawn_local);
     let reader = stream.get_reader();
 
     assert_eq!(reader.read().await.unwrap(), Some(1));

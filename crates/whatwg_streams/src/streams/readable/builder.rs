@@ -129,7 +129,8 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
         })
     }
 
-    /// Returns a builder for a stream of the items of an iterator.
+    /// Returns a builder for a stream of the items of an iterator, or of anything that turns into
+    /// one, such as a collection or a range.
     ///
     /// Items are taken only while a read or a `ready()` is waiting.
     /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
@@ -140,9 +141,12 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     /// out early, because it may block or have effects.
     pub fn from_iterator<I>(iter: I) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
-        I: Iterator<Item = T> + MaybeSend + 'static,
+        I: IntoIterator<Item = T>,
+        I::IntoIter: MaybeSend + 'static,
     {
-        ReadableStreamBuilder::on_demand(IteratorSource { iter })
+        ReadableStreamBuilder::on_demand(IteratorSource {
+            iter: iter.into_iter(),
+        })
     }
 
     /// Returns a builder for a stream of the items of a [`Stream`].
