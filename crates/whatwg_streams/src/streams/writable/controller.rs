@@ -6,10 +6,16 @@ use futures::channel::mpsc::UnboundedSender;
 use futures::future::{Either, poll_fn, select};
 use parking_lot::RwLock;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::Poll;
 
-pub(super) enum ControllerMsg {
+pub(super) struct ControllerMsg {
+    /// How many requests the stream had accepted by then. See [`Requests`].
+    pub(super) after: u64,
+    pub(super) failure: Failure,
+}
+
+pub(super) enum Failure {
     Error(StreamError),
     Abort {
         reason: Option<String>,
@@ -17,18 +23,38 @@ pub(super) enum ControllerMsg {
     },
 }
 
+/// Counts the writes and the close that the stream has accepted.
+///
+/// They reach the task through another channel than errors and aborts do. The count tells the task
+/// which of them came before a failure.
+#[derive(Clone, Default)]
+pub(super) struct Requests(SharedPtr<AtomicU64>);
+
+impl Requests {
+    /// Returns the number of the request, counted from 1.
+    pub(super) fn accept(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn accepted(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 pub struct WritableStreamDefaultController {
     tx: UnboundedSender<ControllerMsg>,
+    requests: Requests,
     abort_requested: SharedPtr<AtomicBool>,
     abort_reason: SharedPtr<RwLock<Option<String>>>,
     abort_wakers: WakerSet,
 }
 
 impl WritableStreamDefaultController {
-    pub(super) fn new(sender: UnboundedSender<ControllerMsg>) -> Self {
+    pub(super) fn new(sender: UnboundedSender<ControllerMsg>, requests: Requests) -> Self {
         Self {
             tx: sender,
+            requests,
             abort_requested: SharedPtr::new(AtomicBool::new(false)),
             abort_reason: SharedPtr::new(RwLock::new(None)),
             abort_wakers: WakerSet::new(),
@@ -38,7 +64,14 @@ impl WritableStreamDefaultController {
     /// Signal an error on the stream
     pub fn error(&self, error: StreamError) {
         // ignore send failure if receiver is dropped
-        let _ = self.tx.unbounded_send(ControllerMsg::Error(error));
+        let _ = self.send(Failure::Error(error));
+    }
+
+    fn send(&self, failure: Failure) -> StreamResult<()> {
+        let after = self.requests.accepted();
+        self.tx
+            .unbounded_send(ControllerMsg { after, failure })
+            .map_err(|_| StreamError::TaskDropped)
     }
 
     pub(super) fn send_abort(
@@ -46,9 +79,7 @@ impl WritableStreamDefaultController {
         reason: Option<String>,
         completion: Completion,
     ) -> StreamResult<()> {
-        self.tx
-            .unbounded_send(ControllerMsg::Abort { reason, completion })
-            .map_err(|_| StreamError::TaskDropped)
+        self.send(Failure::Abort { reason, completion })
     }
 
     /// Returns `true` if the stream has been aborted.

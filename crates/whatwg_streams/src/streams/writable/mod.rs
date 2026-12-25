@@ -9,7 +9,7 @@ pub use self::{
     writer::WritableStreamDefaultWriter,
 };
 
-use self::controller::ControllerMsg;
+use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::shared::{StreamResult, WakerSet, WakerSlot};
@@ -51,6 +51,7 @@ impl StreamState {
 /// The part of the stream that its handles read directly.
 struct Shared<T> {
     status: Mutex<Status>,
+    requests: Requests,
     /// Handles measure their own chunks. Reentrant because `size()` is user code that may hold
     /// a writer for this stream and use it.
     strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
@@ -68,8 +69,6 @@ struct Status {
     unwritten: usize,
     /// Total size of the unwritten chunks. Wider than one size, so the sum stays exact.
     queued_size: u128,
-    /// How many chunks were ever accepted.
-    accepted: u64,
 }
 
 impl Status {
@@ -85,7 +84,7 @@ impl Status {
 }
 
 impl<T> Shared<T> {
-    fn new(strategy: BoxedStrategyStatic<T>) -> Self {
+    fn new(strategy: BoxedStrategyStatic<T>, requests: Requests) -> Self {
         Self {
             high_water_mark: strategy.high_water_mark(),
             strategy: ReentrantMutex::new(strategy),
@@ -94,8 +93,8 @@ impl<T> Shared<T> {
                 closing: false,
                 unwritten: 0,
                 queued_size: 0,
-                accepted: 0,
             }),
+            requests,
             ready_wakers: WakerSet::new(),
             closed_wakers: WakerSet::new(),
         }
@@ -153,31 +152,33 @@ impl<T> Shared<T> {
         }
     }
 
-    fn start_closing(&self) -> StreamResult<()> {
+    /// Returns the number of the request.
+    fn start_closing(&self) -> StreamResult<u64> {
         let mut status = self.status.lock();
         match &status.state {
             StreamState::Errored(error) => Err(error.clone()),
             StreamState::Writable | StreamState::Erroring(_) if !status.closing => {
                 status.closing = true;
+                let request = self.requests.accept();
                 drop(status);
                 self.ready_wakers.wake_all();
-                Ok(())
+                Ok(request)
             }
             _ => Err("stream is already closing or closed".into()),
         }
     }
 
     /// Accepts a chunk of this size and counts it against the high-water mark, or says why the
-    /// stream takes no more. An accepted chunk is written unless the stream fails first.
-    fn accept(&self, size: usize) -> StreamResult<()> {
+    /// stream takes no more. An accepted chunk is written unless the stream fails first. Returns
+    /// the number of the request.
+    fn accept(&self, size: usize) -> StreamResult<u64> {
         let mut status = self.status.lock();
         if let Some(rejection) = status.write_rejection() {
             return Err(rejection);
         }
         status.unwritten += 1;
-        status.accepted += 1;
         status.queued_size += size as u128;
-        Ok(())
+        Ok(self.requests.accept())
     }
 
     /// Takes a written chunk out of the count.
@@ -190,10 +191,6 @@ impl<T> Shared<T> {
         if !full {
             self.ready_wakers.wake_all();
         }
-    }
-
-    fn accepted(&self) -> u64 {
-        self.status.lock().accepted
     }
 
     fn all_written(&self) -> bool {
@@ -227,7 +224,7 @@ impl<T> Shared<T> {
 
 struct PendingFlush {
     result: oneshot::Receiver<StreamResult<()>>,
-    /// [`Status::accepted`] when the flush was requested.
+    /// [`Requests::accepted`] when the flush was requested.
     accepted: u64,
 }
 
@@ -248,7 +245,13 @@ fn poll_registered(
 struct PendingWrite<T> {
     chunk: T,
     size: usize,
+    request: u64,
     completion: Option<Completion>,
+}
+
+struct PendingClose {
+    request: u64,
+    completion: Completion,
 }
 
 /// What the handles ask of the stream task. An abort travels with the controller's errors, as
@@ -259,9 +262,7 @@ enum StreamCommand<T> {
     Flush {
         completion: Completion,
     },
-    Close {
-        completion: Completion,
-    },
+    Close(PendingClose),
 }
 
 /// A handle to a stream of chunks going into a [`WritableSink`]. A task, which the builder
@@ -307,19 +308,23 @@ impl<T: MaybeSend, Sink, S> WritableStream<T, Sink, S> {
     }
 
     fn start_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
-        self.shared.start_closing()?;
+        let request = self.shared.start_closing()?;
         let (completion, result) = oneshot::channel();
-        self.send_command(StreamCommand::Close { completion })?;
+        self.send_command(StreamCommand::Close(PendingClose {
+            request,
+            completion,
+        }))?;
         Ok(result)
     }
 
     /// Hands a chunk to the task, however full the queue is.
     fn submit_write(&self, chunk: T, completion: Option<Completion>) -> StreamResult<()> {
         let size = self.shared.strategy.lock().size(&chunk);
-        self.shared.accept(size)?;
+        let request = self.shared.accept(size)?;
         self.send_command(StreamCommand::Write(PendingWrite {
             chunk,
             size,
+            request,
             completion,
         }))
     }
@@ -341,6 +346,9 @@ where
     /// [`StreamError::Aborted`]. A queued close, and the writer's
     /// [`closed()`](WritableStreamDefaultWriter::closed), reject once the sink's `abort` has
     /// finished too.
+    ///
+    /// A write or close requested while the sink had nothing to do counts as in progress, even if
+    /// the stream's task has not run since.
     ///
     /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
@@ -408,8 +416,9 @@ where
             UnboundedSender<ControllerMsg>,
             UnboundedReceiver<ControllerMsg>,
         ) = unbounded();
-        let controller = WritableStreamDefaultController::new(ctrl_tx);
-        let shared = SharedPtr::new(Shared::new(strategy));
+        let requests = Requests::default();
+        let controller = WritableStreamDefaultController::new(ctrl_tx, requests.clone());
+        let shared = SharedPtr::new(Shared::new(strategy, requests));
 
         let fut = stream_task(StreamTask::new(
             sink,

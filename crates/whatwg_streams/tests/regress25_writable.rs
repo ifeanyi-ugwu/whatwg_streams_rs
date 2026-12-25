@@ -335,3 +335,99 @@ mod erroring {
         });
     }
 }
+
+mod order {
+    use super::*;
+
+    struct RefusingWhenAborted;
+
+    impl WritableSink<u32> for RefusingWhenAborted {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            if controller.is_aborted() {
+                return Err("aborted before the write".into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_abort_signal_fires_after_the_sink_got_an_earlier_write() {
+        run(|| async {
+            let stream = WritableStream::builder(RefusingWhenAborted).spawn(spawn);
+            let (_locked, writer) = stream.get_writer().unwrap();
+            settle().await;
+
+            let write = writer.write(1);
+            timeout(writer.abort(None)).await.unwrap();
+
+            assert_eq!(outcome(timeout(write).await), Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_write_to_an_idle_stream_starts_before_a_later_abort() {
+        run(|| async {
+            let probe = Probe::default();
+            let writer = probe.writer().await;
+
+            let first = writer.write(1);
+            let second = writer.write(2);
+            let abort = timeout(writer.abort(Some("stop".into()))).await;
+
+            assert_eq!(timeout(first).await, Ok(()));
+            assert_eq!(outcome(timeout(second).await), aborted());
+            assert_eq!(abort, Ok(()));
+            assert_eq!(probe.calls(), ["write 1", "abort"]);
+        });
+    }
+
+    #[test]
+    fn a_write_to_an_idle_stream_starts_before_a_later_controller_error() {
+        run(|| async {
+            let probe = Probe::default();
+            let writer = probe.writer().await;
+
+            let write = writer.write(1);
+            probe.error("boom");
+
+            assert_eq!(timeout(write).await, Ok(()));
+            assert_eq!(outcome(timeout(writer.closed()).await), failed("boom"));
+            assert_eq!(probe.calls(), ["write 1"]);
+        });
+    }
+
+    #[test]
+    fn a_close_of_an_idle_stream_starts_before_a_later_abort() {
+        run(|| async {
+            let probe = Probe::default();
+            let writer = probe.writer().await;
+
+            let close = begin(writer.close());
+            let abort = timeout(writer.abort(Some("stop".into()))).await;
+
+            assert_eq!(abort, Ok(()));
+            assert_eq!(timeout(close).await, Ok(()));
+            assert_eq!(timeout(writer.closed()).await, Ok(()));
+            assert_eq!(probe.calls(), ["close"]);
+        });
+    }
+
+    #[test]
+    fn a_write_after_an_abort_never_reaches_the_sink() {
+        run(|| async {
+            let probe = Probe::default();
+            let writer = probe.writer().await;
+
+            let abort = begin(writer.abort(Some("stop".into())));
+            let write = writer.write(1);
+
+            assert_eq!(outcome(timeout(write).await), aborted());
+            assert_eq!(timeout(abort).await, Ok(()));
+            assert_eq!(probe.calls(), ["abort"]);
+        });
+    }
+}

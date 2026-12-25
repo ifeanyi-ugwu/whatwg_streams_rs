@@ -1,22 +1,25 @@
-use super::controller::ControllerMsg;
+use super::controller::{ControllerMsg, Failure};
 use super::{
-    Completion, PendingWrite, Shared, StreamCommand, StreamState, WritableSink,
+    Completion, PendingClose, PendingWrite, Shared, StreamCommand, StreamState, WritableSink,
     WritableStreamDefaultController,
 };
 use crate::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use futures::future::poll_fn;
+use futures::future::{MaybeDone, maybe_done, poll_fn};
+use futures::{FutureExt, StreamExt};
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+
+type SinkCall<Sink> = MaybeDone<PlatformBoxFutureStatic<(Option<Sink>, StreamResult<()>)>>;
 
 /// The one sink call that may be running.
 struct InFlight<Sink> {
     /// Hands the sink back, except from `close()`, which consumes it, and `abort()`, after
     /// which it is not needed.
-    fut: PlatformBoxFutureStatic<(Option<Sink>, StreamResult<()>)>,
+    fut: SinkCall<Sink>,
     operation: Operation,
 }
 
@@ -73,7 +76,7 @@ pub(super) struct StreamTask<T, Sink> {
     in_flight: Option<InFlight<Sink>>,
     queue: VecDeque<PendingWrite<T>>,
     /// A `close()` that `sink.close()` has not started for.
-    queued_close: Option<Completion>,
+    queued_close: Option<PendingClose>,
     pending_abort: Option<AbortRequest>,
     /// Each flush waits for this many more writes to succeed.
     flushes: Vec<(Completion, usize)>,
@@ -103,7 +106,7 @@ where
     ) -> Self {
         let mut start_controller = controller.clone();
         let start = InFlight {
-            fut: Box::pin(async move {
+            fut: sink_call(async move {
                 let result = sink.start(&mut start_controller).await;
                 (Some(sink), result)
             }),
@@ -146,7 +149,10 @@ where
                 Poll::Pending
             };
         };
-        let (sink, result) = ready!(in_flight.fut.as_mut().poll(cx));
+        ready!(in_flight.fut.poll_unpin(cx));
+        let Some((sink, result)) = Pin::new(&mut in_flight.fut).take_output() else {
+            return Poll::Pending;
+        };
         self.sink = sink;
 
         // Errors the sink raised through its controller during this call came before the
@@ -172,7 +178,7 @@ where
             let mut controller = self.controller.clone();
             let chunk = write.chunk;
             return Some(InFlight {
-                fut: Box::pin(async move {
+                fut: sink_call(async move {
                     let result = sink.write(chunk, &mut controller).await;
                     (Some(sink), result)
                 }),
@@ -186,10 +192,10 @@ where
         if !self.shared.all_written() {
             return None;
         }
-        let completion = self.queued_close.take()?;
+        let PendingClose { completion, .. } = self.queued_close.take()?;
         let sink = self.sink.take()?;
         Some(InFlight {
-            fut: Box::pin(async move { (None, sink.close().await) }),
+            fut: sink_call(async move { (None, sink.close().await) }),
             operation: Operation::Close { completion },
         })
     }
@@ -254,7 +260,7 @@ where
             (Some(request), Some(mut sink)) if !request.already_erroring => {
                 let reason = request.reason;
                 self.in_flight = Some(InFlight {
-                    fut: Box::pin(async move { (None, sink.abort(reason).await) }),
+                    fut: sink_call(async move { (None, sink.abort(reason).await) }),
                     operation: Operation::Abort {
                         completions: request.completions,
                     },
@@ -276,7 +282,8 @@ where
         settle(aborts, aborted);
         // Some may have arrived while `sink.abort()` ran.
         self.reject_queued_writes(&error);
-        settle(self.queued_close.take(), Err(error));
+        let close = self.queued_close.take().map(|close| close.completion);
+        settle(close, Err(error));
     }
 
     fn reject_queued_writes(&mut self, error: &StreamError) {
@@ -319,19 +326,42 @@ where
                     writes => self.flushes.push((completion, writes)),
                 }
             }
-            StreamCommand::Close { completion } => match self.shared.state() {
-                StreamState::Errored(error) => settle([completion], Err(error)),
-                _ => self.queued_close = Some(completion),
+            StreamCommand::Close(close) => match self.shared.state() {
+                StreamState::Errored(error) => settle([close.completion], Err(error)),
+                _ => self.queued_close = Some(close),
             },
         }
     }
 
     fn handle_controller_msgs(&mut self, cx: &mut Context<'_>) {
         // The controller this task holds keeps the channel open, so it never yields `None`.
-        while let Poll::Ready(Some(msg)) = self.ctrl_rx.poll_next_unpin(cx) {
-            match msg {
-                ControllerMsg::Error(error) => self.fail(error),
-                ControllerMsg::Abort { reason, completion } => self.abort(reason, completion),
+        while let Poll::Ready(Some(ControllerMsg { after, failure })) =
+            self.ctrl_rx.poll_next_unpin(cx)
+        {
+            self.start_operation_requested_by(after, cx);
+            match failure {
+                Failure::Error(error) => self.fail(error),
+                Failure::Abort { reason, completion } => self.abort(reason, completion),
+            }
+        }
+    }
+
+    /// Starts the next sink call if it was requested before a failure that is about to be handled.
+    /// In the spec such a call starts within the request, so the sink has the chunk before the
+    /// abort signal fires, and the failure finds the call running.
+    fn start_operation_requested_by(&mut self, last: u64, cx: &mut Context<'_>) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        let next = match (self.queue.front(), &self.queued_close) {
+            (Some(write), _) => write.request,
+            (None, Some(close)) => close.request,
+            (None, None) => return,
+        };
+        if next <= last {
+            self.in_flight = self.next_operation();
+            if let Some(in_flight) = &mut self.in_flight {
+                let _ = in_flight.fut.poll_unpin(cx);
             }
         }
     }
@@ -366,6 +396,13 @@ where
         });
         self.fail(StreamError::Aborted(reason));
     }
+}
+
+fn sink_call<Sink>(
+    call: impl Future<Output = (Option<Sink>, StreamResult<()>)> + MaybeSend + 'static,
+) -> SinkCall<Sink> {
+    let call: PlatformBoxFutureStatic<_> = Box::pin(call);
+    maybe_done(call)
 }
 
 fn settle(completions: impl IntoIterator<Item = Completion>, result: StreamResult<()>) {

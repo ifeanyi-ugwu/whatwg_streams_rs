@@ -158,6 +158,10 @@ writes report the error at once. Queued writes reject when the sink's running ca
 queued close and `closed()` when `sink.abort()`, if the stream was aborted, has returned too (the
 `erroring` module of `regress25_writable.rs`).
 
+A write or a close on an idle stream reaches the sink before an `abort()` or `controller.error()` that
+follows it, although the stream's task has not run in between, and then settles with its own result
+(the `order` module of `regress25_writable.rs`).
+
 ### `writable-streams/close.any.js`
 
 Covered in `writable/close.rs`: close drains queued writes first, close on an

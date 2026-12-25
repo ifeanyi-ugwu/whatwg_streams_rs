@@ -39,7 +39,7 @@ where
             let mut flush = match self.as_mut().project().flush_receiver.take() {
                 Some(flush) => flush,
                 None => {
-                    let accepted = self.shared.accepted();
+                    let accepted = self.shared.requests.accepted();
                     let (completion, result) = oneshot::channel();
                     self.send_command(StreamCommand::Flush { completion })?;
                     PendingFlush { result, accepted }
@@ -50,7 +50,7 @@ where
                     *self.project().flush_receiver = Some(flush);
                     return Poll::Pending;
                 }
-                Poll::Ready(Ok(())) if flush.accepted != self.shared.accepted() => {}
+                Poll::Ready(Ok(())) if flush.accepted != self.shared.requests.accepted() => {}
                 Poll::Ready(result) => return Poll::Ready(result),
             }
         }
