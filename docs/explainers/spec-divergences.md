@@ -87,7 +87,8 @@ that has not failed yet, and one that starts after it finds the failure complete
 
 **Verdict:** the remaining difference needs two broken streams piped together in the tick that created
 one of them, and only the error's label changes. The first row is pinned by
-`a_pipe_reports_the_error_of_a_destination_that_is_still_failing`.
+`a_pipe_reports_the_error_of_a_destination_that_is_still_failing`, and the second by
+`a_destination_that_has_failed_leaves_the_source_error_to_be_reported`.
 
 ## 3. Piping: an empty source into a closed destination errors, it doesn't shrug
 

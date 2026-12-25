@@ -432,6 +432,92 @@ fn a_fired_signal_outranks_a_destination_error_ahead_of_its_abort() {
     });
 }
 
+/// Fails in `start()`, which then goes on until it is let through.
+struct FailsInStart(Arc<Notify>);
+
+impl ReadableSource<u32> for FailsInStart {
+    async fn start(
+        &mut self,
+        controller: &mut ReadableStreamDefaultController<u32>,
+    ) -> StreamResult<()> {
+        controller.error("source".into())
+    }
+}
+
+impl WritableSink<u32> for FailsInStart {
+    async fn start(
+        &mut self,
+        controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        controller.error("destination".into());
+        self.0.notified().await;
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
+}
+
+/// Pipes a source that fails in `start()` into a destination that does too, at once or when both
+/// have had time to fail. The destination's `start()` returns at once, or when the pipe has seen
+/// both failures.
+async fn pipe_between_failed_ends(
+    settle_first: bool,
+    start_returns_at_once: bool,
+    options: StreamPipeOptions,
+) -> Result<(), String> {
+    let finish = Arc::new(Notify::new());
+    if start_returns_at_once {
+        finish.notify_one();
+    }
+    let source = ReadableStream::builder(FailsInStart(Arc::default())).spawn(spawn);
+    let dest = WritableStream::builder(FailsInStart(finish.clone())).spawn(spawn);
+    if settle_first {
+        settle().await;
+    }
+    let pipe = async { source.pipe_to(&dest, Some(options)).await };
+    let finish_start = async {
+        settle().await;
+        finish.notify_one();
+    };
+    let (result, ()) = timeout(async { futures::join!(pipe, finish_start) }).await;
+    result.map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_destination_that_is_still_failing_reports_its_own_error() {
+    run(|| async {
+        for settle_first in [false, true] {
+            let result = pipe_between_failed_ends(settle_first, false, Default::default()).await;
+            assert_eq!(result, Err("destination".into()), "{settle_first}");
+
+            let options = StreamPipeOptions {
+                prevent_abort: true,
+                ..Default::default()
+            };
+            let result = pipe_between_failed_ends(settle_first, false, options).await;
+            assert_eq!(result, Err("source".into()), "{settle_first}");
+        }
+    });
+}
+
+// With both streams piped at once, the spec reports the destination's error. Its `start()` runs in
+// the constructor, before the pipe, and here it runs in the stream's task, after.
+#[test]
+fn a_destination_that_has_failed_leaves_the_source_error_to_be_reported() {
+    run(|| async {
+        for settle_first in [false, true] {
+            let result = pipe_between_failed_ends(settle_first, true, Default::default()).await;
+            assert_eq!(result, Err("source".into()), "{settle_first}");
+        }
+    });
+}
+
 /// Interleavings that one thread cannot produce.
 #[cfg(feature = "send")]
 mod on_several_threads {
