@@ -241,6 +241,32 @@ mod stuck_call {
         });
     }
 
+    /// The writable side has not started while the transformer has not, so the close is still
+    /// queued when the abort comes.
+    #[test]
+    fn an_abort_beats_a_close_requested_during_start() {
+        run(|| async {
+            let (stream, events) = stuck_in(Call::Start);
+            let (readable, writable) = stream.split();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let mut close = Box::pin(writer.close());
+                assert!(futures::poll!(&mut close).is_pending());
+                settle().await;
+                let mut abort = Box::pin(writer.abort(Some("stop".into())));
+                assert!(futures::poll!(&mut abort).is_pending());
+                settle().await;
+            }
+            drop(readable);
+            drop(writable);
+            settle().await;
+            assert_eq!(
+                events.seen(),
+                ["call dropped", "cancel(stop)", "transformer dropped"]
+            );
+        });
+    }
+
     #[test]
     fn an_abandoned_write_reports_the_error_the_transformer_raised() {
         struct ErrorsThenHangs;
