@@ -17,9 +17,9 @@ use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
     AbortController, AbortSignal, BackpressureMode, ByteStream, CountQueuingStrategy,
-    DefaultStream, Locked, ReadableByteSource, ReadableByteStreamController, ReadableSource,
-    ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError,
-    StreamPipeOptions, StreamResult, StreamTypeMarker, WritableSink, WritableStream,
+    DefaultStream, Locked, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
+    ReadableSource, ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader,
+    StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, WritableSink, WritableStream,
     WritableStreamDefaultController, streams::readable::TeeSource,
 };
 
@@ -517,6 +517,61 @@ fn a_fired_signal_outranks_a_source_that_fails_on_it() {
         let pipe = source.pipe_to(&dest, with_signal(&controller));
         let (result, ()) = timeout(async { futures::join!(pipe, stop) }).await;
         assert_eq!(result, stopped());
+    });
+}
+
+// The pipe has already looked at the signal when it measures a chunk. The signal fires then, and the
+// source fails on it before the pipe looks at the source again.
+#[test]
+fn a_signal_that_fires_while_the_pipe_runs_outranks_the_failure_it_causes() {
+    struct StopsWhenMeasured {
+        controller: AbortController,
+        source: ReadableByteStreamController,
+    }
+    impl QueuingStrategy<Bytes> for StopsWhenMeasured {
+        fn size(&self, _chunk: &Bytes) -> usize {
+            self.controller.abort(Some("stop".into()));
+            self.source.error("request failed".into()).unwrap();
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            8
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Captures(Arc<Mutex<Option<ReadableByteStreamController>>>);
+    impl ReadableByteSource for Captures {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            controller.enqueue(&b"a"[..])
+        }
+
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    run(|| async {
+        let captured = Captures::default();
+        let source = ReadableStream::builder_bytes(captured.clone()).spawn(spawn);
+        settle().await;
+        let controller = AbortController::new();
+        let dest = WritableStream::builder(Accepting)
+            .strategy(StopsWhenMeasured {
+                controller: controller.clone(),
+                source: captured.0.lock().unwrap().clone().unwrap(),
+            })
+            .spawn(spawn);
+        let pipe = source.pipe_to(&dest, with_signal(&controller));
+        assert_eq!(timeout(pipe).await, stopped());
     });
 }
 

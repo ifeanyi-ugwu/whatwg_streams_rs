@@ -127,6 +127,9 @@ where
             // its end.
             Some(signal) => match select(pin!(signal.aborted_future()), pin!(transfer)).await {
                 Either::Left(_) => End::Signalled(signal.reason()),
+                // It fired after it was polled here, and whatever ended the transfer in the same
+                // poll may have been a reaction to it.
+                Either::Right(_) if signal.aborted() => End::Signalled(signal.reason()),
                 Either::Right((end, _)) => end,
             },
             None => transfer.await,
