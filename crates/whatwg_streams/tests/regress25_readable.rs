@@ -13,6 +13,7 @@ use tokio::task::yield_now;
 use whatwg_streams::{
     CountQueuingStrategy, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
     ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamResult,
+    StreamTypeMarker,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -409,7 +410,7 @@ mod ready_made_sources {
         });
     }
 
-    /// `Filter` cannot tell that it has run out, so the end takes one more read.
+    /// `Filter` cannot tell that no later item will match, so the end takes one more read.
     #[test]
     fn an_iterator_of_unknown_length_is_not_asked_ahead() {
         run(|| async {
@@ -433,6 +434,166 @@ mod ready_made_sources {
                 .spawn(spawn);
             settle().await;
             assert_eq!(taken.load(SeqCst), 3);
+        });
+    }
+}
+
+mod ready {
+    use super::*;
+    use futures::poll;
+    use std::pin::pin;
+
+    /// Reads everything, and waits with `ready()` before each read.
+    async fn read_when_ready<T, Source, Kind>(stream: ReadableStream<T, Source, Kind>) -> Vec<T>
+    where
+        T: Send + 'static,
+        Kind: StreamTypeMarker,
+    {
+        let (_locked, reader) = stream.get_reader().unwrap();
+        let mut chunks = Vec::new();
+        loop {
+            timeout(reader.ready()).await.unwrap();
+            match timeout(reader.read()).await.unwrap() {
+                Some(chunk) => chunks.push(chunk),
+                None => return chunks,
+            }
+        }
+    }
+
+    /// Enqueues one byte per pull, up to `last`. With `last` at 0 it only counts the pulls.
+    struct Bytes {
+        next: u8,
+        last: u8,
+        pulls: Arc<AtomicUsize>,
+    }
+
+    impl Bytes {
+        fn up_to(last: u8) -> (Arc<AtomicUsize>, Self) {
+            let pulls = Arc::new(AtomicUsize::new(0));
+            let source = Self {
+                next: 1,
+                last,
+                pulls: pulls.clone(),
+            };
+            (pulls, source)
+        }
+    }
+
+    impl ReadableByteSource for Bytes {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.pulls.fetch_add(1, SeqCst);
+            if self.last == 0 {
+                return Ok(());
+            }
+            if self.next > self.last {
+                return controller.close();
+            }
+            controller.enqueue(vec![self.next])?;
+            self.next += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn it_resolves_on_every_ready_made_source() {
+        run(|| async {
+            let items = || vec![1u32, 2].into_iter();
+            let from_vec = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+            assert_eq!(read_when_ready(from_vec).await, [1, 2]);
+            let mut left = items();
+            let unknown_length = std::iter::from_fn(move || left.next());
+            let from_iterator = ReadableStream::from_iterator(unknown_length).spawn(spawn);
+            assert_eq!(read_when_ready(from_iterator).await, [1, 2]);
+            let from_stream = ReadableStream::from_stream(stream::iter(items())).spawn(spawn);
+            assert_eq!(read_when_ready(from_stream).await, [1, 2]);
+            let results = stream::iter(items().map(Ok::<_, StreamError>));
+            let try_from_stream = ReadableStream::try_from_stream(results).spawn(spawn);
+            assert_eq!(read_when_ready(try_from_stream).await, [1, 2]);
+        });
+    }
+
+    #[test]
+    fn it_resolves_on_a_byte_stream_that_does_not_read_ahead() {
+        run(|| async {
+            let stream = ReadableStream::builder_bytes(Bytes::up_to(2).1).spawn(spawn);
+            let chunks = read_when_ready(stream).await;
+            assert_eq!(chunks.concat(), [1, 2]);
+        });
+    }
+
+    #[test]
+    fn it_waits_for_a_chunk_that_no_earlier_read_takes() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let (first, ready) =
+                timeout(async { futures::join!(reader.read(), reader.ready()) }).await;
+            assert_eq!((first.unwrap(), ready), (Some(1), Ok(())));
+            assert_eq!(poll!(pin!(reader.ready())), std::task::Poll::Ready(Ok(())));
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(2));
+        });
+    }
+
+    #[test]
+    fn it_asks_an_idle_source_once() {
+        run(|| async {
+            let source = Push::default();
+            let idle = ReadableStream::builder(source.clone())
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+            let (byte_pulls, byte_source) = Bytes::up_to(0);
+            let idle_bytes = ReadableStream::builder_bytes(byte_source).spawn(spawn);
+            let (_locked, reader) = idle.get_reader().unwrap();
+            let (_locked, byte_reader) = idle_bytes.get_reader().unwrap();
+            let pulls = || (source.pulls.load(SeqCst), byte_pulls.load(SeqCst));
+            settle().await;
+            {
+                // Dropped before the task hears of them.
+                assert!(poll!(pin!(reader.ready())).is_pending());
+                assert!(poll!(pin!(byte_reader.ready())).is_pending());
+                settle().await;
+                assert_eq!(pulls(), (0, 0));
+
+                let (mut ready, mut byte_ready) = (pin!(reader.ready()), pin!(byte_reader.ready()));
+                for _ in 0..3 {
+                    assert!(poll!(&mut ready).is_pending());
+                    assert!(poll!(&mut byte_ready).is_pending());
+                    settle().await;
+                    assert_eq!(pulls(), (1, 1));
+                }
+            }
+            settle().await;
+            assert_eq!(pulls(), (1, 1), "a dropped ready() still asks");
+        });
+    }
+
+    /// The futures are kept, as a `select!` loop or `join!` may do.
+    #[test]
+    fn once_resolved_it_asks_for_nothing_more() {
+        run(|| async {
+            let taken = Arc::new(AtomicUsize::new(0));
+            let count = taken.clone();
+            let items = (0..5u32).inspect(move |_| {
+                count.fetch_add(1, SeqCst);
+            });
+            let stream = ReadableStream::from_iterator(items).spawn(spawn);
+            let (byte_pulls, byte_source) = Bytes::up_to(5);
+            let bytes = ReadableStream::builder_bytes(byte_source).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            let (_locked, byte_reader) = bytes.get_reader().unwrap();
+
+            let (mut ready, mut byte_ready) = (pin!(reader.ready()), pin!(byte_reader.ready()));
+            timeout(&mut ready).await.unwrap();
+            timeout(&mut byte_ready).await.unwrap();
+            settle().await;
+            assert_eq!((taken.load(SeqCst), byte_pulls.load(SeqCst)), (1, 1));
+            timeout(reader.read()).await.unwrap();
+            timeout(byte_reader.read()).await.unwrap();
+            settle().await;
+            assert_eq!((taken.load(SeqCst), byte_pulls.load(SeqCst)), (1, 1));
         });
     }
 }

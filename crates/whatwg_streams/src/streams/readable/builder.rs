@@ -100,8 +100,8 @@ where
     /// Sets the high-water mark, in bytes. A byte stream always counts bytes, and does not call
     /// the strategy's `size()`.
     ///
-    /// The default is 0, which pulls only while a read is waiting. Above that, the stream pulls
-    /// ahead of its reads from `start()` on, until that many bytes are queued.
+    /// The default is 0, which pulls only while a read or a `ready()` is waiting. Above that, the
+    /// stream pulls ahead of its reads from `start()` on, until that many bytes are queued.
     pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + 'static>(mut self, s: S) -> Self {
         self.strategy = Box::new(s);
         self
@@ -207,7 +207,7 @@ impl<Source> ReadableStream<Bytes, Source, ByteStream, Unlocked>
 where
     Source: ReadableByteSource,
 {
-    /// Returns a builder for byte streams. The source is not pulled until something is read, unless
+    /// Returns a builder for byte streams. The source is not pulled until a reader asks, unless
     /// [`strategy`](ReadableStreamBuilder::strategy) sets a high-water mark.
     pub fn builder_bytes(source: Source) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {
         ReadableStreamBuilder::new_bytes(source)
@@ -220,8 +220,8 @@ impl<T: MaybeSend + 'static>
 {
     /// Create a builder from a Vec
     ///
-    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
-    /// high-water mark above 0, which takes that many ahead of the reads.
+    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
+    /// can set a high-water mark above 0, which takes that many ahead of the reads.
     ///
     /// The stream closes along with its last item.
     pub fn from_vec(vec: Vec<T>) -> Self {
@@ -237,8 +237,8 @@ where
 {
     /// Create a builder from an Iterator
     ///
-    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
-    /// high-water mark above 0, which takes that many ahead of the reads.
+    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
+    /// can set a high-water mark above 0, which takes that many ahead of the reads.
     ///
     /// The stream closes along with its last item if the iterator's `size_hint()` then says that none
     /// are left. Otherwise the read after the last item finds the end. `next()` is not called to find
@@ -254,8 +254,8 @@ where
 {
     /// Create a builder from a Stream
     ///
-    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
-    /// high-water mark above 0, which takes that many ahead of the reads.
+    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
+    /// can set a high-water mark above 0, which takes that many ahead of the reads.
     pub fn from_stream(stream: S) -> Self {
         Self::on_demand(AsyncStreamSource { stream })
     }
@@ -273,8 +273,8 @@ where
     /// [`from_stream`](Self::from_stream) passes each item through as a chunk, `Err`
     /// items included.
     ///
-    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
-    /// high-water mark above 0, which takes that many ahead of the reads.
+    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
+    /// can set a high-water mark above 0, which takes that many ahead of the reads.
     pub fn try_from_stream(stream: S) -> Self {
         Self::on_demand(TryAsyncStreamSource { stream })
     }

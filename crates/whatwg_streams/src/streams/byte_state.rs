@@ -49,6 +49,8 @@ struct ByteInner {
     waiting: BTreeMap<u64, WaitingRead>,
     /// Reads whose bytes have come, until they are polled again.
     delivered: BTreeMap<u64, Delivery>,
+    /// How many `ready()` futures are waiting. They count as demand, as waiting reads do.
+    ready_waiting: usize,
 
     started: bool,
     cancelled: bool,
@@ -166,7 +168,8 @@ impl ByteInner {
             && matches!(self.state, State::Readable)
             && (self.queued < self.high_water_mark as u64
                 // Queued bytes behind a lent buffer are for the reads that wait behind it.
-                || (self.queue.is_empty() && !self.waiting.is_empty()))
+                || (self.queue.is_empty()
+                    && (!self.waiting.is_empty() || self.ready_waiting > 0)))
     }
 
     /// Spec ReadableByteStreamControllerCallPullIfNeeded, up to the pull itself, which is the
@@ -337,6 +340,7 @@ impl ByteStreamState {
                 next_read: 0,
                 waiting: BTreeMap::new(),
                 delivered: BTreeMap::new(),
+                ready_waiting: 0,
                 started: false,
                 cancelled: false,
                 needs_pull: false,
@@ -567,6 +571,17 @@ impl ByteStreamState {
                 self.outcome()
             }
         })
+    }
+
+    pub(crate) fn start_ready_wait(&self) {
+        self.update(|inner, effects| {
+            inner.ready_waiting += 1;
+            inner.request_pull(effects);
+        });
+    }
+
+    pub(crate) fn stop_ready_wait(&self) {
+        self.inner.lock().ready_waiting -= 1;
     }
 
     pub(crate) async fn closed(&self) -> StreamResult<()> {

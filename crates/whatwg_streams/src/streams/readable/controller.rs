@@ -12,11 +12,16 @@ use std::{
 
 // ----------- Controller Messages -----------
 pub(super) enum ControllerMsg<T> {
-    Enqueue { chunk: T, size: usize },
+    Enqueue {
+        chunk: T,
+        size: usize,
+    },
     Close,
     Error(StreamError),
     ErrorOnceDrained(StreamError),
     ReportEnd(oneshot::Sender<Option<StreamEnd>>),
+    /// From a reader: a `ready()` has started to wait.
+    ReadyWaiting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +72,8 @@ pub(super) struct SharedState<T> {
     close_requested: AtomicBool,
     error_requested: AtomicBool,
     ready_wakers: WakerSet,
+    /// How many `ready()` futures are waiting.
+    ready_waiting: AtomicUsize,
     closed_wakers: WakerSet,
 }
 
@@ -94,6 +101,7 @@ impl<T> SharedState<T> {
             close_requested: AtomicBool::new(false),
             error_requested: AtomicBool::new(false),
             ready_wakers: WakerSet::new(),
+            ready_waiting: AtomicUsize::new(0),
             closed_wakers: WakerSet::new(),
         }
     }
@@ -222,6 +230,21 @@ impl<T> SharedState<T> {
                 .then_some(Ok(()))
                 .or_else(|| self.outcome())
         })
+    }
+
+    /// Makes a waiting `ready()` count as demand, until [`stop_ready_wait`](Self::stop_ready_wait).
+    pub(super) fn start_ready_wait(&self) {
+        self.ready_waiting.fetch_add(1, Ordering::AcqRel);
+        // A task that is gone has ended the stream, which `ready()` finds out by itself.
+        let _ignored = self.post(ControllerMsg::ReadyWaiting, |_| true);
+    }
+
+    pub(super) fn stop_ready_wait(&self) {
+        self.ready_waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn is_ready_awaited(&self) -> bool {
+        self.ready_waiting.load(Ordering::Acquire) > 0
     }
 
     pub(super) fn desired_size(&self) -> Option<isize> {

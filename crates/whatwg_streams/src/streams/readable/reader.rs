@@ -1,11 +1,11 @@
 use super::{
-    ByteStreamHandle, ReadableStream, ReadableStreamDefaultController, StreamCommand, StreamError,
-    StreamTypeMarker,
+    ByteStreamHandle, ByteStreamState, ReadableStream, ReadableStreamDefaultController,
+    StreamCommand, StreamError, StreamTypeMarker, controller::SharedState,
 };
 use crate::platform::MaybeSend;
 use crate::streams::Unlocked;
 use crate::streams::byte_state::ByteRead;
-use crate::streams::shared::StreamResult;
+use crate::streams::shared::{StreamResult, WakerSlot};
 use bytes::Bytes;
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot},
@@ -14,6 +14,7 @@ use futures::{
 use std::{
     future::Future,
     marker::PhantomData,
+    mem,
     pin::Pin,
     sync::atomic::Ordering,
     task::{Context, Poll},
@@ -95,6 +96,62 @@ impl<T> Drop for TaskRead<T> {
     }
 }
 
+// ----------- Waiting for a chunk -----------
+enum ReadyState<'a, T> {
+    Default(&'a SharedState<T>),
+    Byte(&'a ByteStreamState),
+}
+
+/// One `ready()`. The stream counts it as demand from when it first has to wait until it resolves
+/// or is dropped.
+struct ReadyWait<'a, T> {
+    state: ReadyState<'a, T>,
+    waiter: WakerSlot,
+    counted: bool,
+}
+
+impl<'a, T> ReadyWait<'a, T> {
+    fn new(state: ReadyState<'a, T>, waiter: WakerSlot) -> Self {
+        Self {
+            state,
+            waiter,
+            counted: false,
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
+        let result = match self.state {
+            ReadyState::Default(state) => state.poll_ready(&self.waiter, cx),
+            ReadyState::Byte(state) => state.poll_ready(&self.waiter, cx),
+        };
+        if result.is_ready() {
+            self.stop();
+        } else if !self.counted {
+            self.counted = true;
+            match self.state {
+                ReadyState::Default(state) => state.start_ready_wait(),
+                ReadyState::Byte(state) => state.start_ready_wait(),
+            }
+        }
+        result
+    }
+
+    fn stop(&mut self) {
+        if mem::take(&mut self.counted) {
+            match self.state {
+                ReadyState::Default(state) => state.stop_ready_wait(),
+                ReadyState::Byte(state) => state.stop_ready_wait(),
+            }
+        }
+    }
+}
+
+impl<T> Drop for ReadyWait<'_, T> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 // ----------- Default Reader -----------
 pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, Source, StreamType, LockState>(
     pub(super) ReadableStream<T, Source, StreamType, LockState>,
@@ -136,21 +193,27 @@ where
         rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
-    /// Resolves when the next [`read()`](Self::read) would return immediately — i.e. the queue
-    /// is non-empty, the stream is closed, or the stream is errored.
+    /// Resolves when the next [`read()`](Self::read) would return immediately: a chunk is queued,
+    /// or the stream has closed. Returns the error if the stream has failed.
     ///
-    /// Useful for back-pressure-aware producers that want to avoid building up an
-    /// unbounded queue of inflight reads.
+    /// Takes no chunk, so it can wait for data without committing to a read.
+    ///
+    /// While nothing is queued, waiting here asks the source for a chunk as a `read()` does, even at
+    /// a high-water mark of 0. A source that has nothing to give is asked once per call. The request
+    /// ends when the future resolves or is dropped, but a chunk already on its way still arrives and
+    /// stays queued. The WHATWG spec has no such method.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
-        let controller = self.default_controller();
-        let waiter = match controller {
-            Some(controller) => controller.shared.ready_waiter(),
-            None => self.0.byte_stream().ready_waiter(),
+        let mut wait = match self.default_controller() {
+            Some(controller) => ReadyWait::new(
+                ReadyState::Default(&controller.shared),
+                controller.shared.ready_waiter(),
+            ),
+            None => {
+                let state = self.0.byte_stream();
+                ReadyWait::new(ReadyState::Byte(state), state.ready_waiter())
+            }
         };
-        poll_fn(move |cx| match controller {
-            Some(controller) => controller.shared.poll_ready(&waiter, cx),
-            None => self.0.byte_stream().poll_ready(&waiter, cx),
-        })
+        poll_fn(move |cx| wait.poll(cx))
     }
 
     /// Takes the next chunk, or `None` once the stream has closed and its queue is empty.

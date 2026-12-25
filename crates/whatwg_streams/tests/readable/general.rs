@@ -493,9 +493,7 @@ async fn start_can_enqueue_via_controller() {
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn reader_ready_resolves_when_queue_has_data() {
-    let stream = ReadableStream::from_vec(vec![1u32, 2, 3])
-        .strategy(CountQueuingStrategy::new(1))
-        .spawn(tokio::spawn);
+    let stream = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(tokio::spawn);
     let (_locked, reader) = stream.get_reader().unwrap();
     // Give the task time to pull data into the queue
     tokio::task::yield_now().await;

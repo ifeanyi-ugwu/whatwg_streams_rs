@@ -87,10 +87,11 @@ or, on a stream that had closed, any bytes still queued and after them the end o
 A pull has to be *asked for* and *justified*.
 
 It is asked for where the spec runs `CallPullIfNeeded`: after `start()`, when a read joins the
-line, when a read takes from the queue, on `enqueue` and on `respond`. Asking sets `needs_pull`.
+line, when a read takes from the queue, on `enqueue` and on `respond`. A reader's `ready()` asks too,
+when it starts to wait. Asking sets `needs_pull`.
 
-It is justified if a read is waiting and nothing is queued, at any high-water mark, or if the
-queue is below the high-water mark. The default mark is 0, which leaves waiting reads as the only
+It is justified if a read or a `ready()` is waiting and nothing is queued, at any high-water mark, or
+if the queue is below the high-water mark. The default mark is 0, which leaves those waits as the only
 reason. Reads and queued bytes wait at the same time only behind a lent buffer, and those reads
 need the buffer back before they need more bytes.
 

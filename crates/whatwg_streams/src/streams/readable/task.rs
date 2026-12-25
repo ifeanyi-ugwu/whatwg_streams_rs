@@ -65,7 +65,7 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
 
     /// Edge-triggered pull request, mirroring the spec's
     /// ReadableStreamDefaultControllerCallPullIfNeeded. Armed at each spec call site (after start,
-    /// after an enqueue, after a read's pull steps) and consumed when the gate services it. Without
+    /// after an enqueue, after a read's pull steps), and when a ready() starts to wait, and consumed when the gate services it. Without
     /// this, a level-triggered `desired_size > 0` gate re-pulls forever on a source whose pull()
     /// enqueues nothing (busy loop). Starts armed for the post-start pull.
     needs_pull: bool,
@@ -196,6 +196,7 @@ where
                 ControllerMsg::ReportEnd(report) => {
                     let _ = report.send(self.ended());
                 }
+                ControllerMsg::ReadyWaiting => self.needs_pull = true,
             }
         }
     }
@@ -421,7 +422,10 @@ where
         }
         self.needs_pull = false;
         self.pending_reads.retain(|read| !read.is_canceled());
-        if self.shared.desired_size().unwrap_or(0) <= 0 && self.pending_reads.is_empty() {
+        let has_room = self.shared.desired_size().unwrap_or(0) > 0;
+        let is_awaited = !self.pending_reads.is_empty()
+            || (self.queue.is_empty() && self.shared.is_ready_awaited());
+        if !has_room && !is_awaited {
             return false;
         }
         let Some(mut source) = self.source.take() else {

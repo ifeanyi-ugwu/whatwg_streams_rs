@@ -516,6 +516,12 @@ from. The same goes for an out-of-band `close` or `error`. Pinned by
 `push_model_default_reader_is_served` and `push_model_default_reader_gets_eof_on_out_of_band_close`.
 See `docs/explainers/byte-read-delivery.md`.
 
+**`reader.ready()`.** The spec has no such method on a reader. A waiting `ready()` counts as demand, as a
+waiting read does, so it resolves at a high-water mark of 0. It asks an idle source once, and a dropped
+or resolved one asks for nothing more (`it_resolves_on_every_ready_made_source`,
+`it_asks_an_idle_source_once` and `once_resolved_it_asks_for_nothing_more` in
+`regress25_readable.rs`).
+
 **Byte stream pull gate.** `CallPullIfNeeded` is edge-triggered in both controllers: a pull that
 produces nothing is not repeated until a read or an enqueue asks again. A waiting read counts as demand
 at any high-water mark, except behind a lent buffer with bytes already queued. Pinned by
