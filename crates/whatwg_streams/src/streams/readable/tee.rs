@@ -85,7 +85,7 @@ pub enum BackpressureMode {
 
 /// How a branch stopped taking chunks.
 enum Departure {
-    Cancelled,
+    Cancelled(Option<String>),
     Dropped,
 }
 
@@ -109,9 +109,17 @@ impl TeeState {
         self.branches.iter().all(|branch| branch.left.is_some())
     }
 
-    fn any_cancelled(&self) -> bool {
-        let mut branches = self.branches.iter();
-        branches.any(|branch| matches!(branch.left, Some(Departure::Cancelled)))
+    /// The reason to cancel the source with, or `None` if no branch was cancelled.
+    fn cancel_reason(&self) -> Option<Option<String>> {
+        let mut cancelled = false;
+        let mut reasons = Vec::new();
+        for branch in &self.branches {
+            if let Some(Departure::Cancelled(reason)) = &branch.left {
+                cancelled = true;
+                reasons.extend(reason.as_deref());
+            }
+        }
+        cancelled.then(|| (!reasons.is_empty()).then(|| reasons.join("; ")))
     }
 }
 
@@ -142,7 +150,7 @@ impl TeeShared {
         state.branches[branch].left.get_or_insert(departure);
         state.changed = true;
         let other = &state.branches[1 - branch].left;
-        let other_cancelled = matches!(other, Some(Departure::Cancelled));
+        let other_cancelled = matches!(other, Some(Departure::Cancelled(_)));
         drop(state);
         self.coordinator.wake();
         other_cancelled
@@ -220,8 +228,8 @@ pub struct TeeSource<T: MaybeSend + 'static> {
 impl<T: MaybeSend + 'static> TeeSource<T> {
     /// The first branch to cancel has nothing to wait for. The second waits until the source is
     /// cancelled and reports the result.
-    async fn cancel_branch(&mut self) -> StreamResult<()> {
-        if self.shared.leave(self.branch, Departure::Cancelled) {
+    async fn cancel_branch(&mut self, reason: Option<String>) -> StreamResult<()> {
+        if self.shared.leave(self.branch, Departure::Cancelled(reason)) {
             self.shared.source_cancelled().await
         } else {
             Ok(())
@@ -249,8 +257,8 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
         Ok(())
     }
 
-    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
-        self.cancel_branch().await
+    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        self.cancel_branch(reason).await
     }
 }
 
@@ -267,8 +275,8 @@ impl ReadableByteSource for TeeSource<Bytes> {
         Ok(())
     }
 
-    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
-        self.cancel_branch().await
+    async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+        self.cancel_branch(reason).await
     }
 }
 
@@ -397,14 +405,12 @@ where
             }
         }
 
-        // Dropping is not cancelling: if that is all that happened, the source is dropped with the
-        // reader.
-        if !self.shared.state.lock().any_cancelled() {
-            return Ok(());
+        let reason = self.shared.state.lock().cancel_reason();
+        match reason {
+            Some(reason) => self.reader.cancel(reason).await,
+            // Dropping is not cancelling: the source is dropped with the reader.
+            None => Ok(()),
         }
-        self.reader
-            .cancel(Some("Both tee branches terminated".to_string()))
-            .await
     }
 }
 
@@ -763,6 +769,12 @@ where
         Ok((stream1, stream2, coordinator_fut, rfut1, rfut2))
     }
 
+    /// Splits the stream into two branches that each receive every chunk.
+    ///
+    /// Cancelling or dropping one branch only detaches it, and the other goes on. Once both have
+    /// left, the source is cancelled if either branch was, with their reasons joined by `"; "`, the
+    /// first branch's first. If both were dropped, the source is dropped too, without a call to its
+    /// `cancel()`.
     pub fn tee(self) -> TeeBuilder<T, Source, S> {
         TeeBuilder::new(self)
     }

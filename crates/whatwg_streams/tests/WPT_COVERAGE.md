@@ -468,6 +468,8 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   result (`c1 = Ok`, `c2 = Err` when the source cancel throws). Strict fidelity (one shared composite
   promise) would hang `reader.cancel().await` on one branch until the other cancels — the common tee
   usage — so it is not adopted. Pinned by `tee_failing_source_cancel_propagates_to_branch_cancel`.
+  The source gets both reasons, as in the spec, joined into one string where the spec passes an array
+  (`tee_forwards_both_reasons` in `regress_c.rs`).
 - **`piping` error precedence when a pre-*erroring* writable meets an errored source.** With both sides
   broken, WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with
   the writable's error; this impl rejects with the source's, because the writable has no transitional

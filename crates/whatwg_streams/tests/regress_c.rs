@@ -634,4 +634,37 @@ mod tee {
             assert_eq!(push.log.events().len(), 0, "dropping is not cancelling");
         });
     }
+
+    #[test]
+    fn tee_forwards_both_reasons() {
+        run(|| async {
+            for (first_reason, second_reason, expected) in [
+                (Some("a"), Some("b"), r#"cancel Some("a; b")"#),
+                (Some("a"), None, r#"cancel Some("a")"#),
+                (None, Some("b"), r#"cancel Some("b")"#),
+                (None, None, "cancel None"),
+            ] {
+                for second_cancels_first in [false, true] {
+                    let push = Push::default();
+                    let source = ReadableStream::builder(push.clone()).spawn(spawn);
+                    // No branch asks for anything, so the tee is not waiting for the source.
+                    let (first, second) = source
+                        .tee()
+                        .strategy(CountQueuingStrategy::new(0))
+                        .spawn(spawn)
+                        .unwrap();
+                    let first = first.cancel(first_reason.map(String::from));
+                    let second = second.cancel(second_reason.map(String::from));
+                    if second_cancels_first {
+                        timeout(second).await.unwrap();
+                        timeout(first).await.unwrap();
+                    } else {
+                        timeout(first).await.unwrap();
+                        timeout(second).await.unwrap();
+                    }
+                    assert_eq!(push.log.events(), [expected]);
+                }
+            }
+        });
+    }
 }
