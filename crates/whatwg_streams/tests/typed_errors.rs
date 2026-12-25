@@ -2,6 +2,7 @@
 
 mod support;
 
+use bytes::BytesMut;
 use std::{
     error::Error,
     fmt,
@@ -225,6 +226,36 @@ fn a_closing_stream_with_only_weightless_chunks_is_not_closed() {
     });
 }
 
+#[test]
+fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
+    run(|| async {
+        let source = Push::<ReadableByteStreamController>::new();
+        let stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
+        let (_lock, reader) = stream.get_byob_reader().unwrap();
+        // Takes the chunk that `start()` queued.
+        let first = timeout(reader.read_owned(BytesMut::zeroed(4))).await;
+        assert_eq!(first.unwrap().1, 1);
+        let mut read = Box::pin(reader.read_owned(BytesMut::zeroed(4)));
+        assert!(futures::poll!(&mut read).is_pending());
+        let mut controller = source.controller();
+
+        for count in [0, 5] {
+            let request = controller.byob_request().expect("the read still waits");
+            let refused = request.respond(count).unwrap_err();
+            assert!(
+                matches!(refused, StreamError::InvalidArgument(_)),
+                "respond({count}): {refused:?}"
+            );
+        }
+
+        let mut request = controller.byob_request().expect("the read still waits");
+        request[..2].copy_from_slice(b"ok");
+        request.respond(2).unwrap();
+        let (buf, count) = timeout(read).await.unwrap();
+        assert_eq!(&buf[..count], b"ok");
+    });
+}
+
 struct Discard;
 
 impl WritableSink<u32> for Discard {
@@ -406,6 +437,47 @@ fn a_destination_error_reaches_the_source_with_its_type() {
         })
         .await;
         assert_eq!(source.only_reason(), Some(error));
+    });
+}
+
+#[test]
+fn a_closed_destination_shows_as_closed_upstream() {
+    run(|| async {
+        let destination = WritableStream::builder(Discard).spawn(spawn);
+        {
+            let (_lock, writer) = destination.get_writer().unwrap();
+            timeout(writer.close()).await.unwrap();
+        }
+        let (readable, upstream) = TransformStream::builder(Recorder::default())
+            .spawn(spawn)
+            .split();
+
+        let pipe = timeout(readable.pipe_to(&destination, None)).await;
+
+        assert_eq!(pipe, Err(StreamError::Closed));
+        let (_lock, writer) = upstream.get_writer().unwrap();
+        assert_eq!(timeout(writer.closed()).await, Err(StreamError::Closed));
+    });
+}
+
+#[test]
+fn prevent_abort_hides_the_source_error_from_the_reader() {
+    run(|| async {
+        let items = futures::stream::iter([Err::<u32, _>(BadRecord(2))]);
+        let transform = TransformStream::builder(Recorder::default()).spawn(spawn);
+        let options = StreamPipeOptions {
+            prevent_abort: true,
+            ..Default::default()
+        };
+        let output = ReadableStream::try_from_stream(items)
+            .spawn(spawn)
+            .pipe_through(transform, Some(options))
+            .spawn(spawn);
+        let (_lock, reader) = output.get_reader().unwrap();
+
+        let read = timeout(reader.read()).await;
+
+        assert_eq!(read, Err(StreamError::WritableDropped));
     });
 }
 

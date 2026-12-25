@@ -281,3 +281,41 @@ fn a_late_enqueue_does_not_undo_a_newer_pull() {
     backpressure.apply(measured);
     assert_eq!(backpressure.round(), newer);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            struct Discard;
+            impl WritableSink<u32> for Discard {
+                async fn write(
+                    &mut self,
+                    _chunk: u32,
+                    _controller: &mut WritableStreamDefaultController,
+                ) -> StreamResult<()> {
+                    Ok(())
+                }
+            }
+
+            let writable = WritableStream::builder(Discard).spawn(tokio::task::spawn_local);
+            let shared = SharedPtr::new(Shared {
+                backpressure: Backpressure::new(1),
+                writable_controller: writable.controller.clone(),
+                writable_error: std::sync::Mutex::new(None),
+                finished: std::sync::Mutex::new(None),
+                writable_task_ended: AtomicBool::new(false),
+                writable_gone_waker: futures::task::AtomicWaker::new(),
+            });
+            let (cancel_tx, _) = unbounded();
+            let mut source =
+                TransformReadableSource::<u32>::new(cancel_tx, shared, OwnController::default());
+            let reason = StreamError::other(std::io::Error::other("no space left"));
+
+            assert_eq!(source.cancel(Some(reason.clone())).await, Ok(()));
+
+            let (_lock, writer) = writable.get_writer().unwrap();
+            let closed = timeout(Duration::from_secs(5), writer.closed()).await;
+            assert_eq!(closed.unwrap(), Err(reason));
+        })
+        .await;
+}
