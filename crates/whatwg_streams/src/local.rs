@@ -22,6 +22,11 @@
 //! The examples in the documentation of the items below import from the root of the crate. They work here
 //! with `whatwg_streams::local` in its place.
 //!
+//! Import the names one by one, or import the module and write `local::ReadableStream`. A file with both
+//! `use whatwg_streams::*` and `use whatwg_streams::local::*` compiles only until another crate in the
+//! build turns on `send`: the root then has the same names, and each use of one is ambiguous. Import the
+//! macro, which is at the root, by its name.
+//!
 //! # With both features on
 //!
 //! The strategies, [`BackpressureMode`], [`DefaultStream`], [`ByteStream`] and [`FromByteSlice`] are the
