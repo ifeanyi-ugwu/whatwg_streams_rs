@@ -431,6 +431,43 @@ fn a_fired_signal_leaves_a_failing_destination_alone() {
     });
 }
 
+// Without the abort nothing would end the write, and the pipe waits for it.
+#[test]
+fn a_fired_signal_ends_the_write_of_a_destination_that_has_failed() {
+    #[derive(Clone, Default)]
+    struct UntilAborted(Arc<Mutex<Option<WritableStreamDefaultController>>>);
+    impl WritableSink<u32> for UntilAborted {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            controller.abort_future().await;
+            Err("write stopped".into())
+        }
+    }
+
+    run(|| async {
+        let sink = UntilAborted::default();
+        let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+        let controller = AbortController::new();
+        let source = ReadableStream::from_vec(vec![1u32, 2, 3]).spawn(spawn);
+        let mut pipe = Box::pin(source.pipe_to(&dest, with_signal(&controller)));
+        for _ in 0..4 {
+            assert!(poll!(&mut pipe).is_pending());
+            settle().await;
+        }
+
+        // The pipe is not polled between the two, so it finds both at once.
+        let sink_controller = sink.0.lock().unwrap().clone();
+        sink_controller.unwrap().error("disk full".into());
+        settle().await;
+        controller.abort(Some("stop".into()));
+        assert_eq!(timeout(pipe).await, stopped());
+    });
+}
+
 #[test]
 fn a_fired_signal_outranks_a_destination_error_ahead_of_its_abort() {
     run(|| async {

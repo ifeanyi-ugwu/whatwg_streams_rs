@@ -132,6 +132,7 @@ where
             None => transfer.await,
         };
 
+        let has_writes = !writes.is_empty();
         let writes_settled = async {
             let mut outcome = Ok(());
             while let Some(result) = writes.next().await {
@@ -184,6 +185,11 @@ where
                 let aborted_with = StreamError::Aborted(reason.clone());
                 let abort = async {
                     if let Some(Err(_)) = writer.closing().now_or_never() {
+                        // The pipe still waits for its writes, and one of them may end only on the
+                        // sink's abort signal. The first poll sends the abort.
+                        if has_writes {
+                            let _ = abort_destination(reason.clone()).now_or_never();
+                        }
                         return Ok(());
                     }
                     let result = abort_destination(reason.clone()).await;

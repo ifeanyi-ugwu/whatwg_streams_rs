@@ -190,6 +190,11 @@ way. With `prevent_abort` the destination stays open, so its queued chunks are s
 pipe waits for them. The source is cancelled at once in both cases. Pinned by
 `a_signal_rejects_queued_writes_at_once` and `a_signal_with_prevent_abort_waits_for_writes`.
 
+A destination that has already failed is the reverse case. The spec leaves it alone and rejects at
+once. This pipe always waits for its own writes, and one that is still in the sink may end only when
+the sink is told to abort. The pipe therefore passes the abort on, and ignores what comes of it.
+Pinned by `a_fired_signal_ends_the_write_of_a_destination_that_has_failed`.
+
 ## 7. `from_vec` and `from_iterator`: the stream closes along with its last item
 
 `ReadableStream.from` finds the end of its items by asking for one more. **When does the stream close?**
