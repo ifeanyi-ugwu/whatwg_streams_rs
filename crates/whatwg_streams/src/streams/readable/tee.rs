@@ -4,6 +4,7 @@ use super::{
     StreamTypeMarker,
 };
 use crate::platform::{MaybeSend, SharedPtr};
+use crate::streams::byte_state::ByteStreamState;
 use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
 use bytes::Bytes;
@@ -12,7 +13,12 @@ use futures::{
     task::AtomicWaker,
 };
 use parking_lot::Mutex;
-use std::{future::Future, marker::PhantomData, pin::pin, task::Poll};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    pin::pin,
+    task::{Poll, Waker},
+};
 
 // ===== Tee implementation =====
 //
@@ -85,7 +91,7 @@ pub enum BackpressureMode {
     /// - Balances throughput and safety by allowing temporary imbalance,
     ///   while preventing total buffer growth from exceeding the combined limit.
     /// - With high-water marks of 0, a branch that holds an unread chunk holds the other one back
-    ///   until it has taken that chunk and reads again.
+    ///   until it has taken that chunk.
     Aggregate,
 }
 
@@ -102,12 +108,15 @@ struct BranchState {
     left: Option<Departure>,
 }
 
+impl BranchState {
+    fn is_waiting(&self) -> bool {
+        self.wants_chunk && self.left.is_none()
+    }
+}
+
 #[derive(Default)]
 struct TeeState {
     branches: [BranchState; 2],
-    /// A branch has asked for a chunk or left since the coordinator last looked. Leaving counts
-    /// because a full branch may have been holding the other one back.
-    changed: bool,
     /// What the source's `cancel()` returned, or `Ok` if the tee ended without calling it.
     source_cancelled: Option<StreamResult<()>>,
 }
@@ -145,7 +154,6 @@ impl TeeShared {
     fn ask(&self, branch: usize) {
         let mut state = self.state.lock();
         state.branches[branch].wants_chunk = true;
-        state.changed = true;
         drop(state);
         self.coordinator.wake();
     }
@@ -154,7 +162,6 @@ impl TeeShared {
     fn leave(&self, branch: usize, departure: Departure) -> bool {
         let mut state = self.state.lock();
         state.branches[branch].left.get_or_insert(departure);
-        state.changed = true;
         let both_left = state.both_left();
         drop(state);
         self.coordinator.wake();
@@ -186,6 +193,8 @@ impl TeeShared {
 trait TeeBranch<T>: Clone {
     fn enqueue(&self, chunk: T) -> StreamResult<()>;
     fn desired_size(&self) -> Option<isize>;
+    /// Wakes `waker` once `desired_size()` has grown.
+    fn wake_on_room(&self, waker: &Waker);
     fn close(&self) -> StreamResult<()>;
     fn error(&self, error: StreamError) -> StreamResult<()>;
 }
@@ -197,6 +206,9 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     fn desired_size(&self) -> Option<isize> {
         ReadableStreamDefaultController::desired_size(self)
     }
+    fn wake_on_room(&self, waker: &Waker) {
+        self.shared.wake_on_shrink(waker);
+    }
     fn close(&self) -> StreamResult<()> {
         ReadableStreamDefaultController::close(self)
     }
@@ -205,18 +217,22 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     }
 }
 
-impl TeeBranch<Bytes> for ReadableByteStreamController {
+impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
     fn enqueue(&self, chunk: Bytes) -> StreamResult<()> {
-        ReadableByteStreamController::enqueue(self, chunk)
+        ByteStreamState::enqueue(self, chunk)
     }
     fn desired_size(&self) -> Option<isize> {
-        ReadableByteStreamController::desired_size(self)
+        ByteStreamState::desired_size(self)
+    }
+    fn wake_on_room(&self, waker: &Waker) {
+        self.wake_on_shrink(waker);
     }
     fn close(&self) -> StreamResult<()> {
-        ReadableByteStreamController::close(self)
+        ByteStreamState::close(self)
     }
     fn error(&self, error: StreamError) -> StreamResult<()> {
-        ReadableByteStreamController::error(self, error)
+        ByteStreamState::error(self, error);
+        Ok(())
     }
 }
 
@@ -372,18 +388,22 @@ where
     async fn wait_for_demand(&self) -> bool {
         poll_fn(|cx| {
             self.shared.coordinator.register(cx.waker());
-            let (changed, both_left) = {
-                let mut state = self.shared.state.lock();
-                (std::mem::take(&mut state.changed), state.both_left())
+            // A branch that asked may have to wait for the other one to make room, and one that is
+            // over its high-water mark takes a chunk without asking for the next.
+            for branch in &self.branches {
+                branch.wake_on_room(cx.waker());
+            }
+            let (waiting, both_left) = {
+                let state = self.shared.state.lock();
+                let waiting = state.branches.iter().any(BranchState::is_waiting);
+                (waiting, state.both_left())
             };
             if both_left {
                 return Poll::Ready(false);
             }
-            // Reading only after a branch has changed something — never looping straight back into
-            // another read — is what keeps the pull count exact: a branch just handed a chunk,
-            // its queue now full, does not ask. One that did ask may still have to wait, for
-            // example in SlowestConsumer mode while the other branch is full.
-            if changed && self.should_pull() {
+            // Reading only for a branch that has asked since the last chunk went out is what keeps
+            // the pull count exact: one whose queue that chunk has filled does not ask.
+            if waiting && self.should_pull() {
                 Poll::Ready(true)
             } else {
                 Poll::Pending
@@ -899,7 +919,7 @@ where
 
         let coordinator = TeeCoordinator {
             reader,
-            branches: [(*stream1.controller).clone(), (*stream2.controller).clone()],
+            branches: [stream1.byte_stream().clone(), stream2.byte_stream().clone()],
             high_water_marks,
             backpressure_mode: mode,
             shared,
