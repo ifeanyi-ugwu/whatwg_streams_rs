@@ -446,7 +446,7 @@ listed here with their disposition so nothing is silently missing.
 
 ### Known behavioural divergences
 
-No `#[ignore]`d tests remain. Two accepted divergences stand (below, "Accepted divergences"); the
+No `#[ignore]`d tests remain. Four accepted divergences stand (below, "Accepted divergences"); the
 rest of this section lists items that were divergent and are now fixed.
 
 #### Accepted divergences (deliberate, documented)
@@ -468,6 +468,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   already-closed destination is an invalid target uniformly, whatever the source — consistent with
   `pipe_to_closed_dest_cancels_source_and_rejects`, and *deterministic* (not `select!`-ordering luck).
   Pinned by `pipe_to_empty_source_into_closed_dest_rejects`.
+- **`respond()` succeeds after an `enqueue()` on the same request** (the spec invalidates the
+  `byobRequest`, and `respond()` throws). The source keeps the buffer, and the enqueued bytes follow
+  the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
@@ -490,9 +493,8 @@ they are drained: `closed()` waits, and `error()` and `cancel()` still apply
 
 **`respond()`.** `respond(0)` on an open stream and an over-long count are errors that leave the read
 waiting, and `respond(0)` is the only valid response after `close()` (`respond_zero_is_an_error`,
-`respond_zero_after_close_is_eof`). One difference: the spec invalidates a `byobRequest` when
-the source enqueues, and `respond()` then throws. Here the source keeps the buffer, `respond()`
-succeeds, and the enqueued bytes follow (`enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`).
+`respond_zero_after_close_is_eof`). `respond()` after an `enqueue()` is an accepted divergence, listed
+above.
 
 Previously divergent, now fixed: **readable `tee` exact pull count under backpressure.** The tee
 over-read by one because `should_pull` counted a per-branch *channel backlog* decremented when a
