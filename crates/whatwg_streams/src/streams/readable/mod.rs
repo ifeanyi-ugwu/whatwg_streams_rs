@@ -16,13 +16,15 @@ pub use self::{
 };
 pub use super::{
     byte_source_trait::ReadableByteSource,
-    byte_state::{ByteStreamState, ByteStreamStateInterface},
+    byte_state::ByteStreamState,
     error::StreamError,
     transform::{TransformReadableSource, TransformStream},
     writable::{WritableSink, WritableStream},
 };
 
-use self::{controller::SharedState, reader::PendingRead, task::ReadableStreamTask};
+use self::{
+    byte::ByteStreamHandle, controller::SharedState, reader::PendingRead, task::ReadableStreamTask,
+};
 use super::shared::StreamResult;
 use super::{Locked, Unlocked};
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
@@ -40,7 +42,7 @@ use std::{
     io::Result as IoResult,
     marker::PhantomData,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, ready},
 };
 
@@ -142,11 +144,11 @@ where
     errored: SharedPtr<AtomicBool>,
     locked: SharedPtr<AtomicBool>,
     stored_error: SharedPtr<RwLock<Option<StreamError>>>,
-    /// Set once at construction. The controllers compute the current value.
-    desired_size: SharedPtr<AtomicIsize>,
     pub(crate) controller: SharedPtr<StreamType::Controller<T>>,
-    pub(crate) byte_state: Option<SharedPtr<dyn ByteStreamStateInterface>>,
-    /// The read `poll_next` has in flight. Behind a lock because `get_reader(&self)` abandons it.
+    /// Set for byte streams only.
+    byte_state: Option<ByteStreamHandle<T>>,
+    /// The read that `poll_next`, or a byte stream's `poll_read`, has in flight. Behind a lock
+    /// because `get_reader(&self)` abandons it.
     poll_read_rx: Option<Mutex<Option<PendingRead<T>>>>,
     #[allow(clippy::type_complexity)]
     _phantom: PhantomData<fn() -> (T, Source, StreamType, LockState)>,
@@ -178,6 +180,28 @@ where
     }
 }
 
+impl<T: MaybeSend + 'static, Source, S, LockState> ReadableStream<T, Source, S, LockState>
+where
+    S: StreamTypeMarker,
+{
+    /// Gives up the read a dropped `next()` left behind, which would otherwise take the first chunk
+    /// from a new reader.
+    fn abandon_poll_read(&self) {
+        if let Some(read) = &self.poll_read_rx {
+            // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
+            let abandoned = read.lock().take();
+            drop(abandoned);
+        }
+    }
+
+    fn byte_stream(&self) -> &SharedPtr<ByteStreamState> {
+        let handle = self.byte_state.as_ref();
+        handle
+            .expect("a byte stream is built with its state")
+            .state()
+    }
+}
+
 // ----------- Generic Constructor -----------
 impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
     ReadableStream<T, Source, DefaultStream, Unlocked>
@@ -195,7 +219,6 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
         let stored_error = SharedPtr::new(RwLock::new(None));
 
         let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
-        let desired_size = SharedPtr::new(AtomicIsize::new(strategy.high_water_mark() as isize));
 
         let shared = SharedPtr::new(SharedState::new(
             strategy,
@@ -212,7 +235,6 @@ impl<T: MaybeSend + 'static, Source: ReadableSource<T>>
             command_tx,
             queue_total_size,
             high_water_mark,
-            desired_size,
             closed,
             errored,
             locked,
@@ -249,18 +271,12 @@ where
         {
             return Err("Stream already locked".into());
         }
-        // An abandoned `next()` would otherwise take the reader's first chunk.
-        if let Some(read) = &self.poll_read_rx {
-            // Released before the read is dropped, which can run a waker and the chunk's `Drop`.
-            let abandoned = read.lock().take();
-            drop(abandoned);
-        }
+        self.abandon_poll_read();
 
         let locked_stream = ReadableStream {
             command_tx: self.command_tx.clone(),
             queue_total_size: SharedPtr::clone(&self.queue_total_size),
             high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            desired_size: SharedPtr::clone(&self.desired_size),
             closed: SharedPtr::clone(&self.closed),
             errored: SharedPtr::clone(&self.errored),
             locked: SharedPtr::clone(&self.locked),
@@ -275,7 +291,6 @@ where
             command_tx: self.command_tx.clone(),
             queue_total_size: self.queue_total_size.clone(),
             high_water_mark: self.high_water_mark.clone(),
-            desired_size: self.desired_size.clone(),
             closed: self.closed.clone(),
             errored: self.errored.clone(),
             locked: self.locked.clone(),
@@ -305,7 +320,7 @@ where
         let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
         let read = match in_flight {
             Some(read) => read,
-            None => match PendingRead::begin(&this.command_tx) {
+            None => match PendingRead::begin(&this.command_tx, this.byte_state.as_ref()) {
                 Ok(read) => in_flight.insert(read),
                 Err(err) => return Poll::Ready(Some(Err(err))),
             },
@@ -328,11 +343,23 @@ where
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<IoResult<usize>> {
-        match self.byte_state.as_ref().unwrap().poll_read_into(cx, buf) {
-            Poll::Ready(Ok(bytes)) => Poll::Ready(Ok(bytes)),
-            Poll::Ready(Err(stream_err)) => Poll::Ready(Err(stream_err.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        let this = self.get_mut();
+        // The read outlives a caller that gives up, as `poll_next`'s does. Whichever of the two is
+        // called next on this handle carries on with it.
+        let in_flight = this.poll_read_rx.get_or_insert_default().get_mut();
+        let read = match in_flight {
+            Some(read) => read,
+            None => in_flight.insert(PendingRead::begin(
+                &this.command_tx,
+                this.byte_state.as_ref(),
+            )?),
+        };
+        let PendingRead::Byte(read, _) = read else {
+            unreachable!("a byte stream is read from its state");
+        };
+        let result = ready!(read.poll_read_into(cx, buf));
+        *in_flight = None;
+        Poll::Ready(result.map_err(Into::into))
     }
 }
 

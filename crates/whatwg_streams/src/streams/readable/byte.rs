@@ -1,145 +1,167 @@
+use super::reader::PendingRead;
 use super::{
-    ByteStream, ByteStreamState, ByteStreamStateInterface, ReadableByteSource, ReadableStream,
-    StreamCommand, StreamError,
+    ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
 };
-use crate::platform::SharedPtr;
-use crate::streams::byte_state::{PendingPullInto, PullIntoOutcome};
+use crate::platform::{PlatformBoxFuture, SharedPtr};
+use crate::streams::byte_state::ByteRead;
 use crate::streams::shared::StreamResult;
 use crate::streams::{Locked, QueuingStrategy, Unlocked};
 use bytes::{Bytes, BytesMut};
 use futures::{
-    FutureExt,
     channel::{
         mpsc::{UnboundedReceiver, unbounded},
         oneshot,
     },
-    future::poll_fn,
+    future::{Either, poll_fn, select},
+    pin_mut,
     stream::StreamExt,
 };
 use parking_lot::RwLock;
 use std::{
-    collections::VecDeque,
     future::Future,
     marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::{Context, Poll},
 };
 
+// ----------- Stream Handle -----------
+/// What a stream handle needs to read from a byte stream's state.
+pub(super) struct ByteStreamHandle<T> {
+    state: SharedPtr<ByteStreamState>,
+    /// A `ReadableStream` is generic over its chunks, but a byte stream's are always `Bytes`.
+    into_chunk: fn(Bytes) -> T,
+}
+
+impl<T> ByteStreamHandle<T> {
+    pub(super) fn state(&self) -> &SharedPtr<ByteStreamState> {
+        &self.state
+    }
+
+    pub(super) fn begin_read(&self) -> PendingRead<T> {
+        PendingRead::Byte(ByteRead::new(self.state.clone()), self.into_chunk)
+    }
+}
+
+impl<T> Clone for ByteStreamHandle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            into_chunk: self.into_chunk,
+        }
+    }
+}
+
+// ----------- Controller -----------
+/// How a [`ReadableByteSource`] puts bytes into its stream, and closes or errors it.
+///
+/// Each call takes effect before it returns. A clone can be kept outside the source, to push bytes
+/// without waiting for `pull()`.
+#[derive(Clone)]
 pub struct ReadableByteStreamController {
-    byte_state: SharedPtr<dyn ByteStreamStateInterface>,
+    byte_state: SharedPtr<ByteStreamState>,
 }
 
 impl ReadableByteStreamController {
-    pub fn new<Source>(byte_state: SharedPtr<ByteStreamState<Source>>) -> Self
-    where
-        Source: ReadableByteSource,
-    {
-        Self {
-            byte_state: byte_state as SharedPtr<dyn ByteStreamStateInterface>,
-        }
+    pub fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
+        Self { byte_state }
     }
 
+    /// How many more bytes the queue can take before it reaches the high-water mark. Negative when
+    /// it is over, `Some(0)` once closed, and `None` once errored.
+    ///
+    /// Bytes handed to a waiting read never count.
     pub fn desired_size(&self) -> Option<isize> {
         self.byte_state.desired_size()
     }
 
-    // enqueue/close/error take &self: they only touch the shared `byte_state`, so a
-    // captured clone (e.g. the tee coordinator's branch handle) can drive the stream
-    // without exclusive access. A source's `&mut controller` still calls them via reborrow.
+    /// Ends the stream once the queue is empty.
+    ///
+    /// Until then the bytes in it can still be read, and [`error`](Self::error) and a reader's
+    /// `cancel()` still apply. Fails if the stream is already closing, closed or errored.
     pub fn close(&self) -> StreamResult<()> {
-        if self.byte_state.is_closed() {
-            return Err("Stream is already closed".into());
-        }
-        if self.byte_state.is_errored() {
-            return Err("Stream is errored".into());
-        }
-        self.byte_state.close();
-        Ok(())
+        self.byte_state.close()
     }
 
+    /// Adds bytes to the stream, for a waiting read or for the queue. An empty chunk is ignored.
+    ///
+    /// `Bytes`, `Vec<u8>` and `&'static [u8]` move in without a copy. Fails once the stream is
+    /// closing, closed or errored. Dropping the reader and every stream handle closes it too, which
+    /// is how a source that pushes from outside `pull()` finds out that nobody is left to read.
     pub fn enqueue(&self, chunk: impl Into<Bytes>) -> StreamResult<()> {
-        if self.byte_state.is_closed() {
-            return Err("Stream is closed".into());
-        }
-        if self.byte_state.is_errored() {
-            return Err("Stream is errored".into());
-        }
-
-        // A caller already holding Bytes transfers it in with no byte copy; owned
-        // buffers (Vec<u8>, &'static [u8]) convert at the boundary.
-        self.byte_state.enqueue_bytes(chunk.into());
-        Ok(())
+        self.byte_state.enqueue(chunk.into())
     }
 
+    /// Errors the stream and discards the queue. Does nothing if it has already closed or errored.
     pub fn error(&self, error: StreamError) -> StreamResult<()> {
         self.byte_state.error(error);
         Ok(())
     }
 
-    /// If a BYOB owned-buffer read is waiting, returns its buffer for the source
-    /// to fill directly. Filling it and calling [`ByobRequest::respond`] delivers
-    /// the bytes to the reader with no queue copy. Returns `None` when no such
-    /// read is pending — the source should then [`enqueue`](Self::enqueue) as
-    /// usual.
+    /// If a [`read_owned`](ReadableStreamBYOBReader::read_owned) is waiting, returns its buffer for
+    /// the source to fill directly. Filling it and calling [`ByobRequest::respond`] delivers the
+    /// bytes to the reader with no queue copy. Returns `None` when no such read is next in line, and
+    /// the source should then [`enqueue`](Self::enqueue) as usual.
     pub fn byob_request(&mut self) -> Option<ByobRequest> {
-        self.byte_state.take_pull_into().map(|pending| ByobRequest {
-            pending: Some(pending),
+        let (read, buffer) = self.byte_state.lend_buffer()?;
+        Some(ByobRequest {
+            read,
+            buffer: Some(buffer),
             byte_state: self.byte_state.clone(),
         })
     }
 }
 
-impl Clone for ReadableByteStreamController {
-    fn clone(&self) -> Self {
-        Self {
-            byte_state: self.byte_state.clone(),
-        }
-    }
-}
-
 /// A buffer a BYOB reader transferred into the stream, handed to the source to
-/// fill directly. Deref/DerefMut expose the writable byte slice; [`respond`] hands
-/// it back to the reader filled. Dropping without responding returns the buffer so
-/// the next pull retries.
+/// fill directly. Deref/DerefMut expose the writable byte slice, and [`respond`] hands
+/// it back to the reader filled.
+///
+/// Dropping it without responding gives the buffer back to the waiting read. That is not new
+/// demand: `pull()` is not called again until another read, or an enqueue, asks for it. A source
+/// with nothing to give yet has to [`enqueue`] when it does.
+///
+/// Do not hold on to it after closing the stream, because the read ends only once it has its buffer
+/// back.
 ///
 /// [`respond`]: ByobRequest::respond
+/// [`enqueue`]: ReadableByteStreamController::enqueue
 pub struct ByobRequest {
-    pending: Option<PendingPullInto>,
-    byte_state: SharedPtr<dyn ByteStreamStateInterface>,
+    /// The read the buffer belongs to.
+    read: u64,
+    buffer: Option<BytesMut>,
+    byte_state: SharedPtr<ByteStreamState>,
 }
 
 impl ByobRequest {
     /// Hand the filled buffer back to the waiting reader; `n` is the number of
-    /// bytes written into it. Errors (and rejects the reader) if `n` exceeds the
-    /// buffer length.
+    /// bytes written into it.
+    ///
+    /// Fails if `n` is 0 or exceeds the buffer length, and the read then keeps waiting with its
+    /// buffer. `respond(0)` does not end the stream:
+    /// [`close`](ReadableByteStreamController::close) does. After that call 0 is the only count
+    /// accepted.
     pub fn respond(mut self, n: usize) -> StreamResult<()> {
-        let pending = self.pending.take().expect("respond on an active request");
-        if n > pending.buf_len() {
-            let err = StreamError::from("respond() byte count exceeds the request buffer");
-            pending.complete_err(err.clone());
-            return Err(err);
-        }
-        pending.complete(n);
-        Ok(())
+        let buffer = self.buffer.take().expect("respond on an active request");
+        self.byte_state.respond(self.read, buffer, n)
     }
 }
 
 impl std::ops::Deref for ByobRequest {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.pending.as_ref().expect("active request").buf()
+        self.buffer.as_ref().expect("active request")
     }
 }
 
 impl std::ops::DerefMut for ByobRequest {
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.pending.as_mut().expect("active request").buf_mut()
+        self.buffer.as_mut().expect("active request")
     }
 }
 
 impl Drop for ByobRequest {
     fn drop(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            self.byte_state.return_pull_into(pending);
+        if let Some(buffer) = self.buffer.take() {
+            self.byte_state.return_buffer(self.read, buffer);
         }
     }
 }
@@ -162,30 +184,29 @@ where
         let stored_error = SharedPtr::new(RwLock::new(None));
 
         let high_water_mark = SharedPtr::new(AtomicUsize::new(strategy.high_water_mark()));
-        let desired_size = SharedPtr::new(AtomicIsize::new(strategy.high_water_mark() as isize));
 
-        let byte_state = ByteStreamState::new(source, strategy.high_water_mark());
-        let controller = ReadableByteStreamController::new(byte_state.clone());
-
-        let task_state = byte_state.clone();
-        let task_fut = readable_byte_stream_task(task_state, command_rx, controller.clone());
+        let state = ByteStreamState::new(strategy.high_water_mark());
+        let controller = ReadableByteStreamController::new(state.clone());
+        let task = ByteStreamTask::new(source, state.clone(), command_rx);
 
         let stream = Self {
             command_tx,
             queue_total_size,
             high_water_mark,
-            desired_size,
             closed,
             errored,
             locked,
             stored_error,
             controller: SharedPtr::new(controller),
-            byte_state: Some(byte_state),
+            byte_state: Some(ByteStreamHandle {
+                state,
+                into_chunk: std::convert::identity,
+            }),
             poll_read_rx: None,
             _phantom: PhantomData,
         };
 
-        (stream, task_fut)
+        (stream, task.run())
     }
 }
 
@@ -211,12 +232,12 @@ where
         {
             return Err(StreamError::from("Stream already locked"));
         }
+        self.abandon_poll_read();
 
         let locked_stream = ReadableStream {
             command_tx: self.command_tx.clone(),
             queue_total_size: SharedPtr::clone(&self.queue_total_size),
             high_water_mark: SharedPtr::clone(&self.high_water_mark),
-            desired_size: SharedPtr::clone(&self.desired_size),
             closed: SharedPtr::clone(&self.closed),
             errored: SharedPtr::clone(&self.errored),
             locked: SharedPtr::clone(&self.locked),
@@ -231,7 +252,6 @@ where
             command_tx: self.command_tx.clone(),
             queue_total_size: self.queue_total_size.clone(),
             high_water_mark: self.high_water_mark.clone(),
-            desired_size: self.desired_size.clone(),
             closed: self.closed.clone(),
             errored: self.errored.clone(),
             locked: self.locked.clone(),
@@ -260,13 +280,10 @@ where
     }
 
     pub async fn closed(&self) -> Result<(), StreamError> {
-        self.0.controller.byte_state.closed().await
+        self.0.byte_stream().closed().await
     }
 
     pub async fn cancel(&self, reason: Option<String>) -> Result<(), StreamError> {
-        // Route through the byte task's Cancel handler, which runs after start_source
-        // has completed — cancelling the source directly here can race task startup and
-        // leave a read gated on start-ready forever.
         let (tx, rx) = oneshot::channel();
         self.0
             .command_tx
@@ -278,8 +295,13 @@ where
         rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
+    /// Read into the front of `buf`, and return how many bytes were written. With a non-empty
+    /// `buf`, 0 is the end of the stream.
+    ///
+    /// Dropping the future before it resolves loses nothing: the next read gets the bytes. With
+    /// several reads in flight, a read that already has later bytes keeps them.
     pub async fn read(&self, buf: &mut [u8]) -> StreamResult<usize> {
-        poll_fn(|cx| self.0.byte_state.as_ref().unwrap().poll_read_into(cx, buf)).await
+        self.0.byte_stream().read_into(buf).await
     }
 
     /// Read by transferring an owned buffer into the stream and getting it back
@@ -297,16 +319,16 @@ where
     /// here, so the source can fill it safely across tasks. The buffer's length
     /// bounds how many bytes a single read takes; `freeze()` the result for
     /// zero-copy onward use, or reuse the buffer across reads.
+    ///
+    /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
+    /// them. With several reads in flight, a read that already has later bytes keeps them, and the
+    /// bytes returned this way then arrive after those.
+    ///
+    /// If the reader cancels the stream while the source is still holding the buffer outside
+    /// `pull`, an empty buffer comes back in its place, whether or not the stream had already
+    /// closed.
     pub async fn read_owned(&self, buf: BytesMut) -> StreamResult<(BytesMut, usize)> {
-        match self.0.byte_state.as_ref().unwrap().begin_pull_into(buf) {
-            PullIntoOutcome::Ready(buf, n) => Ok((buf, n)),
-            PullIntoOutcome::Errored(err) => Err(err),
-            PullIntoOutcome::Registered(rx) => rx.await.unwrap_or_else(|_canceled| {
-                Err(StreamError::from(
-                    "stream dropped before the read completed",
-                ))
-            }),
-        }
+        self.0.byte_stream().read_owned(buf).await
     }
 
     pub fn release_lock(self) -> ReadableStream<Bytes, Source, ByteStream, Unlocked> {
@@ -315,7 +337,6 @@ where
             command_tx: self.0.command_tx.clone(),
             queue_total_size: self.0.queue_total_size.clone(),
             high_water_mark: self.0.high_water_mark.clone(),
-            desired_size: self.0.desired_size.clone(),
             closed: self.0.closed.clone(),
             errored: self.0.errored.clone(),
             locked: self.0.locked.clone(),
@@ -335,237 +356,204 @@ impl<Source, LockState> Drop for ReadableStreamBYOBReader<Source, LockState> {
 }
 
 // ----------- Byte Stream Task Implementation -----------
-async fn readable_byte_stream_task<Source>(
-    byte_state: SharedPtr<ByteStreamState<Source>>,
-    mut command_rx: UnboundedReceiver<StreamCommand<Bytes>>,
-    mut controller: ReadableByteStreamController,
-) where
-    Source: ReadableByteSource,
-{
-    let _ = byte_state.start_source(&controller).await;
+struct CancelRequest {
+    reason: Option<String>,
+    completion: oneshot::Sender<StreamResult<()>>,
+}
 
-    // Pending read requests queued while no data is available
-    let mut pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<Bytes>>>> = VecDeque::new();
-    let mut cancelled = false;
+/// Drives `start()` or `pull()` until it settles or `cancel` is dropped, whichever is first.
+///
+/// Returning on cancel drops the source's future, which gives up its borrow of the source. That is
+/// what lets the task call `source.cancel()` without waiting for a stuck `start()` or `pull()`.
+/// Cancellation is checked first, so a call that fails at the same moment cannot win.
+async fn unless_cancelled(
+    call: impl Future<Output = StreamResult<()>>,
+    cancel: oneshot::Receiver<()>,
+) -> StreamResult<()> {
+    pin_mut!(call);
+    match select(cancel, call).await {
+        Either::Left(_) => Ok(()),
+        Either::Right((result, _)) => result,
+    }
+}
 
-    loop {
-        let pull_fut = poll_fn(|cx| byte_state.poll_pull_needed(cx)).fuse();
-        let serve_fut = poll_fn(|cx| byte_state.poll_serve_needed(cx)).fuse();
-        let cmd_fut = command_rx.next().fuse();
-        futures::pin_mut!(pull_fut, serve_fut, cmd_fut);
+/// Owns the source and calls it. Reads and controller calls act on the shared state directly, so
+/// they never wait for this task.
+struct ByteStreamTask<Source> {
+    state: SharedPtr<ByteStreamState>,
+    command_rx: UnboundedReceiver<StreamCommand<Bytes>>,
 
-        futures::select! {
-            // 1️⃣ Pull data from source if needed
-            _ = pull_fut => {
-                if byte_state.closed.load(std::sync::atomic::Ordering::Acquire)
-                    || byte_state.errored.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    // Don't break immediately - continue to process pending reads
-                    continue;
-                }
+    /// Absent while a `source_call` or the `cancel_call` has it, and once the stream has ended.
+    source: Option<Source>,
+    /// The `start()` or `pull()` in flight.
+    source_call: Option<PlatformBoxFuture<'static, (Source, StreamResult<()>)>>,
+    /// Dropping this stops the `source_call`, which then returns the source.
+    source_call_guard: Option<oneshot::Sender<()>>,
+    /// A cancel waiting for the source to come back.
+    cancel_request: Option<CancelRequest>,
+    cancel_call: Option<PlatformBoxFuture<'static, ()>>,
+    handles_dropped: bool,
+}
 
-                let mut source = match byte_state.source.lock().take() {
-                    Some(s) => s,
-                    None => {
-                        // No source available, but continue to handle commands
-                        continue;
-                    }
-                };
+impl<Source: ReadableByteSource> ByteStreamTask<Source> {
+    fn new(
+        mut source: Source,
+        state: SharedPtr<ByteStreamState>,
+        command_rx: UnboundedReceiver<StreamCommand<Bytes>>,
+    ) -> Self {
+        let (guard, cancelled) = oneshot::channel();
+        let mut controller = ReadableByteStreamController::new(state.clone());
+        let start = Box::pin(async move {
+            let result = unless_cancelled(source.start(&mut controller), cancelled).await;
+            (source, result)
+        });
+        Self {
+            state,
+            command_rx,
+            source: None,
+            source_call: Some(start),
+            source_call_guard: Some(guard),
+            cancel_request: None,
+            cancel_call: None,
+            handles_dropped: false,
+        }
+    }
 
-                byte_state.mark_pull_started();
+    async fn run(mut self) {
+        poll_fn(|cx| self.poll(cx)).await
+    }
 
-                let size_before = byte_state.buffer_size();
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.handle_commands(cx);
+        if self.is_abandoned() {
+            return self.finish();
+        }
 
-                let made_progress = match source.pull(&mut controller).await {
-                    Ok(()) => {
-                        // The source produces by enqueueing into the controller; a grown buffer is
-                        // the spec's [[pullAgain]] edge (see mark_pull_completed). Capture it before
-                        // draining reads, which shrink the buffer back.
-                        let made_progress = byte_state.buffer_size() > size_before;
-                        if made_progress {
-                            while let Some(completion) = pending_reads.pop_front() {
-                                match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
-                                    Some(Ok(None)) => {
-                                        let _ = completion.send(Ok(None));
-                                    }
-                                    Some(Ok(Some(chunk))) => {
-                                        let _ = completion.send(Ok(Some(chunk)));
-                                        break; // Only fulfill one read per pull
-                                    }
-                                    Some(Err(err)) => {
-                                        let _ = completion.send(Err(err));
-                                    }
-                                    None => {
-                                        pending_reads.push_front(completion);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+        self.poll_source_call(cx);
+        self.poll_cancel(cx);
+        if self.is_abandoned() {
+            return self.finish();
+        }
 
-                        // EOF is explicit: the source signals it with controller.close().
-                        if byte_state.is_closed() {
-                            while let Some(completion) = pending_reads.pop_front() {
-                                let _ = completion.send(Ok(None));
-                            }
-                        }
-
-                        // The source may error via controller.error() while pull() still returns
-                        // Ok. That doesn't hit the Err arm below, so parked reads must be rejected
-                        // here or they strand forever.
-                        if byte_state.errored.load(std::sync::atomic::Ordering::Acquire) {
-                            let error = byte_state
-                                .error
-                                .lock()
-                                .clone()
-                                .unwrap_or_else(|| "Stream errored".into());
-                            while let Some(completion) = pending_reads.pop_front() {
-                                let _ = completion.send(Err(error.clone()));
-                            }
-                        }
-
-                        made_progress
-                    }
-                    Err(err) => {
-                        byte_state.error(err.clone());
-                        while let Some(completion) = pending_reads.pop_front() {
-                            let _ = completion.send(Err(err.clone()));
-                        }
-                        false
-                    }
-                };
-
-                byte_state.mark_pull_completed(made_progress);
-
-                // Return source to state if still open and no error
-                if !byte_state.closed.load(std::sync::atomic::Ordering::Acquire)
-                    && !byte_state.errored.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    *byte_state.source.lock() = Some(source);
-                }
-                // Note: Don't break here even if closed/errored - continue to handle commands
-            }
-
-            // 2️⃣ Serve parked reads from an out-of-band enqueue/close/error. The pull branch only
-            // drains pending_reads after a pull that grew the buffer; a push-model source produces
-            // outside any pull, so its enqueue (or terminal close/error) must be able to hand data
-            // — or EOF/error — to a read already parked here. Mirrors the cmd branch's immediate
-            // read, popping FIFO until the buffer runs dry (then the read stays parked).
-            _ = serve_fut => {
-                while let Some(completion) = pending_reads.pop_front() {
-                    match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
-                        Some(Ok(Some(chunk))) => {
-                            let _ = completion.send(Ok(Some(chunk)));
-                        }
-                        Some(Ok(None)) => {
-                            let _ = completion.send(Ok(None));
-                        }
-                        Some(Err(err)) => {
-                            let _ = completion.send(Err(err));
-                        }
-                        None => {
-                            pending_reads.push_front(completion);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 3️⃣ Handle Read commands
-            cmd = cmd_fut => {
-                match cmd {
-                    Some(StreamCommand::Read { completion }) => {
-                        // Error state
-                        if byte_state.errored.load(Ordering::Acquire) {
-                            let error = byte_state.error.lock()
-                                .clone()
-                                .unwrap_or_else(|| "Stream errored".into());
-                            let _ = completion.send(Err(error));
-                            continue;
-                        }
-
-                        // Closed and no data
-                        if byte_state.closed.load(Ordering::Acquire) && byte_state.is_buffer_empty() {
-                            let _ = completion.send(Ok(None));
-                            continue;
-                        }
-
-                        // Attempt immediate read
-                        match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
-                            Some(Ok(None)) => {
-                                let _ = completion.send(Ok(None));
-                            }
-                            Some(Ok(Some(chunk))) => {
-                                let _ = completion.send(Ok(Some(chunk)));
-                            }
-                            Some(Err(err)) => {
-                                let _ = completion.send(Err(err));
-                            }
-                            None => {
-                                // No data available
-                                if byte_state.closed.load(Ordering::Acquire) {
-                                    // Stream is closed and no data - return EOF
-                                    let _ = completion.send(Ok(None));
-                                } else {
-                                    // Queue read and trigger pull immediately
-                                    pending_reads.push_back(completion);
-                                    if !byte_state.errored.load(Ordering::Acquire) {
-                                        byte_state.maybe_trigger_pull();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some(StreamCommand::Cancel { reason, completion }) => {
-                        cancelled = true;
-                        // A closed stream can still hold a chunk that an abandoned read gave
-                        // back, and cancel_source leaves a closed stream alone.
-                        if byte_state.is_closed() {
-                            while let Some(Ok(Some(_))) =
-                                poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never()
-                            {}
-                        }
-                        let cancel_result = byte_state.cancel_source(reason).await;
-                        // cancel_source closed the stream; resolve reads already queued
-                        // in this task with EOF, and keep the task alive so later reads
-                        // also get EOF rather than a dropped-task error.
-                        while let Some(tx) = pending_reads.pop_front() {
-                            let _ = tx.send(Ok(None));
-                        }
-                        let _ = completion.send(cancel_result);
-                    }
-                    // cancel() discards the queue, and this chunk belongs to it.
-                    Some(StreamCommand::Unread { .. }) if cancelled => {}
-                    Some(StreamCommand::Unread { chunk }) => {
-                        // The queue only takes chunks at the back, so what is queued goes back in
-                        // behind this one.
-                        let mut queued = Vec::new();
-                        while !byte_state.is_buffer_empty() {
-                            match poll_fn(|cx| byte_state.poll_read_chunk(cx)).now_or_never() {
-                                Some(Ok(Some(next))) => queued.push(next),
-                                _ => break,
-                            }
-                        }
-                        byte_state.enqueue_bytes(chunk);
-                        for next in queued {
-                            byte_state.enqueue_bytes(next);
-                        }
-                    }
-                    None => {
-                        // Command channel closed - exit only if no pending reads
-                        if pending_reads.is_empty() {
-                            break;
-                        }
-                        // If we have pending reads but stream is closed, fulfill them with EOF
-                        if byte_state.closed.load(Ordering::Acquire) {
-                            while let Some(completion) = pending_reads.pop_front() {
-                                let _ = completion.send(Ok(None));
-                            }
-                            break;
-                        }
-                    }
-                }
+        if self.start_pull_if_needed(cx) {
+            self.poll_source_call(cx);
+            if self.source_call.is_none() {
+                // The pull settled at once. Yield before the next one, so that a source which is
+                // always ready does not starve the executor.
+                cx.waker().wake_by_ref();
             }
         }
+        Poll::Pending
+    }
+
+    /// Nobody can read any more. A cancel that was requested first still runs to its end.
+    fn is_abandoned(&self) -> bool {
+        self.handles_dropped && self.cancel_request.is_none() && self.cancel_call.is_none()
+    }
+
+    /// Ends the task, which drops the source. Closing tells a controller kept outside it.
+    fn finish(&mut self) -> Poll<()> {
+        let _ = self.state.cancel();
+        Poll::Ready(())
+    }
+
+    fn handle_commands(&mut self, cx: &mut Context<'_>) {
+        while !self.handles_dropped {
+            match self.command_rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
+                    match self.state.cancel() {
+                        Some(result) => {
+                            // The stream can end while a pull is still running. Dropping the pull
+                            // gives back a buffer that it holds, and only then is one kept
+                            // elsewhere given up.
+                            self.source_call_guard = None;
+                            self.poll_source_call(cx);
+                            self.state.give_up_lent_buffers();
+                            let _ = completion.send(result);
+                        }
+                        None => {
+                            self.cancel_request = Some(CancelRequest { reason, completion });
+                            self.source_call_guard = None;
+                        }
+                    }
+                }
+                // Only a default stream's reads go through its task.
+                Poll::Ready(Some(StreamCommand::Read { .. } | StreamCommand::Unread { .. })) => {}
+                Poll::Ready(None) => self.handles_dropped = true,
+                Poll::Pending => break,
+            }
+        }
+    }
+
+    fn poll_source_call(&mut self, cx: &mut Context<'_>) {
+        let Some(call) = self.source_call.as_mut() else {
+            return;
+        };
+        if let Poll::Ready((source, result)) = call.as_mut().poll(cx) {
+            self.source_call = None;
+            self.source_call_guard = None;
+            match result {
+                Ok(()) => {
+                    self.source = Some(source);
+                    self.state.mark_started();
+                }
+                Err(err) => self.state.error(err),
+            }
+        }
+    }
+
+    fn poll_cancel(&mut self, cx: &mut Context<'_>) {
+        if self.source_call.is_some() {
+            return;
+        }
+        if let Some(CancelRequest { reason, completion }) = self.cancel_request.take() {
+            // The pull has been dropped, along with any request it held. One kept elsewhere may
+            // never come back.
+            self.state.give_up_lent_buffers();
+            let source = self.source.take();
+            self.cancel_call = Some(Box::pin(async move {
+                let result = match source {
+                    Some(mut source) => source.cancel(reason).await,
+                    None => Ok(()),
+                };
+                let _ = completion.send(result);
+            }));
+        }
+        let cancel_call = self.cancel_call.as_mut();
+        if cancel_call.is_some_and(|call| call.as_mut().poll(cx).is_ready()) {
+            self.cancel_call = None;
+        }
+    }
+
+    /// Returns whether a pull started.
+    fn start_pull_if_needed(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.source_call.is_some() {
+            return false;
+        }
+        let pull = self.state.poll_pull(cx.waker());
+        // Checked after the waker is in place, so that a stream which ends later wakes this task.
+        if self.state.has_ended() {
+            self.source = None;
+        }
+        let Some(mut source) = self.source.take_if(|_| pull) else {
+            return false;
+        };
+        let (guard, cancelled) = oneshot::channel();
+        let mut controller = ReadableByteStreamController::new(self.state.clone());
+        self.source_call_guard = Some(guard);
+        self.source_call = Some(Box::pin(async move {
+            let result = unless_cancelled(source.pull(&mut controller), cancelled).await;
+            (source, result)
+        }));
+        true
+    }
+}
+
+impl<Source> Drop for ByteStreamTask<Source> {
+    fn drop(&mut self) {
+        // A task that ends with the stream still open died early: it panicked, or its runtime
+        // dropped it. Otherwise the error is ignored.
+        self.state.error(StreamError::TaskDropped);
+        self.state.give_up_lent_buffers();
     }
 }

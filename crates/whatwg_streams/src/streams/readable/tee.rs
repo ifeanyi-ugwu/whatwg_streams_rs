@@ -292,9 +292,8 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
 impl ReadableByteSource for TeeSource<Bytes> {
     async fn pull(&mut self, _controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         // Identical to the default branch: signal the coordinator and return. This pull
-        // enqueues nothing, so the byte task's pull gate (edge-triggered on buffer growth
-        // — see mark_pull_completed) does not re-arm, so no busy loop. The coordinator's
-        // out-of-band enqueue then reaches a parked read via the byte task's serve gate.
+        // enqueues nothing, and is not repeated until another read or the coordinator's
+        // enqueue asks for more.
         self.pull_signal.signal();
         Ok(())
     }

@@ -1,135 +1,117 @@
 # How a byte read is delivered
 
-This explains how the byte stream gets data to a reader — the paths a chunk can
-take from the source's `enqueue` to a waiting `read()` — and why a **default**
-reader needs a wakeup that a **BYOB** reader does not.
-
-The interesting case is a **push-model** source: one whose `pull()` produces
-nothing and that `enqueue`s later, out of band, from another task (a captured
-controller clone — the byte controller's `enqueue`/`close`/`error` take `&self`
-precisely so a captured clone can drive the stream). That case exercises every
-delivery path.
+This explains how bytes get from a source's `enqueue` to a waiting read, what happens to
+them if the read is dropped, and when the source is pulled.
 
 ## The picture
 
-A byte stream has a **buffer** (the shelf), the **byte task** (the clerk — the
-only thing that runs `pull()` and the only thing that serves *default* readers),
-and three "doorbells."
+A byte stream has one shared state behind one lock, and one task that owns the source.
 
 ```
-                    ┌──────────── shared ByteStreamState ─────┐
-   SOURCE ─enqueue─►│  buffer:      [ ][ ][ ]                 │
-  (produces)   │    │  read_wakers  = doorbell A              │
-               │    │  serve gate   = doorbell B  (the task)  │
-               │    │  pull gate    = doorbell C  (the task)  │
-   enqueue rings└───┤                                         │
-   A and B          └──▲──────────────▲──────────────────▲────┘
-                       │ polls buffer  │ serve gate wakes │ pull gate
-                       │ (note A)      │ the task         │ wakes the task
-              ┌────────┴─────┐   ┌──────┴──────────────────┴──┐
-              │ BYOB READER  │   │  BYTE TASK (the clerk)      │
-              │ poll_read_   │   │  select!{ pull, serve, cmd }│
-              │ into: drains │   │  pending_reads = [ … ]  ◄───┼─ default
-              │ buffer itself│   │  drained by pull-grow OR    │  readers'
-              └──────────────┘   │  the serve gate             │  tickets
-                                 └─────────────────────────────┘
+              ┌────────────── ByteStreamState (one lock) ──────────────┐
+  CONTROLLER  │  queue:      [ ][ ][ ]                                 │   READS
+  enqueue ───►│  waiting:    reads in line, oldest first               │◄─── read()
+  close       │  delivered:  bytes set aside for reads not yet polled  │     read_owned()
+  error       │  state:      Readable → Closing → Closed, or Errored   │     next()
+              │  needs_pull                                            │     AsyncRead
+              └───────────────────────────┬────────────────────────────┘
+                                          │ wakes when a pull is wanted
+                                 ┌────────▼────────┐
+                                 │    BYTE TASK    │◄─── cancel()
+                                 │ owns the source │
+                                 └─────────────────┘
 ```
 
-Metaphor → code, so nothing here is hand-wavy:
+Reads and controller calls act on the state directly. The task only calls `start()`,
+`pull()` and `cancel()`, so a pull that takes a long time does not hold up a read whose
+bytes are already there. It also does not matter whether the source enqueues inside `pull()`
+or from another task through a captured controller.
 
-| Metaphor | Real thing |
+## One line for every kind of read
+
+A default `read()`, a BYOB `read(&mut [u8])`, a `read_owned` and an `AsyncRead` poll all
+do the same thing:
+
+1. If bytes are queued and nobody is ahead, take them and return.
+2. If the stream has closed or errored, return that.
+3. Otherwise join the line and wait.
+
+`enqueue` puts its chunk in the queue and serves the line from the front, under the same
+lock. The bytes of a read that was waiting move to `delivered`, and the read picks them up
+when it is next polled. They stop counting towards `desired_size` as soon as they move.
+
+The kinds differ in how much they take:
+
+| read | takes |
 | --- | --- |
-| shelf | `ByteStreamState.buffer` (`VecDeque<Bytes>`) |
-| clerk | the byte task — `readable_byte_stream_task`'s `select!` loop |
-| doorbell A | `read_wakers`, woken by `wake_readers()` |
-| doorbell B (serve gate) | `serve_pending` + `serve_waker`, via `notify_serve` / `poll_serve_needed` |
-| doorbell C (pull gate) | `needs_pull` + `pull_waker`, via `maybe_trigger_pull` / `poll_pull_needed` |
-| waiting list | the task-local `pending_reads: VecDeque<oneshot::Sender<…>>` |
+| default `read()`, `next()` | one queued chunk, whole and uncopied |
+| BYOB `read`, `read_owned`, `AsyncRead`, with bytes already queued | as much as fits, across chunks |
+| the same, after waiting | as much as fits of one chunk |
 
-## Two mailboxes
+## Dropping a read loses nothing
 
-There are two ways a reader picks up data, and this asymmetry is the whole reason
-default readers need doorbell B:
+A dropped read leaves the line. If bytes had already been set aside for it, they go back into
+the queue, or straight to the next read in line. This is one step under the lock, so a read that
+starts afterwards cannot see later bytes first.
 
-- A **BYOB / `AsyncRead`** reader polls the shared state directly
-  (`poll_read_into`), which registers a `read_waker`. It watches the buffer; an
-  enqueue rings doorbell A and it drains the buffer itself.
-- A **default** reader sends a `StreamCommand::Read` to the task and awaits a
-  **oneshot**. When the buffer is empty the task parks that oneshot sender in its
-  own **`pending_reads`**. The reader is woken *only* when the task completes that
-  oneshot — its "waiting ticket" lives *inside the task*, invisible to a bare
-  buffer waker.
+Bytes that come back go where they were in the stream, ahead of everything that came after
+them. So if several reads are dropped, the order they are dropped in does not matter. Bytes
+that another read already has are not taken away from it: with several reads in flight, bytes
+that come back from the first can arrive after bytes the second already has.
 
-## Three delivery paths
+`cancel()` and `error()` discard the queue, and bytes that come back after either are
+discarded with it.
 
-**1. In-pull drain (pull-model source).** The source produces *inside* `pull()`.
+## A buffer lent to the source
 
-1. Default reader sends `Read`; buffer empty → parked in `pending_reads`; the pull
-   gate is armed.
-2. The task runs `pull()`, which enqueues into the buffer right then.
-3. The pull returns, the task sees the buffer grew, and drains `pending_reads`
-   from the buffer. ✅
+`read_owned` waits in line together with its buffer. `byob_request()` lends that buffer to the
+source, and the read keeps its place while it is out:
 
-The data landed *while the task was handling the pull*, so the "buffer grew during
-the pull" drain hands it out immediately.
+- `respond(n)` completes the read with the bytes in its own buffer, with no copy.
+- `respond(0)`, or more bytes than the buffer holds, returns an error, and the read goes back to
+  waiting with its buffer. End of stream is `close()`, never `respond(0)`.
+- Dropping the request also gives the buffer back.
+- Bytes enqueued in the meantime wait in the queue, since handing them to a later read would
+  put that read ahead of this one.
 
-**2. Serve gate (out-of-band enqueue / close / error).** The source produces
-*outside* any pull — a push-model source enqueuing from another task, or an
-out-of-band `close`/`error`.
+If the stream closes while a buffer is out, the read ends once the request is answered with
+`respond(0)` or dropped. `cancel()` does not wait for that, before the stream closes or after. It
+drops a pull that is still running, which gives back a buffer the pull was holding. If the source
+holds the request outside `pull()`, the read ends with an empty buffer.
 
-1. Default reader sends `Read`; buffer empty → parked in `pending_reads`; the pull
-   gate fires a no-op `pull()` that produces nothing, and the task parks.
-2. Later, `enqueue("pushed")` runs on a captured controller: it appends to the
-   buffer, rings doorbell A (for any BYOB watcher), **and rings doorbell B —
-   `notify_serve` — waking the task's serve gate.**
-3. The task's serve branch drains `pending_reads` from the current buffer, and the
-   read completes. ✅ (`close`/`error` ring the serve gate too, so a parked read
-   gets EOF / the error rather than hanging.)
+If the task dies, no buffer is waited for either. A read whose buffer is out then gets the error,
+or, on a stream that had closed, any bytes still queued and after them the end of the stream.
 
-Doorbell B is the wire that makes push-model default readers work: without it, an
-out-of-band enqueue rings only doorbell A, which a default reader never
-registered, so the parked read would sleep forever with its data on the shelf.
+## When the source is pulled
 
-**3. Direct state poll (BYOB / `AsyncRead`).** The reader polls `poll_read_into`
-and registers a `read_waker`. An enqueue rings doorbell A and the reader drains the
-buffer itself — it never uses `pending_reads` or the serve gate.
+A pull has to be *asked for* and *justified*.
 
-## Why the serve gate is a separate doorbell from the pull gate
+It is asked for where the spec runs `CallPullIfNeeded`: after `start()`, when a read joins the
+line, when a read takes from the queue, on `enqueue` and on `respond`. Asking sets `needs_pull`.
 
-They answer different questions:
+It is justified if a read is waiting and nothing is queued, at any high-water mark, or if the
+queue is below the high-water mark. The default mark is 0, which leaves waiting reads as the only
+reason. Reads and queued bytes wait at the same time only behind a lent buffer, and those reads
+need the buffer back before they need more bytes.
 
-- The **pull gate** (`mark_pull_completed` / `needs_pull`) answers **"should the
-  task pull *again*?"** — re-armed only by progress (an enqueue during a pull), so
-  a progress-less `pull()` parks instead of busy-looping (see the pull-gate note in
-  `WPT_COVERAGE.md`).
-- The **serve gate** (`notify_serve` / `serve_pending`) answers **"should the task
-  *wake up to hand out* already-buffered data?"** — rung by every out-of-band
-  `enqueue`/`close`/`error`.
+The task looks at `needs_pull` when no pull is running, clears it, and pulls if that is
+justified. Two things follow:
 
-Folding the second into the first would be wrong: arming the pull gate on an
-enqueue would fire a real `pull()` (a no-op for a push source) instead of just
-serving the read. Two questions, two doorbells.
+- A pull that produces nothing is not repeated, even though the read that wanted it still
+  waits. An idle source is called once, and then has to enqueue when it has something. Polling
+  the same read again, or getting a buffer back from a dropped request, does not ask again.
+- A read that arrives while a pull is running is not forgotten. Its request is still set when
+  the pull ends.
 
-## Delivery matrix
+## Closing
 
-| source | reader | path | result |
-| --- | --- | --- | --- |
-| pull-model | default | in-pull drain | ✅ |
-| pull-model | BYOB / AsyncRead | direct state poll | ✅ |
-| push-model | BYOB / AsyncRead | direct state poll (doorbell A) | ✅ |
-| push-model | default, push-then-read | cmd branch (buffer already full) | ✅ |
-| push-model | default, read-then-push | **serve gate (doorbell B)** | ✅ |
-
-The last row is the one that mattered: read-before-push is the *normal* ordering
-for a push source (the consumer waits for data), and it is served by the serve
-gate. Regression tests: `push_model_default_reader_is_served` (data) and
-`push_model_default_reader_gets_eof_on_out_of_band_close` (terminal).
+`close()` with bytes still queued moves the stream to `Closing`. Nothing more can be
+enqueued and the source is not pulled again, but the queue can still be read, `closed()`
+stays pending, and `error()` and `cancel()` still apply. The read that empties the queue moves
+it to `Closed`. Nothing changes the state after `Closed` or `Errored`.
 
 ## A note on the tee
 
-A byte `tee` branch is fed by the coordinator, which enqueues from a separate task
-— itself a push producer. The branch source's `pull()` is a pure signal that asks
-the coordinator for a chunk; the coordinator's out-of-band enqueue then reaches the
-branch's parked read through the serve gate (delivery path 2), exactly like any
-other push source. So a byte tee branch needs no special handling — its `pull()` is
-the same plain signal as a default-stream tee branch.
+A byte `tee` branch is a push source. Its `pull()` signals the coordinator and enqueues
+nothing, and the coordinator later enqueues into the branch from outside. That is the case
+described above as an idle source: one signal per request, then a wait.

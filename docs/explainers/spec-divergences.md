@@ -2,7 +2,7 @@
 
 This library reproduces the spec's **behaviour**, not JavaScript's **idioms** — that
 distinction, and the long list of idiom-only WPT tests skipped because of it, lives in
-[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In three places it goes
+[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In four places it goes
 further and *deliberately* differs from a literal reading of the spec, because there the spec's own
 behaviour is either **worse for users** or **unreachable** through a Rust API. Each is a considered
 choice, pinned by a test. The ledger carries a one-line conformance entry for each; the reasoning
@@ -125,3 +125,28 @@ the pinning test, `pipe_to_empty_source_into_closed_dest_rejects`.
 **Verdict:** the louder behaviour is arguably the more helpful one. Piping into an already-closed
 destination is almost always a programming mistake; this impl surfaces it as an error rather than
 silently reporting success because the source happened to be empty.
+
+## 4. Byte streams: an enqueue does not take a lent buffer back
+
+`byob_request()` lends a waiting read's buffer to the source. The source can enqueue a chunk before
+it responds, from the same `pull()` or from another task. **What happens to the request?**
+
+| | the request | the chunk |
+| --- | --- | --- |
+| **Spec** | invalidated, so a later `respond()` throws a `TypeError` | goes to the waiting read |
+| **This impl** | still valid, so `respond()` succeeds | waits in the queue, behind the bytes of the response |
+
+**Why the spec invalidates it:** the chunk completes the read, and completing it needs the buffer.
+JavaScript can transfer an `ArrayBuffer` away from code that still holds a view of it, and the view
+is then detached.
+
+**Why this impl does not:** the source owns the `BytesMut` while the request is out, and nothing can
+take it from its owner. Invalidating the request would leave the read to complete without its
+buffer, and would lose what the source had written.
+
+**What it means for a source:** dropping the request gives the buffer back, and the read then
+completes from the queue as it would in the spec. A source that enqueues and keeps the request holds
+that read up, and every read behind it, until it responds or drops the request.
+
+**Verdict:** no byte is lost or reordered, and the call that throws in the spec succeeds here. Pinned
+by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.

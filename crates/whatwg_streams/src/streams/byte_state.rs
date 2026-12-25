@@ -1,780 +1,753 @@
 use super::{
-    byte_source_trait::ReadableByteSource, error::StreamError,
-    readable::ReadableByteStreamController,
+    error::StreamError,
+    shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
-use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
-use bytes::{Buf, Bytes, BytesMut};
-use futures::{channel::oneshot, future::poll_fn};
+use crate::platform::SharedPtr;
+use bytes::{Bytes, BytesMut};
+use futures::future::poll_fn;
 use parking_lot::Mutex;
 use std::{
-    collections::VecDeque,
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-    task::{Context, Poll, Waker},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    mem,
+    task::{Context, Poll, Waker, ready},
 };
 
-// A BYOB read that handed its owned buffer to the stream and is waiting for the
-// source to fill it (the Rust analog of a transferred ArrayBuffer). The buffer is
-// owned here for the duration, never aliased, and moves back to the reader through
-// `completion`.
-pub struct PendingPullInto {
-    buf: BytesMut,
-    completion: oneshot::Sender<Result<(BytesMut, usize), StreamError>>,
+/// What the task, the controllers and the readers of one byte stream all share.
+///
+/// Everything that describes the stream is behind one lock, so that each call takes effect whole:
+/// a chunk goes to a waiting read, or back into the queue, with no moment in between.
+///
+/// No waker is woken and no chunk is dropped under that lock. Either can run user code that calls
+/// back into the stream.
+pub struct ByteStreamState {
+    inner: Mutex<ByteInner>,
+    ready_wakers: WakerSet,
+    closed_wakers: WakerSet,
 }
 
-impl PendingPullInto {
-    pub(crate) fn buf(&self) -> &[u8] {
-        &self.buf
-    }
-
-    pub(crate) fn buf_mut(&mut self) -> &mut [u8] {
-        &mut self.buf
-    }
-
-    pub(crate) fn buf_len(&self) -> usize {
-        self.buf.len()
-    }
-
-    // Hand the buffer back to the reader, filled in [..n].
-    pub(crate) fn complete(self, n: usize) {
-        let _ = self.completion.send(Ok((self.buf, n)));
-    }
-
-    pub(crate) fn complete_err(self, err: StreamError) {
-        let _ = self.completion.send(Err(err));
-    }
-}
-
-// Outcome of beginning a BYOB owned-buffer read.
-pub enum PullIntoOutcome {
-    // Satisfied synchronously from the queue, or EOF (n == 0 on a closed stream).
-    Ready(BytesMut, usize),
+enum State {
+    Readable,
+    /// `close()` was called with bytes still queued. The spec keeps such a stream "readable" until
+    /// the queue is empty, which is why it can still be errored or cancelled.
+    Closing,
+    /// The queue can still hold bytes here: those an abandoned read gave back.
+    Closed,
     Errored(StreamError),
-    // Registered as pending; the reader awaits the source filling it.
-    Registered(oneshot::Receiver<Result<(BytesMut, usize), StreamError>>),
 }
 
-// Copy up to dst.len() bytes from the front of the queue into dst, popping whole
-// chunks and advancing a partially-consumed front chunk in place (offset math, no
-// byte movement). Returns the number of bytes copied.
-fn drain_queue_into(buffer: &mut VecDeque<Bytes>, dst: &mut [u8]) -> usize {
-    let mut copied = 0;
-    while copied < dst.len() {
-        let Some(front) = buffer.front_mut() else {
-            break;
+struct ByteInner {
+    state: State,
+    high_water_mark: usize,
+    /// Bytes that came back from abandoned reads, by `place`, and then bytes that no read has been
+    /// given yet.
+    queue: VecDeque<Chunk>,
+    /// The bytes in `queue`. Chunks can share memory, so the sum can exceed a `usize`.
+    queued: u64,
+
+    next_read: u64,
+    /// Reads still waiting for bytes, oldest first.
+    waiting: BTreeMap<u64, WaitingRead>,
+    /// Reads whose bytes have come, until they are polled again.
+    delivered: BTreeMap<u64, Delivery>,
+
+    started: bool,
+    cancelled: bool,
+    /// Set wherever the spec runs CallPullIfNeeded, and cleared when the task acts on it. A pull
+    /// that produces nothing leaves it unset, which is what stops an idle source from being pulled
+    /// in a loop.
+    needs_pull: bool,
+    task: Option<Waker>,
+}
+
+struct Chunk {
+    bytes: Bytes,
+    /// The read the bytes were first given to, and how far into its bytes these begin. Reads are
+    /// given bytes in the order of their ids, so this is also the order of the stream.
+    place: Option<(u64, usize)>,
+}
+
+impl Chunk {
+    /// Takes the first `len` bytes off.
+    fn split_to(&mut self, len: usize) -> Self {
+        let first = Self {
+            bytes: self.bytes.split_to(len),
+            place: self.place,
         };
-        let front_len = front.len();
-        let n = std::cmp::min(dst.len() - copied, front_len);
-        dst[copied..copied + n].copy_from_slice(&front[..n]);
-        copied += n;
-        if n == front_len {
-            buffer.pop_front();
-        } else {
-            front.advance(n);
+        if let Some((_, offset)) = &mut self.place {
+            *offset += len;
+        }
+        first
+    }
+}
+
+struct WaitingRead {
+    /// The most bytes the read can take.
+    max: usize,
+    buffer: ReadBuffer,
+    waker: Option<Waker>,
+}
+
+/// The buffer that a waiting `read_owned()` brought with it.
+enum ReadBuffer {
+    /// Another kind of read, or the source never gave the buffer back.
+    None,
+    Held(BytesMut),
+    /// The source is filling it, through a `ByobRequest`.
+    Lent,
+}
+
+impl ReadBuffer {
+    fn held(self) -> Option<BytesMut> {
+        match self {
+            Self::Held(buffer) => Some(buffer),
+            Self::None | Self::Lent => None,
         }
     }
-    copied
 }
 
-// Enhanced byte state that handles both buffering and source pulling
-pub struct ByteStreamState<Source> {
-    // Queue of immutable byte chunks. Bytes shares its backing allocation on
-    // clone (refcount) and slices via offset math, so chunks move through the
-    // queue and out to readers without copying their contents.
-    buffer: Mutex<VecDeque<Bytes>>,
-
-    pub(crate) source: Mutex<Option<Source>>,
-
-    pub(crate) read_wakers: Mutex<Vec<Waker>>,
-    pull_waker: Mutex<Option<Waker>>,
-    // Wakes the byte task to hand buffered data (or a terminal EOF/error) to default reads parked
-    // in its task-local `pending_reads`. enqueue/close/error mutate the shared state directly, out
-    // of any pull, and a parked default read is not one of the state-level `read_wakers` (only BYOB
-    // /AsyncRead reads poll the state directly). Without this a push-model source — one that
-    // enqueues out of band from another task — would strand such a read.
-    serve_waker: Mutex<Option<Waker>>,
-
-    pub(crate) closed: AtomicBool,
-    pub(crate) errored: AtomicBool,
-    pub(crate) error: Mutex<Option<StreamError>>,
-
-    pub(crate) pull_in_progress: AtomicBool,
-    needs_pull: AtomicBool,
-    serve_pending: AtomicBool,
-
-    pub(crate) queue_total_size: AtomicUsize,
-    pub(crate) high_water_mark: AtomicUsize,
-    desired_size: AtomicIsize,
-    start_completed: AtomicBool,
-    start_wakers: Mutex<Vec<Waker>>,
-
-    // BYOB owned-buffer reads waiting for the source to fill them, in FIFO order.
-    // A stream has one reader, but it may pipeline several read_owned calls.
-    pending_pull_intos: Mutex<VecDeque<PendingPullInto>>,
+enum Delivery {
+    /// Bytes out of the queue, which the read copies into its buffer if it has one.
+    Queued {
+        chunk: Chunk,
+        buffer: Option<BytesMut>,
+    },
+    /// The buffer of the read `id`, with the first `len` bytes filled by the source.
+    Filled {
+        id: u64,
+        buffer: BytesMut,
+        len: usize,
+    },
 }
 
-impl<Source> ByteStreamState<Source>
-where
-    Source: ReadableByteSource + 'static,
-{
-    pub fn new(source: Source, high_water_mark: usize) -> SharedPtr<Self> {
+impl Delivery {
+    fn into_chunk(self) -> Chunk {
+        match self {
+            Self::Queued { chunk, .. } => chunk,
+            Self::Filled {
+                id,
+                mut buffer,
+                len,
+            } => Chunk {
+                bytes: buffer.split_to(len).freeze(),
+                place: Some((id, 0)),
+            },
+        }
+    }
+}
+
+/// What to do once the lock is released.
+#[derive(Default)]
+struct Effects {
+    wakers: Vec<Waker>,
+    /// Wakers to drop without waking.
+    spent: Vec<Waker>,
+    discarded: Vec<Bytes>,
+    ready: bool,
+    closed: bool,
+}
+
+/// How a read ended.
+enum Arrival<R> {
+    /// It took from the queue without waiting.
+    Taken(R),
+    Delivered(Delivery),
+    /// End of stream. Holds the read's buffer, if it had waited with one.
+    Eof(Option<BytesMut>),
+}
+
+impl ByteInner {
+    fn is_open(&self) -> bool {
+        matches!(self.state, State::Readable | State::Closing)
+    }
+
+    /// Spec ReadableByteStreamControllerShouldCallPull.
+    fn should_pull(&self) -> bool {
+        self.started
+            && matches!(self.state, State::Readable)
+            && (self.queued < self.high_water_mark as u64
+                // Queued bytes behind a lent buffer are for the reads that wait behind it.
+                || (self.queue.is_empty() && !self.waiting.is_empty()))
+    }
+
+    /// Spec ReadableByteStreamControllerCallPullIfNeeded, up to the pull itself, which is the
+    /// task's to make.
+    fn request_pull(&mut self, effects: &mut Effects) {
+        self.needs_pull = true;
+        if self.should_pull() {
+            effects.wakers.extend(self.task.take());
+        }
+    }
+
+    /// Takes up to `max` bytes off the first chunk.
+    fn take_chunk(&mut self, max: usize) -> Option<Chunk> {
+        let first = self.queue.front_mut()?;
+        let chunk = if first.bytes.len() > max {
+            first.split_to(max)
+        } else {
+            self.queue.pop_front()?
+        };
+        self.queued -= chunk.bytes.len() as u64;
+        Some(chunk)
+    }
+
+    /// Fills `buffer` from as many chunks as it takes. Returns how many bytes it wrote.
+    fn drain_into(&mut self, buffer: &mut [u8], effects: &mut Effects) -> usize {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let Some(Chunk { bytes, .. }) = self.take_chunk(buffer.len() - filled) else {
+                break;
+            };
+            buffer[filled..filled + bytes.len()].copy_from_slice(&bytes);
+            filled += bytes.len();
+            effects.discarded.push(bytes);
+        }
+        filled
+    }
+
+    /// Hands queued bytes to waiting reads, oldest first. Returns whether any were handed out.
+    fn serve(&mut self, effects: &mut Effects) -> bool {
+        let mut served = false;
+        while !self.queue.is_empty() {
+            let Some(mut oldest) = self.waiting.first_entry() else {
+                effects.ready = true;
+                break;
+            };
+            let read = oldest.get_mut();
+            // It cannot take bytes without its buffer, and no later read may overtake it.
+            if matches!(read.buffer, ReadBuffer::Lent) {
+                break;
+            }
+            let max = read.max;
+            let (id, read) = oldest.remove_entry();
+            let Some(mut chunk) = self.take_chunk(max) else {
+                break;
+            };
+            chunk.place.get_or_insert((id, 0));
+            effects.wakers.extend(read.waker);
+            let buffer = read.buffer.held();
+            self.delivered
+                .insert(id, Delivery::Queued { chunk, buffer });
+            served = true;
+        }
+        self.close_if_drained(effects);
+        served
+    }
+
+    fn close_if_drained(&mut self, effects: &mut Effects) {
+        if !self.queue.is_empty() {
+            return;
+        }
+        match self.state {
+            State::Closing => self.end(State::Closed, effects),
+            // Bytes that came back kept these reads from their end of stream.
+            State::Closed => self.wake_waiting(effects),
+            State::Readable | State::Errored(_) => {}
+        }
+    }
+
+    /// Moves to a state that nothing leaves. The waiting reads see it when they are next polled.
+    fn end(&mut self, state: State, effects: &mut Effects) {
+        self.state = state;
+        effects.closed = true;
+        self.wake_waiting(effects);
+        effects.wakers.extend(self.task.take());
+    }
+
+    fn wake_waiting(&mut self, effects: &mut Effects) {
+        let reads = self.waiting.values_mut();
+        effects.wakers.extend(reads.filter_map(|r| r.waker.take()));
+    }
+
+    fn clear_queue(&mut self, effects: &mut Effects) {
+        let chunks = self.queue.drain(..);
+        effects.discarded.extend(chunks.map(|chunk| chunk.bytes));
+        self.queued = 0;
+    }
+
+    /// Puts back bytes that an abandoned read had been given, where they were in the stream.
+    fn put_back(&mut self, chunk: Chunk, effects: &mut Effects) {
+        // cancel() and error() discard the queue, and these bytes belong to it.
+        if self.cancelled || matches!(self.state, State::Errored(_)) {
+            effects.discarded.push(chunk.bytes);
+            return;
+        }
+        self.queued += chunk.bytes.len() as u64;
+        let earlier = |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
+        let index = self.queue.partition_point(earlier);
+        self.queue.insert(index, chunk);
+        self.serve(effects);
+    }
+
+    /// Gives a read back the buffer it lent to the source.
+    fn return_buffer(&mut self, id: u64, buffer: BytesMut, effects: &mut Effects) {
+        if let Some(read) = self.waiting.get_mut(&id)
+            && matches!(read.buffer, ReadBuffer::Lent)
+        {
+            read.buffer = ReadBuffer::Held(buffer);
+            if self.serve(effects) {
+                self.request_pull(effects);
+            }
+        }
+    }
+
+    /// Polls a read that is already in line. `waker` is swapped for the one it replaces, which the
+    /// caller drops.
+    fn poll_waiting<R>(
+        &mut self,
+        id: u64,
+        waker: &mut Option<Waker>,
+        effects: &mut Effects,
+    ) -> Poll<StreamResult<Arrival<R>>> {
+        if let Some(delivery) = self.delivered.remove(&id) {
+            return Poll::Ready(Ok(Arrival::Delivered(delivery)));
+        }
+        let Entry::Occupied(mut entry) = self.waiting.entry(id) else {
+            unreachable!("a read stays in line until it is polled to its end or dropped");
+        };
+        let error = match &self.state {
+            State::Errored(err) => Some(err.clone()),
+            // A read whose buffer is with the source waits to get it back.
+            State::Closed
+                if self.queue.is_empty() && !matches!(entry.get().buffer, ReadBuffer::Lent) =>
+            {
+                None
+            }
+            _ => {
+                mem::swap(&mut entry.get_mut().waker, waker);
+                return Poll::Pending;
+            }
+        };
+        let read = entry.remove();
+        effects.spent.extend(read.waker);
+        Poll::Ready(match error {
+            Some(err) => Err(err),
+            None => Ok(Arrival::Eof(read.buffer.held())),
+        })
+    }
+}
+
+impl ByteStreamState {
+    pub(crate) fn new(high_water_mark: usize) -> SharedPtr<Self> {
         SharedPtr::new(Self {
-            buffer: Mutex::new(VecDeque::new()),
-            source: Mutex::new(Some(source)),
-            read_wakers: Mutex::new(Vec::new()),
-            pull_waker: Mutex::new(None),
-            serve_waker: Mutex::new(None),
-            closed: AtomicBool::new(false),
-            errored: AtomicBool::new(false),
-            error: Mutex::new(None),
-            pull_in_progress: AtomicBool::new(false),
-            needs_pull: AtomicBool::new(false),
-            serve_pending: AtomicBool::new(false),
-            queue_total_size: AtomicUsize::new(0),
-            high_water_mark: AtomicUsize::new(high_water_mark),
-            desired_size: AtomicIsize::new(high_water_mark as isize),
-            start_completed: AtomicBool::new(false),
-            start_wakers: Mutex::new(Vec::new()),
-            pending_pull_intos: Mutex::new(VecDeque::new()),
+            inner: Mutex::new(ByteInner {
+                state: State::Readable,
+                high_water_mark,
+                queue: VecDeque::new(),
+                queued: 0,
+                next_read: 0,
+                waiting: BTreeMap::new(),
+                delivered: BTreeMap::new(),
+                started: false,
+                cancelled: false,
+                needs_pull: false,
+                task: None,
+            }),
+            ready_wakers: WakerSet::new(),
+            closed_wakers: WakerSet::new(),
         })
     }
 
-    // Registers `cx` and returns false while start() is still running, so reads
-    // park until the source has had a chance to seed the queue.
-    fn poll_start_ready(&self, cx: &mut Context<'_>) -> bool {
-        if self.start_completed.load(Ordering::Acquire) {
-            return true;
+    fn update<R>(&self, change: impl FnOnce(&mut ByteInner, &mut Effects) -> R) -> R {
+        let mut effects = Effects::default();
+        let result = change(&mut self.inner.lock(), &mut effects);
+        if effects.closed {
+            self.closed_wakers.wake_all();
         }
-        let mut wakers = self.start_wakers.lock();
-        // Recheck under the lock to avoid racing mark_start_completed.
-        if self.start_completed.load(Ordering::Acquire) {
-            return true;
+        if effects.closed || effects.ready {
+            self.ready_wakers.wake_all();
         }
-        let waker = cx.waker();
-        if !wakers.iter().any(|w| w.will_wake(waker)) {
-            wakers.push(waker.clone());
+        for waker in effects.wakers {
+            waker.wake();
         }
-        false
+        result
     }
 
-    fn take_error(&self) -> StreamError {
-        self.error
-            .lock()
-            .clone()
-            .unwrap_or_else(|| "Stream errored".into())
-    }
+    // ----------- For the controllers -----------
 
-    fn register_read_waker(&self, cx: &mut Context<'_>) {
-        let mut wakers = self.read_wakers.lock();
-        let waker = cx.waker();
-        if !wakers.iter().any(|w| w.will_wake(waker)) {
-            wakers.push(waker.clone());
+    pub(crate) fn desired_size(&self) -> Option<isize> {
+        let inner = self.inner.lock();
+        match inner.state {
+            State::Errored(_) => None,
+            State::Closed => Some(0),
+            State::Readable | State::Closing => {
+                Some(remaining_capacity(inner.high_water_mark, inner.queued))
+            }
         }
     }
 
-    // BYOB read: fill the caller's buffer from the front of the queue, draining
-    // across chunk boundaries. The destination is caller-owned, so this copies;
-    // partial fills are allowed (returns however many bytes were available).
-    pub fn poll_read_into(
+    pub(crate) fn enqueue(&self, chunk: Bytes) -> StreamResult<()> {
+        // Taken only if it is accepted, so that a refused chunk drops after the lock is released.
+        let mut chunk = Some(chunk);
+        self.update(|inner, effects| {
+            match inner.state {
+                State::Readable => {}
+                State::Closing | State::Closed => return Err("Stream is closed".into()),
+                State::Errored(_) => return Err("Stream is errored".into()),
+            }
+            let Some(chunk) = chunk.take_if(|chunk| !chunk.is_empty()) else {
+                return Ok(());
+            };
+            inner.queued += chunk.len() as u64;
+            inner.queue.push_back(Chunk {
+                bytes: chunk,
+                place: None,
+            });
+            inner.serve(effects);
+            inner.request_pull(effects);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn close(&self) -> StreamResult<()> {
+        self.update(|inner, effects| match inner.state {
+            State::Readable => {
+                inner.state = State::Closing;
+                inner.close_if_drained(effects);
+                Ok(())
+            }
+            State::Closing | State::Closed => Err("Stream is already closed".into()),
+            State::Errored(_) => Err("Stream is errored".into()),
+        })
+    }
+
+    /// Does nothing once the stream has closed or errored.
+    pub(crate) fn error(&self, err: StreamError) {
+        let mut err = Some(err);
+        self.update(|inner, effects| {
+            if inner.is_open()
+                && let Some(err) = err.take()
+            {
+                inner.clear_queue(effects);
+                inner.end(State::Errored(err), effects);
+            }
+        });
+    }
+
+    /// The buffer of the oldest waiting read whose buffer is not lent already, if it has one.
+    pub(crate) fn lend_buffer(&self) -> Option<(u64, BytesMut)> {
+        let mut inner = self.inner.lock();
+        // Bytes that are already queued come before any the source would write into the buffer.
+        if !matches!(inner.state, State::Readable) || !inner.queue.is_empty() {
+            return None;
+        }
+        let mut reads = inner.waiting.iter_mut();
+        let (id, read) = reads.find(|(_, read)| !matches!(read.buffer, ReadBuffer::Lent))?;
+        let ReadBuffer::Held(buffer) = &mut read.buffer else {
+            return None;
+        };
+        let buffer = mem::take(buffer);
+        read.buffer = ReadBuffer::Lent;
+        Some((*id, buffer))
+    }
+
+    pub(crate) fn return_buffer(&self, id: u64, buffer: BytesMut) {
+        self.update(|inner, effects| inner.return_buffer(id, buffer, effects));
+    }
+
+    /// Spec ReadableByteStreamControllerRespond. A refused response leaves the read waiting.
+    pub(crate) fn respond(&self, id: u64, buffer: BytesMut, len: usize) -> StreamResult<()> {
+        self.update(|inner, effects| {
+            let result = match &inner.state {
+                State::Errored(err) => return Err(err.clone()),
+                State::Closed if len > 0 => {
+                    Err("respond() must be given 0 once the stream is closed".into())
+                }
+                State::Closed => Ok(()),
+                _ if len == 0 => {
+                    Err("respond(0) does not end the stream; call close() on the controller".into())
+                }
+                _ if len > buffer.len() => {
+                    Err("respond() byte count exceeds the request buffer".into())
+                }
+                _ => {
+                    let delivery = Delivery::Filled { id, buffer, len };
+                    if let Some(read) = inner.waiting.remove(&id) {
+                        effects.wakers.extend(read.waker);
+                        inner.delivered.insert(id, delivery);
+                        inner.serve(effects);
+                    } else {
+                        inner.put_back(delivery.into_chunk(), effects);
+                    }
+                    inner.request_pull(effects);
+                    return Ok(());
+                }
+            };
+            inner.return_buffer(id, buffer, effects);
+            result
+        })
+    }
+
+    // ----------- For the task -----------
+
+    pub(crate) fn mark_started(&self) {
+        self.update(|inner, effects| {
+            if !inner.started {
+                inner.started = true;
+                inner.request_pull(effects);
+            }
+        });
+    }
+
+    /// Whether to pull now. If not, `waker` is woken when that may have changed, and when the
+    /// stream closes or errors.
+    pub(crate) fn poll_pull(&self, waker: &Waker) -> bool {
+        // Holds the replaced waker by the time it drops, which is after the lock is released.
+        let mut waker = Some(waker.clone());
+        let mut inner = self.inner.lock();
+        mem::swap(&mut inner.task, &mut waker);
+        let pull = mem::take(&mut inner.needs_pull) && inner.should_pull();
+        drop(inner);
+        pull
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        !self.inner.lock().is_open()
+    }
+
+    /// Spec ReadableStreamCancel, up to the source's own cancel(). `None` means that is still to
+    /// run.
+    pub(crate) fn cancel(&self) -> Option<StreamResult<()>> {
+        self.update(|inner, effects| {
+            inner.cancelled = true;
+            inner.clear_queue(effects);
+            match &inner.state {
+                State::Closed => {
+                    inner.wake_waiting(effects);
+                    Some(Ok(()))
+                }
+                State::Errored(err) => Some(Err(err.clone())),
+                State::Readable | State::Closing => {
+                    inner.end(State::Closed, effects);
+                    None
+                }
+            }
+        })
+    }
+
+    /// Lets the reads whose buffers the source still has go on without them.
+    pub(crate) fn give_up_lent_buffers(&self) {
+        self.update(|inner, effects| {
+            for read in inner.waiting.values_mut() {
+                if matches!(read.buffer, ReadBuffer::Lent) {
+                    read.buffer = ReadBuffer::None;
+                    effects.wakers.extend(read.waker.take());
+                }
+            }
+            inner.serve(effects);
+        });
+    }
+
+    // ----------- For the readers -----------
+
+    /// `None` while the stream is still open.
+    fn outcome(&self) -> Option<StreamResult<()>> {
+        match &self.inner.lock().state {
+            State::Readable | State::Closing => None,
+            State::Closed => Some(Ok(())),
+            State::Errored(err) => Some(Err(err.clone())),
+        }
+    }
+
+    pub(crate) fn ready_waiter(&self) -> WakerSlot {
+        self.ready_wakers.slot()
+    }
+
+    pub(crate) fn poll_ready(
         &self,
+        waiter: &WakerSlot,
+        cx: &mut Context<'_>,
+    ) -> Poll<StreamResult<()>> {
+        waiter.poll_until(cx, || {
+            let inner = self.inner.lock();
+            let has_bytes = !inner.queue.is_empty() && inner.waiting.is_empty();
+            drop(inner);
+            if has_bytes {
+                Some(Ok(()))
+            } else {
+                self.outcome()
+            }
+        })
+    }
+
+    pub(crate) async fn closed(&self) -> StreamResult<()> {
+        let waiter = self.closed_wakers.slot();
+        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
+    }
+
+    pub(crate) async fn read_into(self: &SharedPtr<Self>, buf: &mut [u8]) -> StreamResult<usize> {
+        let mut read = ByteRead::new(self.clone());
+        poll_fn(|cx| read.poll_read_into(cx, buf)).await
+    }
+
+    pub(crate) async fn read_owned(
+        self: &SharedPtr<Self>,
+        buf: BytesMut,
+    ) -> StreamResult<(BytesMut, usize)> {
+        if buf.is_empty() {
+            return match self.outcome() {
+                Some(Err(err)) => Err(err),
+                _ => Ok((buf, 0)),
+            };
+        }
+        let mut read = ByteRead::new(self.clone());
+        let mut buf = Some(buf);
+        poll_fn(|cx| read.poll_read_owned(cx, &mut buf)).await
+    }
+}
+
+/// One read of a byte stream.
+///
+/// It takes its place in line when it first has to wait. Dropping it gives that place up, and puts
+/// any bytes that had come for it back in the queue, ahead of all that came after them.
+pub(crate) struct ByteRead {
+    stream: SharedPtr<ByteStreamState>,
+    /// Its place in line, while it has one.
+    id: Option<u64>,
+}
+
+impl ByteRead {
+    pub(crate) fn new(stream: SharedPtr<ByteStreamState>) -> Self {
+        Self { stream, id: None }
+    }
+
+    /// `take` runs if the read can take from the queue at once. Otherwise it waits for up to `max`
+    /// bytes, and `buffer` waits with it.
+    fn poll<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+        buffer: &mut Option<BytesMut>,
+        take: impl FnOnce(&mut ByteInner, &mut Effects, &mut Option<BytesMut>) -> R,
+    ) -> Poll<StreamResult<Arrival<R>>> {
+        let mut waker = Some(cx.waker().clone());
+        let arrival = self.stream.update(|inner, effects| {
+            if let Some(id) = self.id {
+                return inner.poll_waiting(id, &mut waker, effects);
+            }
+            if let State::Errored(err) = &inner.state {
+                return Poll::Ready(Err(err.clone()));
+            }
+            if inner.queue.is_empty() {
+                if matches!(inner.state, State::Closed) {
+                    return Poll::Ready(Ok(Arrival::Eof(buffer.take())));
+                }
+            } else if inner.waiting.is_empty() {
+                let taken = take(inner, effects, buffer);
+                inner.close_if_drained(effects);
+                inner.request_pull(effects);
+                return Poll::Ready(Ok(Arrival::Taken(taken)));
+            }
+            let id = inner.next_read;
+            inner.next_read += 1;
+            self.id = Some(id);
+            let read = WaitingRead {
+                max,
+                buffer: buffer.take().map_or(ReadBuffer::None, ReadBuffer::Held),
+                waker: waker.take(),
+            };
+            inner.waiting.insert(id, read);
+            inner.request_pull(effects);
+            Poll::Pending
+        });
+        if arrival.is_ready() {
+            self.id = None;
+        }
+        arrival
+    }
+
+    /// Reads one chunk, whole. `None` is the end of the stream.
+    pub(crate) fn poll_read_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<StreamResult<Option<Bytes>>> {
+        let arrival = self.poll(cx, usize::MAX, &mut None, |inner, _, _| {
+            inner.take_chunk(usize::MAX)
+        });
+        Poll::Ready(Ok(match ready!(arrival)? {
+            Arrival::Taken(chunk) => chunk.map(|chunk| chunk.bytes),
+            Arrival::Delivered(delivery) => Some(delivery.into_chunk().bytes),
+            Arrival::Eof(_) => None,
+        }))
+    }
+
+    /// Reads into the front of `buf`. 0 is the end of the stream, unless `buf` is empty.
+    pub(crate) fn poll_read_into(
+        &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
-    ) -> Poll<Result<usize, StreamError>> {
-        if !self.poll_start_ready(cx) {
-            return Poll::Pending;
-        }
-
+    ) -> Poll<StreamResult<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
-        if self.errored.load(Ordering::Acquire) {
-            return Poll::Ready(Err(self.take_error()));
-        }
-
-        let bytes_copied = {
-            let mut buffer = self.buffer.lock();
-            let copied = drain_queue_into(&mut buffer, buf);
-            if copied > 0 {
-                let new_size = self
-                    .queue_total_size
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(copied);
-                self.queue_total_size.store(new_size, Ordering::Release);
-                self.update_desired_size();
+        let arrival = self.poll(cx, buf.len(), &mut None, |inner, effects, _| {
+            inner.drain_into(buf, effects)
+        });
+        Poll::Ready(Ok(match ready!(arrival)? {
+            Arrival::Taken(len) => len,
+            Arrival::Delivered(delivery) => {
+                let mut chunk = delivery.into_chunk();
+                // An AsyncRead caller may come back with a smaller buffer than it waited with.
+                let len = chunk.bytes.len().min(buf.len());
+                buf[..len].copy_from_slice(&chunk.split_to(len).bytes);
+                if !chunk.bytes.is_empty() {
+                    self.stream
+                        .update(|inner, effects| inner.put_back(chunk, effects));
+                }
+                len
             }
-            copied
-        };
-
-        if bytes_copied > 0 {
-            self.maybe_trigger_pull();
-            return Poll::Ready(Ok(bytes_copied));
-        }
-
-        if self.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Ok(0)); // EOF
-        }
-
-        self.register_read_waker(cx);
-        self.maybe_trigger_pull();
-
-        Poll::Pending
+            Arrival::Eof(_) => 0,
+        }))
     }
 
-    // Default read: hand the consumer one queue entry, whole, without copying its
-    // contents (the spec dequeues exactly one entry per default read). Ok(None)
-    // signals EOF.
-    pub fn poll_read_chunk(
-        &self,
+    /// Reads into the front of the buffer in `buf`, which is handed back with the result.
+    fn poll_read_owned(
+        &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamError>> {
-        if !self.poll_start_ready(cx) {
-            return Poll::Pending;
-        }
-
-        if self.errored.load(Ordering::Acquire) {
-            return Poll::Ready(Err(self.take_error()));
-        }
-
-        let chunk = {
-            let mut buffer = self.buffer.lock();
-            match buffer.pop_front() {
-                Some(chunk) => {
-                    let new_size = self
-                        .queue_total_size
-                        .load(Ordering::Relaxed)
-                        .saturating_sub(chunk.len());
-                    self.queue_total_size.store(new_size, Ordering::Release);
-                    self.update_desired_size();
-                    Some(chunk)
-                }
-                None => None,
+        buf: &mut Option<BytesMut>,
+    ) -> Poll<StreamResult<(BytesMut, usize)>> {
+        let max = buf.as_ref().map_or(0, |buf| buf.len());
+        let arrival = self.poll(cx, max, buf, |inner, effects, buf| {
+            let mut buf = buf.take().unwrap_or_default();
+            let len = inner.drain_into(&mut buf, effects);
+            (buf, len)
+        });
+        Poll::Ready(Ok(match ready!(arrival)? {
+            Arrival::Taken(filled) => filled,
+            Arrival::Delivered(Delivery::Queued { chunk, buffer }) => {
+                let bytes = chunk.bytes;
+                let len = bytes.len();
+                let buffer = match buffer {
+                    Some(mut buffer) => {
+                        buffer[..len].copy_from_slice(&bytes);
+                        buffer
+                    }
+                    None => BytesMut::from(bytes),
+                };
+                (buffer, len)
             }
-        };
-
-        if let Some(chunk) = chunk {
-            self.maybe_trigger_pull();
-            return Poll::Ready(Ok(Some(chunk)));
-        }
-
-        if self.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Ok(None)); // EOF
-        }
-
-        self.register_read_waker(cx);
-        self.maybe_trigger_pull();
-
-        Poll::Pending
-    }
-
-    // Internal method to trigger pulls when needed
-    pub fn maybe_trigger_pull(&self) {
-        // Only pull if:
-        // 1. We're not already pulling
-        // 2. We're not closed/errored
-        // 3. Buffer is below high water mark
-        let current_size = self.queue_total_size.load(Ordering::Acquire);
-        let hwm = self.high_water_mark.load(Ordering::Acquire);
-
-        if !self.pull_in_progress.load(Ordering::Acquire)
-            && !self.closed.load(Ordering::Acquire)
-            && !self.errored.load(Ordering::Acquire)
-            && current_size < hwm
-        {
-            self.needs_pull.store(true, Ordering::Release);
-            if let Some(waker) = self.pull_waker.lock().take() {
-                waker.wake();
-            }
-        }
-    }
-
-    // Method for the stream task to poll for pull requests
-    pub fn poll_pull_needed(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.needs_pull.load(Ordering::Acquire) {
-            self.needs_pull.store(false, Ordering::Release);
-            Poll::Ready(())
-        } else {
-            // Store waker for triggering pulls
-            *self.pull_waker.lock() = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-
-    // Ask the byte task to revisit its parked default reads (see `serve_waker`). Called from
-    // enqueue/close/error, which run outside any pull. Level-triggered latch consumed by
-    // poll_serve_needed.
-    fn notify_serve(&self) {
-        self.serve_pending.store(true, Ordering::Release);
-        if let Some(waker) = self.serve_waker.lock().take() {
-            waker.wake();
-        }
-    }
-
-    // The byte task's serve gate. Fires once per enqueue/close/error so the task can drain its
-    // task-local `pending_reads` from the current buffer / terminal state.
-    pub fn poll_serve_needed(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.serve_pending.swap(false, Ordering::AcqRel) {
-            return Poll::Ready(());
-        }
-        *self.serve_waker.lock() = Some(cx.waker().clone());
-        // Re-check after registering so a notify racing the park is not lost.
-        if self.serve_pending.swap(false, Ordering::AcqRel) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-
-    // The producer transfers ownership of an already-allocated chunk into the
-    // queue without copying its contents.
-    pub fn enqueue_bytes(&self, chunk: Bytes) {
-        if chunk.is_empty() {
-            return;
-        }
-
-        let len = chunk.len();
-        {
-            let mut buffer = self.buffer.lock();
-            buffer.push_back(chunk);
-            let new_size = self.queue_total_size.load(Ordering::Relaxed) + len;
-            self.queue_total_size.store(new_size, Ordering::Release);
-        }
-
-        self.update_desired_size();
-        // Waiting BYOB pull-intos get first claim on freshly enqueued bytes.
-        self.settle_pending_pull_intos();
-        self.wake_readers();
-        // Wake the byte task too: a default read parked in its `pending_reads` is not a state-level
-        // read_waker, so wake_readers() alone would leave it stranded on an out-of-band enqueue.
-        self.notify_serve();
-    }
-
-    // Begin a BYOB owned-buffer read. With no reads queued ahead, take the
-    // queue-first fast path (fill from the queue, or EOF on a closed empty
-    // stream). Otherwise register the buffer behind the waiting reads (FIFO) and
-    // force a pull so the source can fill it directly (zero-copy via
-    // byob_request/respond).
-    pub fn begin_pull_into(&self, mut buf: BytesMut) -> PullIntoOutcome {
-        if self.errored.load(Ordering::Acquire) {
-            return PullIntoOutcome::Errored(self.take_error());
-        }
-        if buf.is_empty() {
-            return PullIntoOutcome::Ready(buf, 0);
-        }
-
-        let rx = {
-            let mut buffer = self.buffer.lock();
-            let mut pending = self.pending_pull_intos.lock();
-            // Fast paths apply only when nothing is queued ahead of this read.
-            if pending.is_empty() {
-                if !buffer.is_empty() {
-                    let n = drain_queue_into(&mut buffer, &mut buf);
-                    let new_size = self
-                        .queue_total_size
-                        .load(Ordering::Relaxed)
-                        .saturating_sub(n);
-                    self.queue_total_size.store(new_size, Ordering::Release);
-                    drop(pending);
-                    drop(buffer);
-                    self.update_desired_size();
-                    self.maybe_trigger_pull();
-                    return PullIntoOutcome::Ready(buf, n);
-                }
-                if self.closed.load(Ordering::Acquire) {
-                    return PullIntoOutcome::Ready(buf, 0);
-                }
-            }
-            // Register behind any waiting reads. Holding the buffer lock keeps an
-            // enqueue from slipping a chunk in between the checks and registration.
-            let (tx, rx) = oneshot::channel();
-            pending.push_back(PendingPullInto {
-                buf,
-                completion: tx,
-            });
-            rx
-        };
-
-        // close()/error() may have fired between the top-of-function check and
-        // registration; settle now so the pending read cannot be stranded.
-        if self.closed.load(Ordering::Acquire) || self.errored.load(Ordering::Acquire) {
-            self.settle_pending_pull_intos();
-        }
-        self.force_pull();
-        PullIntoOutcome::Registered(rx)
-    }
-
-    // Take the front pull-into for the source to fill directly (byob_request).
-    pub fn take_pull_into(&self) -> Option<PendingPullInto> {
-        self.pending_pull_intos.lock().pop_front()
-    }
-
-    // A byob_request dropped without respond() returns its buffer to the front of
-    // the queue (it is still the oldest waiting read); retry it.
-    pub fn return_pull_into(&self, pending: PendingPullInto) {
-        self.pending_pull_intos.lock().push_front(pending);
-        if self.closed.load(Ordering::Acquire) || self.errored.load(Ordering::Acquire) {
-            self.settle_pending_pull_intos();
-        } else {
-            self.force_pull();
-        }
-    }
-
-    // Complete waiting pull-intos from the front of the queue in FIFO order (the
-    // source enqueued instead of responding), draining EOF / the error to the
-    // rest once the stream is terminal. Locks in buffer -> pending order, matching
-    // begin_pull_into.
-    fn settle_pending_pull_intos(&self) {
-        let mut buffer = self.buffer.lock();
-        let mut pending = self.pending_pull_intos.lock();
-        if pending.is_empty() {
-            return;
-        }
-
-        // Errored: reject every waiting read.
-        if self.errored.load(Ordering::Acquire) {
-            let waiting: VecDeque<PendingPullInto> = std::mem::take(&mut pending);
-            drop(pending);
-            drop(buffer);
-            let err = self.take_error();
-            for p in waiting {
-                p.complete_err(err.clone());
-            }
-            return;
-        }
-
-        // Fill reads from the front while the queue has data.
-        let mut filled: Vec<(PendingPullInto, usize)> = Vec::new();
-        let mut total_drained = 0;
-        while !buffer.is_empty() {
-            let Some(mut p) = pending.pop_front() else {
-                break;
-            };
-            let n = drain_queue_into(&mut buffer, p.buf_mut());
-            total_drained += n;
-            filled.push((p, n));
-        }
-
-        // Once closed, reads the queue could not satisfy resolve to EOF.
-        let eof: VecDeque<PendingPullInto> = if self.closed.load(Ordering::Acquire) {
-            std::mem::take(&mut pending)
-        } else {
-            VecDeque::new()
-        };
-
-        if total_drained > 0 {
-            let new_size = self
-                .queue_total_size
-                .load(Ordering::Relaxed)
-                .saturating_sub(total_drained);
-            self.queue_total_size.store(new_size, Ordering::Release);
-        }
-
-        drop(pending);
-        drop(buffer);
-
-        if total_drained > 0 {
-            self.update_desired_size();
-        }
-        for (p, n) in filled {
-            p.complete(n);
-        }
-        for p in eof {
-            p.complete(0); // EOF
-        }
-        if total_drained > 0 {
-            self.maybe_trigger_pull();
-        }
-    }
-
-    // Like maybe_trigger_pull but ignores the high-water-mark gate: a registered
-    // pull-into is an explicit demand for data even at HWM 0.
-    fn force_pull(&self) {
-        if !self.pull_in_progress.load(Ordering::Acquire)
-            && !self.closed.load(Ordering::Acquire)
-            && !self.errored.load(Ordering::Acquire)
-        {
-            self.needs_pull.store(true, Ordering::Release);
-            if let Some(waker) = self.pull_waker.lock().take() {
-                waker.wake();
-            }
-        }
-    }
-
-    // Called when pull operation starts
-    pub fn mark_pull_started(&self) {
-        self.pull_in_progress.store(true, Ordering::Release);
-    }
-
-    // Called when a pull completes. `made_progress` is true when the pull enqueued (the buffer
-    // grew) — the byte analog of the spec's [[pullAgain]] edge, since an enqueue is the only thing
-    // that can happen during the task's inline `pull().await`. Re-arm the gate only on that edge
-    // (or while a BYOB pull-into is still outstanding, which is an explicit demand even at HWM 0),
-    // never merely because the buffer sits below the high-water mark: a progress-less pull re-armed
-    // on desiredSize alone re-fires forever with no yield point and busy-loops the task.
-    pub fn mark_pull_completed(&self, made_progress: bool) {
-        self.pull_in_progress.store(false, Ordering::Release);
-        if !self.pending_pull_intos.lock().is_empty() {
-            self.force_pull();
-        } else if made_progress {
-            self.maybe_trigger_pull();
-        }
-    }
-
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.update_desired_size();
-        self.settle_pending_pull_intos();
-        self.wake_readers();
-        // Resolve default reads parked in the task with EOF, even for an out-of-band close.
-        self.notify_serve();
-        if let Some(waker) = self.pull_waker.lock().take() {
-            waker.wake();
-        }
-    }
-
-    pub fn error(&self, err: StreamError) {
-        *self.error.lock() = Some(err);
-        self.errored.store(true, Ordering::Release);
-        self.update_desired_size();
-        self.settle_pending_pull_intos();
-        self.wake_readers();
-        // Reject default reads parked in the task, even for an out-of-band error.
-        self.notify_serve();
-        if let Some(waker) = self.pull_waker.lock().take() {
-            waker.wake();
-        }
-    }
-
-    fn wake_readers(&self) {
-        let mut wakers = self.read_wakers.lock();
-        for waker in wakers.drain(..) {
-            waker.wake();
-        }
-    }
-
-    fn update_desired_size(&self) {
-        if self.closed.load(Ordering::Acquire) || self.errored.load(Ordering::Acquire) {
-            self.desired_size.store(0, Ordering::Release);
-            return;
-        }
-
-        let hwm = self.high_water_mark.load(Ordering::Relaxed) as isize;
-        let current = self.queue_total_size.load(Ordering::Relaxed) as isize;
-        self.desired_size.store(hwm - current, Ordering::Release);
-    }
-
-    pub fn desired_size(&self) -> Option<isize> {
-        // Spec ReadableByteStreamControllerGetDesiredSize: an errored controller reports null; a
-        // closed one reports 0 (update_desired_size stores 0 on close). Only errored collapses to
-        // None — closing must stay distinguishable from erroring.
-        if self.errored.load(Ordering::Acquire) {
-            None
-        } else {
-            Some(self.desired_size.load(Ordering::Acquire))
-        }
-    }
-
-    // Helper method to check if buffer is empty
-    pub fn is_buffer_empty(&self) -> bool {
-        self.buffer.lock().is_empty()
-    }
-
-    // Helper method to get current buffer size
-    pub fn buffer_size(&self) -> usize {
-        self.queue_total_size.load(Ordering::Acquire)
-    }
-
-    pub async fn start_source(
-        &self,
-        controller: &ReadableByteStreamController,
-    ) -> Result<(), StreamError> {
-        let mut source = match self.source.lock().take() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
-        let mut controller = controller.clone();
-
-        let result = source.start(&mut controller).await;
-
-        match result {
-            Ok(()) => {
-                *self.source.lock() = Some(source);
-                self.mark_start_completed();
-                Ok(())
-            }
-            Err(err) => {
-                self.error(err.clone());
-                self.mark_start_completed();
-                Err(err)
-            }
-        }
-    }
-
-    pub async fn closed(&self) -> Result<(), StreamError> {
-        poll_fn(|cx| {
-            if self.is_errored() {
-                let error = self
-                    .error
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| "Stream errored".into());
-                return Poll::Ready(Err(error));
-            }
-
-            if self.is_closed() {
-                return Poll::Ready(Ok(()));
-            }
-
-            // Register waker so we wake once close() or error() is called
-            let mut wakers = self.read_wakers.lock();
-            let waker = cx.waker();
-            if !wakers.iter().any(|w| w.will_wake(waker)) {
-                wakers.push(waker.clone());
-            }
-
-            Poll::Pending
-        })
-        .await
-    }
-
-    pub fn mark_start_completed(&self) {
-        if self.start_completed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let mut wakers = self.start_wakers.lock();
-        for waker in wakers.drain(..) {
-            waker.wake();
-        }
+            Arrival::Delivered(Delivery::Filled { buffer, len, .. }) => (buffer, len),
+            Arrival::Eof(buffer) => (buffer.unwrap_or_default(), 0),
+        }))
     }
 }
 
-pub trait ByteStreamStateInterface: MaybeSend + MaybeSync {
-    fn desired_size(&self) -> Option<isize>;
-    fn close(&self);
-    fn enqueue_bytes(&self, chunk: Bytes);
-    fn error(&self, error: StreamError);
-    fn is_buffer_empty(&self) -> bool;
-    fn buffer_size(&self) -> usize;
-    fn is_closed(&self) -> bool;
-    fn is_errored(&self) -> bool;
-    fn closed(&self) -> crate::platform::PlatformBoxFuture<'_, Result<(), StreamError>>;
-    fn poll_read_into(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<Result<usize, StreamError>>;
-    fn poll_read_chunk(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>>;
-    fn begin_pull_into(&self, buf: BytesMut) -> PullIntoOutcome;
-    fn take_pull_into(&self) -> Option<PendingPullInto>;
-    fn return_pull_into(&self, pending: PendingPullInto);
-    fn cancel_source<'a>(
-        &'a self,
-        reason: Option<String>,
-    ) -> crate::platform::PlatformBoxFuture<'a, Result<(), StreamError>>;
-}
-
-impl<Source> ByteStreamStateInterface for ByteStreamState<Source>
-where
-    Source: ReadableByteSource + 'static,
-{
-    fn desired_size(&self) -> Option<isize> {
-        ByteStreamState::desired_size(self)
-    }
-
-    fn close(&self) {
-        ByteStreamState::close(self)
-    }
-
-    fn enqueue_bytes(&self, chunk: Bytes) {
-        ByteStreamState::enqueue_bytes(self, chunk)
-    }
-
-    fn error(&self, error: StreamError) {
-        ByteStreamState::error(self, error)
-    }
-
-    fn is_buffer_empty(&self) -> bool {
-        self.is_buffer_empty()
-    }
-
-    fn buffer_size(&self) -> usize {
-        self.buffer_size()
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn is_errored(&self) -> bool {
-        self.errored.load(Ordering::Acquire)
-    }
-
-    fn closed(&self) -> crate::platform::PlatformBoxFuture<'_, Result<(), StreamError>> {
-        Box::pin(async move { ByteStreamState::closed(self).await })
-    }
-
-    fn poll_read_into(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<Result<usize, StreamError>> {
-        ByteStreamState::poll_read_into(self, cx, buf)
-    }
-
-    fn poll_read_chunk(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>> {
-        ByteStreamState::poll_read_chunk(self, cx)
-    }
-
-    fn begin_pull_into(&self, buf: BytesMut) -> PullIntoOutcome {
-        ByteStreamState::begin_pull_into(self, buf)
-    }
-
-    fn take_pull_into(&self) -> Option<PendingPullInto> {
-        ByteStreamState::take_pull_into(self)
-    }
-
-    fn return_pull_into(&self, pending: PendingPullInto) {
-        ByteStreamState::return_pull_into(self, pending)
-    }
-
-    fn cancel_source<'a>(
-        &'a self,
-        reason: Option<String>,
-    ) -> crate::platform::PlatformBoxFuture<'a, Result<(), StreamError>> {
-        Box::pin(async move {
-            // Spec ReadableStreamCancel terminal-state rules: a closed stream
-            // resolves, an errored stream rejects with its stored error, and neither
-            // runs the source's cancel algorithm.
-            if self.closed.load(Ordering::Acquire) {
-                return Ok(());
+impl Drop for ByteRead {
+    fn drop(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        // Bound to a name so that its waker drops after the lock is released.
+        let _removed = self.stream.update(|inner, effects| {
+            if let Some(delivery) = inner.delivered.remove(&id) {
+                inner.put_back(delivery.into_chunk(), effects);
+                return None;
             }
-            if self.errored.load(Ordering::Acquire) {
-                return Err(self
-                    .error
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| "Stream errored".into()));
+            let removed = inner.waiting.remove(&id);
+            // If its buffer was with the source, it may have been holding up later reads.
+            if inner.serve(effects) {
+                inner.request_pull(effects);
             }
-
-            // Spec byte-controller cancel steps reset the queue; then close the
-            // readable (ReadableStreamClose): settle pending BYOB reads with EOF,
-            // resolve closed(), and mark closed so later reads return EOF rather than
-            // returning stale buffered bytes or stranding.
-            {
-                self.buffer.lock().clear();
-                self.queue_total_size.store(0, Ordering::Release);
-            }
-            self.close();
-
-            // Take the source out under lock (synchronously)
-            let source_opt = self.source.lock().take();
-
-            if let Some(mut s) = source_opt {
-                // Now no lock guard is held across .await
-                s.cancel(reason).await
-            } else {
-                Ok(())
-            }
-        })
+            removed
+        });
     }
 }

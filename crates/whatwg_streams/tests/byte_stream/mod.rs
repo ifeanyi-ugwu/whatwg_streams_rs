@@ -872,10 +872,8 @@ async fn byte_pull_gate_does_not_spin_on_progressless_pull() {
 }
 
 // A push-model byte source (no-op pull(), enqueues later from another task via a captured
-// controller) paired with a *default* reader: the read parks before the push arrives, so it can
-// only be served by an out-of-band enqueue waking the byte task. enqueue_bytes wakes the task's
-// serve gate (not just the state-level read_wakers that BYOB/AsyncRead register), and the task
-// drains its pending_reads from the buffer. See docs/explainers/byte-read-delivery.md.
+// controller) paired with a *default* reader: the read parks before the push arrives, so only the
+// out-of-band enqueue can serve it. See docs/explainers/byte-read-delivery.md.
 #[cfg(feature = "send")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_model_default_reader_is_served() {
@@ -920,7 +918,7 @@ async fn push_model_default_reader_is_served() {
 }
 
 // The terminal counterpart: a default read parked on a push-model source must get EOF when the
-// stream is closed out of band (from another task), not hang. Same serve-gate wakeup as an enqueue.
+// stream is closed out of band (from another task), not hang.
 #[cfg(feature = "send")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_model_default_reader_gets_eof_on_out_of_band_close() {
