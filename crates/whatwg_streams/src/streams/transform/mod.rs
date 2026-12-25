@@ -14,7 +14,10 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::task::{Context, Poll};
 
 use super::shared::{StreamResult, remaining_capacity};
@@ -85,9 +88,12 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             finished: std::sync::Mutex::new(None),
         });
 
-        let readable_source = TransformReadableSource::new(cancel_tx, shared.clone());
+        let own_controller = SharedPtr::new(OnceLock::new());
+        let readable_source =
+            TransformReadableSource::new(cancel_tx, shared.clone(), own_controller.clone());
         let (readable, readable_fut) =
             ReadableStream::new_inner(readable_source, readable_strategy);
+        let _ = own_controller.set(readable.controller.clone());
 
         let controller = TransformStreamDefaultController::new(readable.controller.clone(), shared);
 
@@ -489,16 +495,24 @@ pub struct TransformReadableSource<O: MaybeSend + 'static> {
     cancel_tx: CancelTx,
     shared: SharedPtr<Shared>,
     cancelled: bool,
-    _phantom: std::marker::PhantomData<O>,
+    /// The controller of the stream this is the source of. It exists only after the source, and
+    /// `start()` cannot supply it because the task can end before it calls that.
+    own_controller: OwnController<O>,
 }
 
+type OwnController<O> = SharedPtr<OnceLock<SharedPtr<ReadableStreamDefaultController<O>>>>;
+
 impl<O: MaybeSend + 'static> TransformReadableSource<O> {
-    fn new(cancel_tx: CancelTx, shared: SharedPtr<Shared>) -> Self {
+    fn new(
+        cancel_tx: CancelTx,
+        shared: SharedPtr<Shared>,
+        own_controller: OwnController<O>,
+    ) -> Self {
         Self {
             cancel_tx,
             shared,
             cancelled: false,
-            _phantom: std::marker::PhantomData,
+            own_controller,
         }
     }
 }
@@ -507,7 +521,11 @@ impl<O: MaybeSend + 'static> Drop for TransformReadableSource<O> {
     fn drop(&mut self) {
         // cancel() leaves the writable's error to the transform task, which knows the reason.
         if !self.cancelled {
-            self.shared.error_writable(StreamError::Canceled);
+            // The task drops this when nobody is left to read, or when the task dies. It has
+            // recorded which by now.
+            let failure = self.own_controller.get().and_then(|own| own.failure());
+            self.shared
+                .error_writable(failure.unwrap_or(StreamError::Canceled));
         }
     }
 }

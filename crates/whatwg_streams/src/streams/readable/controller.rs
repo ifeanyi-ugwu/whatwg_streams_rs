@@ -302,6 +302,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         Ok(())
     }
 
+    /// The error the stream has failed with, if its task has applied one or died.
+    pub(crate) fn failure(&self) -> Option<StreamError> {
+        self.shared.outcome()?.err()
+    }
+
     /// How the stream ended, once everything asked of it through a controller so far has been
     /// applied. `None` if it is still readable, or if its task is gone.
     ///

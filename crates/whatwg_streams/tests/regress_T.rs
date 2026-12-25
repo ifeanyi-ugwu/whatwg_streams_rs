@@ -1013,4 +1013,43 @@ mod task_end {
             assert_eq!(message(aborted), expected);
         });
     }
+
+    #[test]
+    fn writer_gets_task_dropped_when_the_readable_task_dies() {
+        run(|| async {
+            for polled in [false, true] {
+                let (stream, readable_task, writable_task, transform_task) =
+                    TransformStream::builder(Identity::default()).prepare();
+                spawn(writable_task);
+                spawn(transform_task);
+                let (_readable, writable) = stream.split();
+                let (_locked, writer) = writable.get_writer().unwrap();
+                let write = writer.write(1);
+                let mut readable_task = Box::pin(readable_task);
+                if polled {
+                    assert!(futures::poll!(&mut readable_task).is_pending());
+                }
+                settle().await;
+                drop(readable_task);
+                let dropped = Err(StreamError::TaskDropped);
+                assert_eq!(timeout(writer.closed()).await, dropped, "polled: {polled}");
+                assert_eq!(timeout(write).await, dropped);
+            }
+        });
+    }
+
+    #[test]
+    fn writer_gets_canceled_when_the_readable_is_dropped_before_its_task_runs() {
+        run(|| async {
+            let (stream, readable_task, writable_task, transform_task) =
+                TransformStream::builder(Identity::default()).prepare();
+            let (readable, writable) = stream.split();
+            drop(readable);
+            spawn(readable_task);
+            spawn(writable_task);
+            spawn(transform_task);
+            let (_locked, writer) = writable.get_writer().unwrap();
+            assert_eq!(timeout(writer.closed()).await, Err(StreamError::Canceled));
+        });
+    }
 }
