@@ -222,15 +222,20 @@ destination errors — and the read-ahead complement: a HWM > 1 destination is f
 so the pipe reads further chunks into the writable queue while the first write is still in
 flight (`pipe_to_reads_ahead_into_hwm_gt_1_destination`). The zero-HWM case surfaced a
 construction bug: backpressure was hardcoded off at init, so a fresh HWM-0 writable wrongly
-reported `ready`. The remaining tests overlap the covered backpressure behaviour.
+reported `ready`. A zero-HWM destination still hears that the source has closed or errored,
+because the pipe watches the source while it waits for room (`closed_source_reaches_hwm_zero_dest`,
+`errored_source_reaches_hwm_zero_dest` in `regress_c.rs`). The remaining tests overlap the covered backpressure behaviour.
 
 ### `piping/close-propagation-forward.any.js` + `error-propagation-forward.any.js`
 
 Forward close/error propagation, the prevent-option variants, and rejected
 close/abort propagation are covered by the existing piping suite. The added tests
 cover the one behaviour those did not: shutdown must wait for an in-flight write to
-drain before closing (close-forward) or aborting (error-forward) the destination —
-the pipe's `ready()` gate enforces this.
+drain before closing (close-forward) or aborting (error-forward) the destination. The pipe
+keeps every write it starts and waits for them all before it acts, and also when
+`prevent_close` or `prevent_abort` leaves it nothing to do (`prevent_close_waits_for_writes`,
+`prevent_abort_waits_for_writes` and `source_error_aborts_only_after_queued_writes` in
+`regress_c.rs`).
 
 The close-forward tail case is also pinned: when the source has already closed and the pipe is
 flushing pending writes before closing the destination, an in-flight write that *rejects* mid-
@@ -273,6 +278,10 @@ unprocessed and `closed()`/`ready()` never settled. The task now polls `ctrl_rx`
 waker, fixing that whole class (also pinned directly, independent of piping, by
 `controller_error_while_idle_rejects_closed_promptly`).
 
+Once the pipe has begun to shut down, a signal changes nothing: one that fires while the
+destination runs its final `close()` leaves the pipe's result to that close
+(`signal_during_final_close_is_ignored` in `regress_c.rs`).
+
 Skipped: the teed-byte-stream priority case (byte sources are a separate area), and
 the JS getter/duck-typing checks shared with pipe-through.
 
@@ -290,7 +299,10 @@ source and rejects — with a throwing `source.cancel()` surfacing its rejection
 `pipe_to_cancel_rejection_on_dest_close_propagates_backward` — see also
 `pipe_to_closed_dest_cancels_source_and_rejects`. The pipe's own close (source exhausted →
 `writer.close()`) is a separate arm that returns directly, so this only affects a destination
-closed out from under the pipe.
+closed out from under the pipe. A destination counts as closed from the moment its close is requested,
+as with the spec's `WritableStreamCloseQueuedOrInFlight`, and no chunk is taken from the source after
+that (`a_closing_destination_costs_the_source_nothing`,
+`closing_the_destination_ends_a_pipe_that_waits_for_a_chunk`).
 
 The mirror case — the *source* is already closed when the destination errors — must NOT cancel
 the source: the last write rejects, `pipe_to` rejects with that write error, and the source's
@@ -408,6 +420,8 @@ solely to satisfy them.
 `tee.any.js` for byte streams: `tee()` on a byte stream yields two **byte** branches
 (`ReadableStream<Vec<u8>, _, ByteStream>`), so a consumer can take a BYOB reader on a
 branch and read into their own buffer — pinned by `byte_tee_branch_supports_byob_reader`.
+The branches default to a high-water mark of 0, as in the spec, so the source is read only while a branch
+is (`byte_tee_reads_nothing_before_a_branch_is_read`).
 Both branches drain the full content independently (each owns its `Vec<u8>`), cancel-one
 keeps the other live, and canceling both fires the source's `cancel()` exactly once —
 covered by the byte-tee tests plus the generic tee suite in `readable/tee.rs` (the
@@ -446,7 +460,7 @@ listed here with their disposition so nothing is silently missing.
 
 ### Known behavioural divergences
 
-No `#[ignore]`d tests remain. Four accepted divergences stand (below, "Accepted divergences"); the
+No `#[ignore]`d tests remain. The accepted divergences are listed below ("Accepted divergences"); the
 rest of this section lists items that were divergent and are now fixed.
 
 #### Accepted divergences (deliberate, documented)
@@ -459,6 +473,8 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   result (`c1 = Ok`, `c2 = Err` when the source cancel throws). Strict fidelity (one shared composite
   promise) would hang `reader.cancel().await` on one branch until the other cancels — the common tee
   usage — so it is not adopted. Pinned by `tee_failing_source_cancel_propagates_to_branch_cancel`.
+  The source gets both reasons, as in the spec, joined into one string where the spec passes an array
+  (`tee_forwards_both_reasons` in `regress_c.rs`).
 - **`piping` error precedence when a pre-*erroring* writable meets an errored source.** With both sides
   broken, WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with
   the writable's error; this impl rejects with the source's, because the writable has no transitional
@@ -471,6 +487,10 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **`respond()` succeeds after an `enqueue()` on the same request** (the spec invalidates the
   `byobRequest`, and `respond()` throws). The source keeps the buffer, and the enqueued bytes follow
   the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
+- **`piping` with `preventClose` rejects when a write fails after the source has closed.** The spec
+  fulfils. Pinned by `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+- **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
+  read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
 
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
@@ -582,7 +602,8 @@ left unpinned are now pinned directly (all found correct-by-construction — non
   channel-based; no serve gate needed, unlike the byte side).
 - `tee` enqueue()+close() to both branches mid-read — `tee_enqueue_then_close_reaches_both_branches`;
   and stops pulling once the source errors while both branches read —
-  `tee_source_error_while_reading_errors_both_and_stops_pulling`.
+  `tee_source_error_while_reading_errors_both_and_stops_pulling`. Branches that are full, so that the tee
+  is not reading, fail at once too (`full_branches_fail_as_soon_as_the_source_does`).
 - Cancel during a deferred-close drain window — `cancel_during_deferred_close_drain_succeeds`: cancel
   clears the queue and closes the closing stream, resolving rather than hanging.
 - piping `multiple-propagation` "closed readable → closed writable" —

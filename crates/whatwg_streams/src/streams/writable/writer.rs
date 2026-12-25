@@ -1,4 +1,4 @@
-use super::{StreamCommand, WritableSink, WritableStream};
+use super::{StreamCommand, StreamState, WritableSink, WritableStream, poll_registered};
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::Locked;
 use crate::streams::error::StreamError;
@@ -7,6 +7,7 @@ use futures::channel::oneshot;
 use futures::future::poll_fn;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 pub struct WritableStreamDefaultWriter<T: MaybeSend + 'static, Sink> {
     stream: WritableStream<T, Sink, Locked>,
@@ -233,6 +234,24 @@ where
         let shared = SharedPtr::clone(&self.stream.shared);
         let waiter = shared.closed_wakers.slot();
         poll_fn(move |cx| shared.poll_closed(&waiter, cx))
+    }
+
+    /// Waits until the stream has been told to close, or reports the error that ended it. Writes
+    /// are rejected from then on, while [`closed()`](Self::closed) still waits for the sink.
+    pub(crate) fn closing(&self) -> impl Future<Output = StreamResult<()>> + use<T, Sink> {
+        let shared = SharedPtr::clone(&self.stream.shared);
+        // Unlike `closed_wakers`, these are woken when a close is requested.
+        let waiter = shared.ready_wakers.slot();
+        poll_fn(move |cx| {
+            poll_registered(&waiter, cx, || {
+                let status = shared.status.lock();
+                match &status.state {
+                    StreamState::Errored(error) => Poll::Ready(Err(error.clone())),
+                    StreamState::Writable if !status.closing => Poll::Pending,
+                    _ => Poll::Ready(Ok(())),
+                }
+            })
+        })
     }
 }
 

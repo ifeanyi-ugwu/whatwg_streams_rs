@@ -2,7 +2,7 @@
 
 This library reproduces the spec's **behaviour**, not JavaScript's **idioms** — that
 distinction, and the long list of idiom-only WPT tests skipped because of it, lives in
-[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In four places it goes
+[`WPT_COVERAGE.md`](../../crates/whatwg_streams/tests/WPT_COVERAGE.md). In the places below it goes
 further and *deliberately* differs from a literal reading of the spec, because there the spec's own
 behaviour is either **worse for users** or **unreachable** through a Rust API. Each is a considered
 choice, pinned by a test. The ledger carries a one-line conformance entry for each; the reasoning
@@ -53,6 +53,11 @@ a_reader.cancel(None).await;    // Ok immediately — branch a detached, keep re
 surfaces on whichever branch cancels **last**, not symmetrically ("last one out reports whether
 turning off the lights failed"). A deterministic error path would be pure polish.
 
+A branch can also leave by being dropped, which the spec has no equivalent for. Dropping is not
+cancelling, but a dropped branch no longer needs the source. A branch cancelled after the other was
+dropped is therefore the last one out, and its `cancel()` reports the result of `source.cancel()`.
+If both are dropped, the source is dropped without a call to `cancel()`.
+
 **Verdict:** this is the better behaviour for users. The spec's composite promise conflates "detach a
 branch" with "clean up the source," and the price is a hang in the common case. Adopting strict
 fidelity would reintroduce that hang. Pinned exactly (not with a loose `is_err() || is_err()`) by
@@ -78,9 +83,9 @@ the abort and finalizes with the writable's **own** pending error (`error2`); ab
 `errored` one is a no-op, so the pipe falls back to the source error (`error1`).
 
 **Why this impl always gives `error1`:** the writable has only `Writable` / `Closed` / `Errored` — no
-transitional `erroring`. So `writer.ready()` returns `Err(error2)`, the pipe then cancels the errored
-source (`reader.cancel()` → `Err(error1)`), and `error1` surfaces in **both** columns: right for
-`errored`, wrong for `erroring`.
+transitional `erroring`. The pipe checks the source first, as the spec does, and aborts the
+destination with `error1`. Aborting a destination that has already failed is a no-op, so `error1`
+surfaces in **both** columns: right for `errored`, wrong for `erroring`.
 
 **Why it barely matters:** reaching the wrong cell needs a writable that errors *synchronously in
 `start()`* **and** an already-errored source piped in the same tick — piping one broken stream into
@@ -114,11 +119,12 @@ then seals the bucket.
 **The mechanic:** `pipe_to` grabs a writer on the destination and checks its state before doing
 anything useful. The destination is already closed, so it bails immediately with *"cannot pipe to a
 closed writable stream"* — the same rule as `pipe_to_closed_dest_cancels_source_and_rejects`, with no
-exception carved out for "…but the source happened to be empty."
+exception carved out for "…but the source happened to be empty." The same goes for a destination that
+has been told to close and has not finished.
 
-**On determinism** (an audit worried this was luck): internally `pipe_to` runs a `select!` racing
-"source produced / is done" against "destination closed" — and here **both** are true at once. The
-fear was a coin flip: sometimes fulfil, sometimes reject. It is not — it rejects **every time**. So
+**On determinism** (an audit worried this was luck): "source is done" and "destination closed" are
+**both** true at once here. The fear was a coin flip: sometimes fulfil, sometimes reject. It is not —
+`pipe_to` checks for a closed destination before a closed source, so it rejects **every time**. So
 this is a fixed, predictable difference from WPT, not a race. That determinism is the whole point of
 the pinning test, `pipe_to_empty_source_into_closed_dest_rejects`.
 
@@ -150,3 +156,39 @@ that read up, and every read behind it, until it responds or drops the request.
 
 **Verdict:** no byte is lost or reordered, and the call that throws in the spec succeeds here. Pinned
 by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
+
+## 5. Piping: `prevent_close` does not hide a write that failed
+
+With `prevent_close`, a pipe whose source has closed waits for the writes still in progress and then
+returns. **What if one of those writes fails?**
+
+| | pipe result |
+| --- | --- |
+| Spec | fulfils. The shutdown began without an error when the source closed, and later errors do not change it |
+| This impl | rejects with the write's error |
+
+The spec's result depends on timing. If the write fails a moment before the source closes, the pipe
+rejects. If it fails a moment after, the pipe fulfils although the chunk was lost. Without
+`prevent_close` both cases reject, because closing the failed destination rejects.
+
+**Verdict:** `Ok` from `pipe_to` means that the destination took every chunk. Pinned by
+`prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+
+## 6. Piping: an abort signal does not wait for queued writes
+
+A pipe reads ahead until the destination's queue is full. **When the signal fires, what happens to the
+chunks in that queue?**
+
+| | queued chunks | `sink.abort()` runs |
+| --- | --- | --- |
+| Spec | all written first | after the last of them |
+| This impl | rejected with `Aborted` | after the write already in the sink, if there is one |
+
+The spec's "shutdown with an action" waits until every chunk that was read has been written, and only
+then performs the action, here cancelling the source and aborting the destination. With a slow sink
+and a long queue, that keeps a stopped pipe working for as long as the queue lasts.
+
+**Verdict:** a signal means "stop now", and `WritableStream::abort` rejects queued writes in the same
+way. With `prevent_abort` the destination stays open, so its queued chunks are still written and the
+pipe waits for them. The source is cancelled at once in both cases. Pinned by
+`a_signal_rejects_queued_writes_at_once` and `a_signal_with_prevent_abort_waits_for_writes`.

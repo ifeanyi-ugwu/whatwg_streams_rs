@@ -384,13 +384,17 @@ async fn tee_cancel_branch1_resolves_when_branch2_exhausts_source() {
 #[tokio::test]
 async fn tee_cancel_branch1_resolves_when_source_errors() {
     use std::sync::{Arc, Mutex};
+    use whatwg_streams::CountQueuingStrategy;
 
     let emitted = Arc::new(Mutex::new(0u32));
     let source = ErroringSource {
         emitted: emitted.clone(),
         max: 1, // one chunk then error
     };
-    let stream = ReadableStream::builder(source).spawn(tokio::spawn);
+    // It pulls only for a read, so it does not fail while the chunk is still unread.
+    let stream = ReadableStream::builder(source)
+        .strategy(CountQueuingStrategy::new(0))
+        .spawn(tokio::spawn);
     let (branch1, branch2) = stream.tee().spawn(tokio::spawn).unwrap();
     let (_locked, r1) = branch1.get_reader().unwrap();
     let (_locked, r2) = branch2.get_reader().unwrap();
