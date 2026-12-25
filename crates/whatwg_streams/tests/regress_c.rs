@@ -667,4 +667,48 @@ mod tee {
             }
         });
     }
+
+    #[test]
+    fn cancel_beside_a_dropped_branch_reports_the_source_cancel() {
+        run(|| async {
+            let push = Push {
+                cancel_error: Some("cancel failed"),
+                ..Default::default()
+            };
+            let (first, second) = tee_idle(&push).await;
+            drop(first);
+            settle().await;
+            assert_eq!(push.log.events().len(), 0, "dropping is not cancelling");
+            let result = timeout(second.cancel(Some("b".into()))).await;
+            assert_eq!(outcome(result), Err("cancel failed".into()));
+            assert_eq!(push.log.events(), [r#"cancel Some("b")"#]);
+        });
+    }
+
+    #[test]
+    fn dropped_tee_branch_stops_buffering() {
+        run(|| async {
+            let chunks: Vec<_> = (0..100).map(Arc::new).collect();
+            let weak: Vec<_> = chunks.iter().map(Arc::downgrade).collect();
+            let source = ReadableStream::from_iterator(chunks.into_iter()).spawn(spawn);
+            let (kept, dropped) = source.tee().spawn(spawn).unwrap();
+            let (_locked, reader) = kept.get_reader().unwrap();
+
+            let alive = |upto: usize| weak[..upto].iter().filter(|c| c.strong_count() > 0).count();
+            for _ in 0..10 {
+                timeout(reader.read()).await.unwrap();
+            }
+            settle().await;
+            assert_eq!(alive(10), 10, "the slow branch holds what it has not read");
+
+            drop(dropped);
+            settle().await;
+            assert_eq!(alive(10), 0, "its queue went with it");
+            for _ in 10..50 {
+                timeout(reader.read()).await.unwrap();
+            }
+            settle().await;
+            assert_eq!(alive(50), 0, "nothing is kept for a branch that is gone");
+        });
+    }
 }

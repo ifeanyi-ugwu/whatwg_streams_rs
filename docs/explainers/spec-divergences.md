@@ -53,6 +53,11 @@ a_reader.cancel(None).await;    // Ok immediately — branch a detached, keep re
 surfaces on whichever branch cancels **last**, not symmetrically ("last one out reports whether
 turning off the lights failed"). A deterministic error path would be pure polish.
 
+A branch can also leave by being dropped, which the spec has no equivalent for. Dropping is not
+cancelling, but a dropped branch no longer needs the source. A branch cancelled after the other was
+dropped is therefore the last one out, and its `cancel()` reports the result of `source.cancel()`.
+If both are dropped, the source is dropped without a call to `cancel()`.
+
 **Verdict:** this is the better behaviour for users. The spec's composite promise conflates "detach a
 branch" with "clean up the source," and the price is a hang in the common case. Adopting strict
 fidelity would reintroduce that hang. Pinned exactly (not with a loose `is_err() || is_err()`) by

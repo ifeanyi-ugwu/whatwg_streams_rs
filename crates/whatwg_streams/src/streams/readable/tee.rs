@@ -143,17 +143,15 @@ impl TeeShared {
         self.state.lock().branches[branch].left.is_none()
     }
 
-    /// Records that a branch has left, unless it already had. Returns whether the other one was
-    /// cancelled before.
+    /// Records that a branch has left, unless it already had. Returns whether both have now.
     fn leave(&self, branch: usize, departure: Departure) -> bool {
         let mut state = self.state.lock();
         state.branches[branch].left.get_or_insert(departure);
         state.changed = true;
-        let other = &state.branches[1 - branch].left;
-        let other_cancelled = matches!(other, Some(Departure::Cancelled(_)));
+        let both_left = state.both_left();
         drop(state);
         self.coordinator.wake();
-        other_cancelled
+        both_left
     }
 
     /// Settles the branch `cancel()` that waits for the source.
@@ -226,8 +224,8 @@ pub struct TeeSource<T: MaybeSend + 'static> {
 }
 
 impl<T: MaybeSend + 'static> TeeSource<T> {
-    /// The first branch to cancel has nothing to wait for. The second waits until the source is
-    /// cancelled and reports the result.
+    /// The source is cancelled once neither branch reads it. The branch that is last to leave waits
+    /// for that and reports the result. One that leaves the other behind has nothing to wait for.
     async fn cancel_branch(&mut self, reason: Option<String>) -> StreamResult<()> {
         if self.shared.leave(self.branch, Departure::Cancelled(reason)) {
             self.shared.source_cancelled().await
@@ -773,8 +771,8 @@ where
     ///
     /// Cancelling or dropping one branch only detaches it, and the other goes on. Once both have
     /// left, the source is cancelled if either branch was, with their reasons joined by `"; "`, the
-    /// first branch's first. If both were dropped, the source is dropped too, without a call to its
-    /// `cancel()`.
+    /// first branch's first. The branch that leaves last reports how that went. If both were
+    /// dropped, the source is dropped too, without a call to its `cancel()`.
     pub fn tee(self) -> TeeBuilder<T, Source, S> {
         TeeBuilder::new(self)
     }
