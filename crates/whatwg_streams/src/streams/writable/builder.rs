@@ -32,6 +32,7 @@ where
         }
     }
 
+    /// Sets how much a writer can write ahead of the sink. The default is one chunk.
     pub fn strategy<S: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         s: S,

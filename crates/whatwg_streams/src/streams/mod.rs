@@ -29,6 +29,7 @@ pub struct CountQueuingStrategy {
 }
 
 impl CountQueuingStrategy {
+    /// `high_water_mark` is a number of chunks.
     pub const fn new(high_water_mark: usize) -> Self {
         Self { high_water_mark }
     }
@@ -54,6 +55,7 @@ pub struct ByteLengthQueuingStrategy {
 }
 
 impl ByteLengthQueuingStrategy {
+    /// `high_water_mark` is a number of bytes.
     pub const fn new(high_water_mark: usize) -> Self {
         Self { high_water_mark }
     }

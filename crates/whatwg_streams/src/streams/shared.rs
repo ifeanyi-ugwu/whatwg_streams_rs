@@ -8,6 +8,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
+/// What a call on a stream, or a hook of a source, sink or transformer, returns.
 pub type StreamResult<T> = Result<T, StreamError>;
 
 /// How much more a queue can take before it reaches its high-water mark, or the nearest value to

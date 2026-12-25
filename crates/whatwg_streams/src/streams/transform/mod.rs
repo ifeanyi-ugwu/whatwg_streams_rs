@@ -153,7 +153,9 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
     }
 }
 
-/// Controller for transform operations
+/// How a [`Transformer`] puts chunks into the readable side, and ends or errors both sides.
+///
+/// A clone can be kept outside the transformer.
 pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
     shared: SharedPtr<Shared>,
@@ -1106,6 +1108,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         }
     }
 
+    /// Sets how many chunks a writer can write ahead of the transformer. The default is one chunk.
     pub fn writable_strategy<S: QueuingStrategy<I> + MaybeSend + MaybeSync + 'static>(
         mut self,
         s: S,
@@ -1114,6 +1117,8 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         self
     }
 
+    /// Sets how many chunks the transformer can make ahead of a reader. The default is none, so the
+    /// transformer is called only once the readable side is read.
     pub fn readable_strategy<S: QueuingStrategy<O> + MaybeSend + MaybeSync + 'static>(
         mut self,
         s: S,
@@ -1138,7 +1143,7 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         )
     }
 
-    /// Spawn bundled into one task
+    /// Hands the tasks of both sides and of the transformer to `spawn_fn` as one, and returns the stream.
     pub fn spawn<F, R>(self, spawn_fn: F) -> TransformStream<I, O>
     where
         F: FnOnce(crate::platform::PlatformFuture<'static, ()>) -> R,

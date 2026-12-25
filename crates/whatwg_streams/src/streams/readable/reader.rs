@@ -163,10 +163,12 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
         Self(handle)
     }
 
+    /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
     pub async fn closed(&self) -> StreamResult<()> {
         self.0.closed().await
     }
 
+    /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns `None`.
     pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.0.cancel(reason).await
     }

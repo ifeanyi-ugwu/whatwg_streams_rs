@@ -223,6 +223,20 @@ impl From<Box<dyn Error>> for StreamError {
 /// Implements `From<E> for StreamError` for each listed error type, so `?` converts
 /// it inside a source, sink or transformer.
 ///
+/// It takes only error types of your own crate, because Rust allows this implementation in no other.
+/// `std::io::Error` converts already. Convert the other errors of the standard library, and those of
+/// other crates, with [`StreamError::other`]:
+///
+/// ```
+/// use whatwg_streams::{StreamError, StreamResult};
+///
+/// fn parse(text: &str) -> StreamResult<u32> {
+///     text.parse().map_err(StreamError::other)
+/// }
+/// ```
+///
+/// With a type of your own:
+///
 /// ```
 /// use whatwg_streams::{StreamError, impl_stream_error_from};
 ///

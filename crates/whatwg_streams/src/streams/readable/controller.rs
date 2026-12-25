@@ -309,7 +309,10 @@ impl<T> SharedState<T> {
     }
 }
 
-// ----------- Controllers -----------
+/// How a [`ReadableSource`](super::ReadableSource) puts chunks into its stream, and closes or errors
+/// it.
+///
+/// A clone can be kept outside the source, to push chunks without waiting for `pull()`.
 pub struct ReadableStreamDefaultController<T: MaybeSend + 'static> {
     pub(super) shared: SharedPtr<SharedState<T>>,
 }
@@ -354,6 +357,10 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             || self.shared.errored.load(Ordering::Acquire)
     }
 
+    /// Ends the stream once its queue is empty. Until then the chunks in it can still be read, and
+    /// [`error`](Self::error) and a reader's `cancel()` still discard them.
+    ///
+    /// Fails if the stream is already closing, closed or errored.
     pub fn close(&self) -> StreamResult<()> {
         self.request_end(ControllerMsg::Close)
             .map_err(|_refused| self.refusal())

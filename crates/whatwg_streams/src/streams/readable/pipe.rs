@@ -434,6 +434,22 @@ where
 }
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
+    /// Pipes the stream into the writable side of `transform`. The builder that this returns starts the
+    /// pipe, and gives back the readable side.
+    ///
+    /// ```
+    /// use whatwg_streams::{IdentityTransformer, ReadableStream, TransformStream};
+    /// # #[cfg(feature = "send")]
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let transform = TransformStream::builder(IdentityTransformer::new()).spawn(tokio::spawn);
+    /// let output = ReadableStream::from_vec(vec![1, 2])
+    ///     .spawn(tokio::spawn)
+    ///     .pipe_through(transform, None)
+    ///     .spawn(tokio::spawn);
+    ///
+    /// assert_eq!(output.get_reader().read().await, Ok(Some(1)));
+    /// # });
+    /// ```
     pub fn pipe_through<O>(
         self,
         transform: TransformStream<T, O>,

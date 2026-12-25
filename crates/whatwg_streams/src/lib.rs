@@ -136,6 +136,42 @@ struct BackpressureModeCanGrow;
 #[cfg(doctest)]
 struct BuildersMustBeUsed;
 
+/// The macro takes an error type of the crate that calls it, and no other:
+///
+/// ```
+/// # use whatwg_streams::impl_stream_error_from;
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(ParseFailed);
+/// ```
+///
+/// ```compile_fail,E0117
+/// # use whatwg_streams::impl_stream_error_from;
+/// #[derive(Debug)]
+/// struct ParseFailed;
+///
+/// impl std::fmt::Display for ParseFailed {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str("parse failed")
+///     }
+/// }
+///
+/// impl std::error::Error for ParseFailed {}
+///
+/// impl_stream_error_from!(std::num::ParseIntError);
+/// ```
+#[cfg(doctest)]
+struct ErrorMacroTakesOwnTypes;
+
 /// Two threads can measure at the same time, so a strategy that counts does it with an atomic:
 ///
 /// ```

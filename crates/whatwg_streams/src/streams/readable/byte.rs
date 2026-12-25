@@ -200,11 +200,13 @@ pub struct ReadableStreamBYOBReader(ReadableHandle<Bytes, ByteStream>);
 debug_by_name!(ReadableStreamBYOBReader);
 
 impl ReadableStreamBYOBReader {
-    pub async fn closed(&self) -> Result<(), StreamError> {
+    /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
+    pub async fn closed(&self) -> StreamResult<()> {
         self.0.byte_stream().closed().await
     }
 
-    pub async fn cancel(&self, reason: Option<StreamError>) -> Result<(), StreamError> {
+    /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns 0 bytes.
+    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.0.cancel(reason).await
     }
 

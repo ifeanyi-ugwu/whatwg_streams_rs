@@ -62,6 +62,7 @@ mod sealed {
 /// The kind of a [`ReadableStream`]: [`DefaultStream`] or [`ByteStream`]. No other type can
 /// implement it.
 pub trait StreamTypeMarker: sealed::Sealed + MaybeSend + 'static {
+    /// What a source is given to put chunks into its stream.
     type Controller<T: MaybeSend + 'static>: MaybeSend + MaybeSync + Clone + 'static;
 
     /// The controller, for a stream type whose state lives behind the default controller. Lets the
@@ -94,6 +95,9 @@ impl StreamTypeMarker for ByteStream {
 /// became, is dropped, even if `start` or `pull` is still running. Put cleanup that must always
 /// happen in `Drop`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
+    /// Called once, when the stream's task first runs. The stream is not pulled until this finishes, and
+    /// fails if this does. To push chunks from outside [`pull`](Self::pull), keep a clone of the
+    /// controller.
     fn start(
         &mut self,
         #[allow(unused)] controller: &mut ReadableStreamDefaultController<T>,
@@ -189,6 +193,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
         self.handle
     }
 
+    /// Tells the source to stop, and discards the chunks still queued. Returns what the source's
+    /// [`cancel`](ReadableSource::cancel) returned.
+    ///
+    /// The source is not called if the stream has already ended: a closed stream returns `Ok` and a
+    /// failed one its error.
     pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         self.handle.cancel(reason).await
     }
