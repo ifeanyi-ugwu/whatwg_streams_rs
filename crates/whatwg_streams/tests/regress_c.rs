@@ -4,7 +4,7 @@ mod support;
 
 use futures::poll;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use std::time::Duration;
@@ -404,6 +404,87 @@ mod pipe {
             writes.add_permits(2);
             assert_eq!(timeout(pipe).await, Ok(()));
             assert_eq!(log.events(), ["write 1", "write 2", "close"]);
+        });
+    }
+
+    // The pipe reads such a chunk without watching the destination, so that read must not wait for
+    // the source's `pull()`.
+    #[test]
+    fn a_chunk_given_back_is_read_beside_a_pull_that_never_ends() {
+        #[derive(Clone)]
+        struct Stuck<C> {
+            controller: Arc<Mutex<Option<C>>>,
+            pulling: Arc<Notify>,
+        }
+        impl<C> Stuck<C> {
+            fn new() -> Self {
+                Self {
+                    controller: Arc::default(),
+                    pulling: Arc::default(),
+                }
+            }
+        }
+        impl<C: Clone> Stuck<C> {
+            async fn hang(&mut self, controller: &C) -> StreamResult<()> {
+                *self.controller.lock().unwrap() = Some(controller.clone());
+                self.pulling.notify_one();
+                std::future::pending().await
+            }
+        }
+        impl ReadableSource<u32> for Stuck<Controller> {
+            async fn pull(&mut self, controller: &mut Controller) -> StreamResult<()> {
+                self.hang(controller).await
+            }
+        }
+        impl ReadableByteSource for Stuck<ReadableByteStreamController> {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                self.hang(controller).await
+            }
+        }
+        struct Take(Log);
+        impl<T: std::fmt::Debug + Send + 'static> WritableSink<T> for Take {
+            async fn write(
+                &mut self,
+                chunk: T,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                self.0.push(format!("write {chunk:?}"));
+                Ok(())
+            }
+        }
+
+        // The two kinds of stream have no type in common that could name them here.
+        macro_rules! check {
+            ($source:expr, $stuck:expr, $chunk:expr, $written:expr) => {{
+                let (_locked, reader) = $source.get_reader().unwrap();
+                let mut read = Box::pin(reader.read());
+                assert!(poll!(&mut read).is_pending());
+                timeout($stuck.pulling.notified()).await;
+                let controller = $stuck.controller.lock().unwrap().clone().unwrap();
+                controller.enqueue($chunk).unwrap();
+                settle().await;
+                controller.close().unwrap();
+                drop(read);
+                assert_eq!(timeout(reader.closed()).await, Ok(()));
+
+                let log = Log::default();
+                let dest = WritableStream::builder(Take(log.clone())).spawn(spawn);
+                let pipe = reader.release_lock().pipe_to(&dest, None);
+                assert_eq!(timeout(pipe).await, Ok(()));
+                assert_eq!(log.events(), [$written]);
+            }};
+        }
+
+        run(|| async {
+            let stuck = Stuck::<Controller>::new();
+            let source = ReadableStream::builder(stuck.clone()).spawn(spawn);
+            check!(source, stuck, 1, "write 1");
+            let stuck = Stuck::<ReadableByteStreamController>::new();
+            let source = ReadableStream::builder_bytes(stuck.clone()).spawn(spawn);
+            check!(source, stuck, vec![1], "write b\"\\x01\"");
         });
     }
 
@@ -1078,6 +1159,128 @@ mod byte_tee {
         });
     }
 
+    /// Produces a chunk for each pull, and remembers which ones are still held somewhere.
+    #[derive(Clone, Default)]
+    struct Tracked {
+        chunks: Arc<Mutex<Vec<Weak<[u8; 1]>>>>,
+    }
+
+    impl Tracked {
+        fn alive(&self) -> usize {
+            let chunks = self.chunks.lock().unwrap();
+            chunks.iter().filter(|c| c.strong_count() > 0).count()
+        }
+    }
+
+    impl ReadableByteSource for Tracked {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            struct Chunk(Arc<[u8; 1]>);
+            impl AsRef<[u8]> for Chunk {
+                fn as_ref(&self) -> &[u8] {
+                    &self.0[..]
+                }
+            }
+            let chunk = Arc::new([7]);
+            self.chunks.lock().unwrap().push(Arc::downgrade(&chunk));
+            controller.enqueue(bytes::Bytes::from_owner(Chunk(chunk)))
+        }
+    }
+
+    #[test]
+    fn dropped_byte_branch_stops_buffering() {
+        run(|| async {
+            let tracked = Tracked::default();
+            let source = ReadableStream::builder_bytes(tracked.clone()).spawn(spawn);
+            let (kept, dropped) = source.tee().spawn(spawn).unwrap();
+            let (_locked, reader) = kept.get_reader().unwrap();
+            for _ in 0..10 {
+                timeout(reader.read()).await.unwrap();
+            }
+            settle().await;
+            assert_eq!(
+                tracked.alive(),
+                10,
+                "the slow branch holds what it has not read"
+            );
+
+            drop(dropped);
+            settle().await;
+            assert_eq!(tracked.alive(), 0, "its queue went with it");
+            for _ in 0..40 {
+                timeout(reader.read()).await.unwrap();
+            }
+            settle().await;
+            assert_eq!(
+                tracked.alive(),
+                0,
+                "nothing is kept for a branch that is gone"
+            );
+        });
+    }
+
+    #[test]
+    fn dropped_byte_branch_does_not_stall_slowest_consumer() {
+        run(|| async {
+            let source = ReadableStream::builder_bytes(ThreeBytes::default()).spawn(spawn);
+            let (fast, slow) = source
+                .tee()
+                .backpressure_mode(BackpressureMode::SlowestConsumer)
+                .strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .unwrap();
+            let (_locked, reader) = fast.get_reader().unwrap();
+            let first = timeout(reader.read()).await.unwrap();
+            assert_eq!(first.as_deref(), Some(&[1u8][..]));
+            let mut read = Box::pin(reader.read());
+            assert!(poll!(&mut read).is_pending());
+            settle().await;
+            assert!(poll!(&mut read).is_pending(), "the slow branch is full");
+
+            drop(slow);
+            let second = timeout(read).await.unwrap();
+            assert_eq!(second.as_deref(), Some(&[2u8][..]));
+        });
+    }
+
+    #[test]
+    fn dropping_both_byte_branches_releases_an_idle_source() {
+        struct Watched(Idle, Arc<Notify>);
+        impl ReadableByteSource for Watched {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                self.0.pull(controller).await
+            }
+
+            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+                self.0.cancel(reason).await
+            }
+        }
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                self.1.notify_one();
+            }
+        }
+
+        run(|| async {
+            let idle = Idle::default();
+            let released = Arc::new(Notify::new());
+            let watched = Watched(idle.clone(), released.clone());
+            let source = ReadableStream::builder_bytes(watched).spawn(spawn);
+            let (first, second) = source.tee().spawn(spawn).unwrap();
+            settle().await;
+            drop(first);
+            settle().await;
+            drop(second);
+            timeout(released.notified()).await;
+            assert_eq!(idle.log.events().len(), 0, "dropping is not cancelling");
+        });
+    }
+
     #[test]
     fn byte_tee_reads_nothing_before_a_branch_is_read() {
         run(|| async {
@@ -1181,6 +1384,63 @@ mod parallel {
             assert_eq!(closed, Ok(()), "round {round}");
             let all_written = written.load(SeqCst) == 10;
             assert!(piped.is_err() || all_written, "round {round}");
+        }
+    }
+
+    // A destination with a high-water mark of 0 never has room, so the pipe never reads. The source's
+    // `closed()` is all that can end it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_full_pipe_hears_a_byte_source_end() {
+        struct Hand(Option<tokio::sync::oneshot::Sender<ReadableByteStreamController>>);
+        impl ReadableByteSource for Hand {
+            async fn start(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                let _ = self.0.take().unwrap().send(controller.clone());
+                Ok(())
+            }
+
+            async fn pull(
+                &mut self,
+                _controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                Ok(())
+            }
+        }
+        struct Never;
+        impl WritableSink<bytes::Bytes> for Never {
+            async fn write(
+                &mut self,
+                _chunk: bytes::Bytes,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                unreachable!("nothing is read")
+            }
+        }
+
+        for round in 0..ROUNDS * 5 {
+            let (hand, controller) = tokio::sync::oneshot::channel();
+            let source = ReadableStream::builder_bytes(Hand(Some(hand))).spawn(tokio::spawn);
+            let dest = WritableStream::builder(Never)
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(tokio::spawn);
+            let controller = controller.await.unwrap();
+            let fail = round % 2 == 1;
+            let end = tokio::spawn(async move {
+                for _ in 0..round % 97 {
+                    std::hint::spin_loop();
+                }
+                if fail {
+                    controller.error("boom".into()).unwrap();
+                } else {
+                    controller.close().unwrap();
+                }
+            });
+            let result = outcome(timeout(source.pipe_to(&dest, None)).await);
+            let expected = if fail { Err("boom".into()) } else { Ok(()) };
+            assert_eq!(result, expected, "round {round}");
+            end.await.unwrap();
         }
     }
 
