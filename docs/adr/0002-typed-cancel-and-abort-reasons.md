@@ -61,6 +61,13 @@ API, because it differs between the `send` and `local` features. `Other` display
 wrapped error's message, so its `source()` is the wrapped error's source. Returning the
 wrapped error there would print the message twice in any report that walks the chain.
 
+**Conversions do not nest.** `other`, `other_boxed` and the `From` impls return a
+`StreamError` that they are given, or that an `io::Error` holds, as it is. An error that went
+through `AsyncRead`, or through `?` into a boxed error, therefore still answers
+`downcast_ref`, and a state is still its variant. The `io::Error` that `AsyncWrite` makes for a
+closing, closed or dead stream has the kind `BrokenPipe` for all three, and holds the
+`StreamError` that says which.
+
 **States are variants.** A call refused because of the stream's state returns `Closing`,
 `Closed` or `Errored`. A transform ends its sides with `Terminated` or `WritableDropped`,
 and a value that a call cannot take gives `InvalidArgument`. The enum is
@@ -68,9 +75,10 @@ and a value that a call cannot take gives `InvalidArgument`. The enum is
 stream is locked has no variant and is told by its message.
 
 **A tee with two reasons joins them.** The source of a tee is cancelled once, with the
-reasons of both branches. The spec passes an array. Here one reason is passed on unchanged.
-Two become one error that displays as `a; b` and has the first branch's reason as its
-`source()`.
+reasons of both branches. The spec passes an array. Here one reason is passed on unchanged,
+and so is the same reason from both branches, as when one `AbortController` stops a pipe on
+each. Two different ones become one error that displays as `a; b` and has the first branch's
+reason as its `source()`.
 
 ## Consequences
 
@@ -89,7 +97,20 @@ Costs and limits:
   `signal.aborted()`.
 - **A reason that names a state can be misread.** A pipe passes on whatever its other end
   failed with, `TaskDropped` and `Canceled` included. A destination can therefore report
-  `TaskDropped` although its own task is running.
+  `TaskDropped` although its own task is running. A pipe into a closed or closing destination
+  cancels its source with `Closed`. If the source is the readable side of a transform, a writer
+  upstream sees `Closed` on a stream that nobody closed.
+- **`pipe_through` with `prevent_abort` hides the source's error from the reader.** The pipe
+  ends without aborting the transform and drops its writable side, and the reader gets
+  `WritableDropped`. The spawned pipe drops its own result, so the source's error is lost.
+- **A walk along `source()` does not meet the wrapped error itself.** It goes from the
+  `StreamError` to the wrapped error's own source. Generic code that looks for a type by
+  walking the chain has to try `StreamError::downcast_ref` as well.
+- **Under `local` an `io::Error` holds only text.** It requires a `Send` payload, which a
+  `StreamError` is not there. One that goes through `AsyncRead` or `AsyncWrite` keeps its
+  message, and its `ErrorKind` if it wrapped an `io::Error`.
+- **An `io::Error` made by hand around a `StreamError` loses its kind** when it is converted
+  back, because only the `StreamError` is kept.
 - **Two reasons made from the same text are not equal.** Reasons compared by content as
   strings. An `Other` compares by identity, because different errors can have the same
   message.
@@ -119,7 +140,8 @@ Costs and limits:
 | `cancel(None)`, `abort(Some("stop".into()))` | unchanged |
 | `abort(Some(text))` with a `String` | `abort(Some(text.into()))` |
 | `abort(Some(error.to_string()))` | `abort(Some(error.into()))`, or `Some(StreamError::other(error))` |
-| `reason.as_deref()`, `reason.unwrap_or_default()` | `reason.map(\|r\| r.to_string())` |
+| `reason.as_deref()` | `reason.map(\|r\| r.to_string())`, and `.as_deref()` on that |
+| `reason.unwrap_or_default()` | `reason.map(\|r\| r.to_string()).unwrap_or_default()` |
 | `matches!(error, StreamError::Aborted(_))` | `signal.aborted()`, or a comparison with the reason. `StreamError::Aborted` matches only an abort without one |
 | `Err(StreamError::Aborted(controller.abort_reason()))` in a sink | `Err(controller.abort_reason().unwrap_or(StreamError::Aborted))` |
 | `StreamError::Other(e) => e.downcast_ref::<E>()` | `error.downcast_ref::<E>()` |
@@ -139,5 +161,11 @@ An `AsyncWrite` close that is refused because the stream is already closing fail
   follow one error down and up a pipeline.
 - `abort_reason_is_the_stream_error` and `signal_reason_is_the_pipe_error` cover an abort
   with a reason and without one.
-- `tee_joins_two_typed_reasons` and `tee_forwards_a_single_reason_unchanged` cover the tee.
+- `tee_joins_two_typed_reasons`, `tee_forwards_a_single_reason_unchanged` and
+  `tee_forwards_a_reason_shared_by_both_branches_unchanged` cover the tee.
 - `error_chain_prints_once` covers `source()`.
+- `boxing_a_stream_error_does_not_hide_it`,
+  `an_io_error_gives_back_the_stream_error_it_holds` and
+  `an_io_error_holds_only_the_message` cover the conversions.
+- `a_closed_destination_shows_as_closed_upstream` and
+  `prevent_abort_hides_the_source_error_from_the_reader` cover the two misleading states.
