@@ -403,9 +403,13 @@ where
         &mut self,
         controller: &mut ReadableStreamDefaultController<T>,
     ) -> StreamResult<()> {
-        if let Some(item) = self.iter.next() {
-            controller.enqueue(item)?;
-        } else {
+        let Some(item) = self.iter.next() else {
+            return controller.close();
+        };
+        controller.enqueue(item)?;
+        // Closing now, if the iterator can tell, spares the reader another read to find the end.
+        // Calling `next()` to find out could block, with this item still undelivered.
+        if self.iter.size_hint().1 == Some(0) {
             controller.close()?;
         }
         Ok(())

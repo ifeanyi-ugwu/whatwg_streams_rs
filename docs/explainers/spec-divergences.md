@@ -188,3 +188,23 @@ and a long queue, that keeps a stopped pipe working for as long as the queue las
 way. With `prevent_abort` the destination stays open, so its queued chunks are still written and the
 pipe waits for them. The source is cancelled at once in both cases. Pinned by
 `a_signal_rejects_queued_writes_at_once` and `a_signal_with_prevent_abort_waits_for_writes`.
+
+## 7. `from_vec` and `from_iterator`: the stream closes along with its last item
+
+`ReadableStream.from` finds the end of its items by asking for one more. **When does the stream close?**
+
+| | after the last item is read | the end is found |
+| --- | --- | --- |
+| Spec | still readable | on the next pull |
+| This impl, end known | closed | from the iterator's `size_hint()` |
+| This impl, end not known | still readable | on the next pull |
+
+**Why it matters:** that next pull needs demand of its own. A `tee()` that waits for room in both
+branches would hold back the end from a branch that has read everything, until the other one reads.
+
+**Why not ask for the next item in every case:** `next()` can block, on a channel for instance, and the
+item already taken would wait for it. It would also advance the iterator ahead of the reads.
+
+**Verdict:** the chunks are the same, and `closed()` settles earlier. Pinned by
+`a_known_last_item_closes_the_stream_with_it` and
+`an_iterator_of_unknown_length_is_not_asked_ahead`.

@@ -502,6 +502,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   the response. Pinned by `enqueued_bytes_wait_behind_the_read_that_lent_its_buffer`.
 - **`piping` with `preventClose` rejects when a write fails after the source has closed.** The spec
   fulfils. Pinned by `prevent_close_reports_a_write_that_fails_after_the_source_closed`.
+- **`from_vec` and `from_iterator` close the stream along with the last item** when the iterator's
+  `size_hint()` shows that none are left. `ReadableStream.from` closes on the pull after it. Pinned by
+  `a_known_last_item_closes_the_stream_with_it`.
 - **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
   read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
 
@@ -594,7 +597,14 @@ deferred until a read empties the queue, and the controller's `error()` no longe
   bucket as the writable equivalent).
 - `bad-underlying-sources.any.js` — throwing `pull`/`cancel` and enqueue/close-after-terminal
   are covered; throwing getters are §6.
-- `from.any.js` — whole-file skip: `ReadableStream.from` has no Rust surface.
+- `from.any.js` — `from_vec`, `from_iterator`, `from_stream` and `try_from_stream` are the
+  counterparts. Covered: the high-water mark is 0, so an item is taken per read and none before
+  (`from_iterator_takes_an_item_per_read` and its siblings in `regress25_readable.rs`), the end of the
+  items closes the stream, and an `Err` from `try_from_stream`'s items errors it
+  (`try_from_stream_closes_when_the_stream_ends`, `try_from_stream_errors_stream` in `regress_E.rs`).
+  An iterator that knows it has run out closes the stream along with its last item, which is an
+  accepted divergence, listed above. Skipped: the choice between iterator protocols and malformed iterators (trait bounds), and
+  `return()` on cancel (a Rust iterator has no such method and is dropped).
 - `async-iterator.any.js` — `ReadableStream` implements `futures::Stream`, whose `next()` is the
   counterpart. Covered in `regress25_readable.rs`: chunks, then the error once, then the end
   (`default_stream_iteration_ends_after_the_error`, `byte_stream_iteration_ends_after_the_error`).

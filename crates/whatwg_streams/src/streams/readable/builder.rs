@@ -32,6 +32,15 @@ where
         }
     }
 
+    /// For the ready-made sources. As with the spec's `ReadableStream.from`, the mark is 0.
+    fn on_demand(source: Source) -> Self {
+        Self::new(source).strategy(CountQueuingStrategy::new(0))
+    }
+
+    /// Sets the high-water mark and how chunks are measured against it.
+    ///
+    /// The default counts chunks. Its mark is 1 for [`builder`](ReadableStream::builder), and 0 for
+    /// the `from_*` and `try_from_*` constructors.
     pub fn strategy<S: QueuingStrategy<T> + MaybeSend + 'static>(mut self, s: S) -> Self {
         self.strategy = Box::new(s);
         self
@@ -210,8 +219,13 @@ impl<T: MaybeSend + 'static>
     ReadableStreamBuilder<T, IteratorSource<std::vec::IntoIter<T>>, DefaultStream>
 {
     /// Create a builder from a Vec
+    ///
+    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
+    /// high-water mark above 0, which takes that many ahead of the reads.
+    ///
+    /// The stream closes along with its last item.
     pub fn from_vec(vec: Vec<T>) -> Self {
-        Self::new(IteratorSource {
+        Self::on_demand(IteratorSource {
             iter: vec.into_iter(),
         })
     }
@@ -222,8 +236,15 @@ where
     I: Iterator<Item = T> + MaybeSend + 'static,
 {
     /// Create a builder from an Iterator
+    ///
+    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
+    /// high-water mark above 0, which takes that many ahead of the reads.
+    ///
+    /// The stream closes along with its last item if the iterator's `size_hint()` then says that none
+    /// are left. Otherwise the read after the last item finds the end. `next()` is not called to find
+    /// out early, because it may block or have effects.
     pub fn from_iterator(iter: I) -> Self {
-        Self::new(IteratorSource { iter })
+        Self::on_demand(IteratorSource { iter })
     }
 }
 
@@ -232,8 +253,11 @@ where
     S: Stream<Item = T> + Unpin + MaybeSend + 'static,
 {
     /// Create a builder from a Stream
+    ///
+    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
+    /// high-water mark above 0, which takes that many ahead of the reads.
     pub fn from_stream(stream: S) -> Self {
-        Self::new(AsyncStreamSource { stream })
+        Self::on_demand(AsyncStreamSource { stream })
     }
 }
 
@@ -248,8 +272,11 @@ where
     ///
     /// [`from_stream`](Self::from_stream) passes each item through as a chunk, `Err`
     /// items included.
+    ///
+    /// Items are taken only for a read that is waiting. [`strategy`](Self::strategy) can set a
+    /// high-water mark above 0, which takes that many ahead of the reads.
     pub fn try_from_stream(stream: S) -> Self {
-        Self::new(TryAsyncStreamSource { stream })
+        Self::on_demand(TryAsyncStreamSource { stream })
     }
 }
 

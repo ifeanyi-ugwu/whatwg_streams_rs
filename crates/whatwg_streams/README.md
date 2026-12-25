@@ -127,6 +127,9 @@ async fn main() {
 `from_stream` passes every item through as a chunk. For a stream of `Result`s,
 [`try_from_stream`](#errors) errors the stream on the first `Err`.
 
+Items are taken one at a time, as they are read. To take some ahead of the
+reads, set a [strategy](#queuing-strategies) with a high-water mark above 0.
+
 For other producers, implement `ReadableSource`: `pull` runs when the stream
 wants data and calls `enqueue` or `close` on the controller.
 

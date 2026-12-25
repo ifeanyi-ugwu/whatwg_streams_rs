@@ -3,7 +3,7 @@
 
 mod support;
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -285,6 +285,114 @@ mod sizes {
                 controller.desired_size()
             });
             assert_eq!(sizes, [Some(0), Some(-1), Some(-2)]);
+        });
+    }
+}
+
+mod ready_made_sources {
+    use super::*;
+
+    /// Counts the items taken from an iterator of five.
+    fn counted() -> (Arc<AtomicUsize>, impl Iterator<Item = u32> + Send + 'static) {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        let items = (0..5).inspect(move |_| {
+            count.fetch_add(1, SeqCst);
+        });
+        (taken, items)
+    }
+
+    async fn assert_lazy<Source>(
+        taken: Arc<AtomicUsize>,
+        stream: ReadableStream<u32, Source, whatwg_streams::DefaultStream>,
+    ) {
+        settle().await;
+        assert_eq!(taken.load(SeqCst), 0, "taken before any read");
+        let (_locked, reader) = stream.get_reader().unwrap();
+        for expected in 0..2 {
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(expected));
+            settle().await;
+            assert_eq!(taken.load(SeqCst), expected as usize + 1);
+        }
+    }
+
+    #[test]
+    fn from_iterator_takes_an_item_per_read() {
+        run(|| async {
+            let (taken, items) = counted();
+            assert_lazy(taken, ReadableStream::from_iterator(items).spawn(spawn)).await;
+        });
+    }
+
+    #[test]
+    fn from_stream_takes_an_item_per_read() {
+        run(|| async {
+            let (taken, items) = counted();
+            let stream = ReadableStream::from_stream(stream::iter(items)).spawn(spawn);
+            assert_lazy(taken, stream).await;
+        });
+    }
+
+    #[test]
+    fn try_from_stream_takes_an_item_per_read() {
+        run(|| async {
+            let (taken, items) = counted();
+            let items = stream::iter(items.map(Ok::<_, StreamError>));
+            assert_lazy(taken, ReadableStream::try_from_stream(items).spawn(spawn)).await;
+        });
+    }
+
+    /// The items of a `Vec` cannot be watched as they are taken, but the queue can.
+    #[test]
+    fn from_vec_queues_nothing_before_a_read() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            settle().await;
+            assert!(futures::poll!(Box::pin(reader.ready())).is_pending());
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(1));
+            assert_eq!(timeout(reader.read()).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_known_last_item_closes_the_stream_with_it() {
+        run(|| async {
+            let stream = ReadableStream::from_vec(vec![1u32, 2]).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(1));
+            settle().await;
+            assert!(futures::poll!(Box::pin(reader.closed())).is_pending());
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(2));
+            timeout(reader.closed()).await.unwrap();
+            assert_eq!(timeout(reader.read()).await.unwrap(), None);
+        });
+    }
+
+    /// `Filter` cannot tell that it has run out, so the end takes one more read.
+    #[test]
+    fn an_iterator_of_unknown_length_is_not_asked_ahead() {
+        run(|| async {
+            let (taken, items) = counted();
+            let stream = ReadableStream::from_iterator(items.filter(|n| *n < 1)).spawn(spawn);
+            let (_locked, reader) = stream.get_reader().unwrap();
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(0));
+            settle().await;
+            assert_eq!(taken.load(SeqCst), 1);
+            assert!(futures::poll!(Box::pin(reader.closed())).is_pending());
+            assert_eq!(timeout(reader.read()).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_strategy_makes_them_read_ahead() {
+        run(|| async {
+            let (taken, items) = counted();
+            let _stream = ReadableStream::from_iterator(items)
+                .strategy(CountQueuingStrategy::new(3))
+                .spawn(spawn);
+            settle().await;
+            assert_eq!(taken.load(SeqCst), 3);
         });
     }
 }
