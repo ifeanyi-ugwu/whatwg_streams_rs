@@ -705,3 +705,39 @@ mod cancel_order {
         });
     }
 }
+
+mod byte_tee {
+    use super::*;
+    use bytes::BytesMut;
+
+    /// The divergence recorded in `spec-divergences.md`: the spec lends the branch's buffer.
+    #[test]
+    fn a_byte_tee_lends_its_source_no_buffer() {
+        struct Source(Arc<Mutex<Vec<bool>>>);
+        impl ReadableByteSource for Source {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                let lent = controller.byob_request().is_some();
+                self.0.lock().unwrap().push(lent);
+                controller.enqueue(&b"ab"[..])
+            }
+        }
+        run(|| async {
+            let lent = Arc::new(Mutex::new(Vec::new()));
+            let (branch, _other) = ReadableStream::builder_bytes(Source(lent.clone()))
+                .spawn(spawn)
+                .tee()
+                .spawn(spawn)
+                .unwrap();
+            let (_locked, reader) = branch.get_byob_reader().unwrap();
+            let (_, len) = timeout(reader.read_owned(BytesMut::zeroed(4)))
+                .await
+                .unwrap();
+            assert_eq!(len, 2);
+            let lent = lent.lock().unwrap();
+            assert!(!lent.is_empty() && !lent.contains(&true));
+        });
+    }
+}

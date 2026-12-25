@@ -243,8 +243,18 @@ A default stream would need the same structure.
 source is pulled as in the spec. Until then `desired_size()` can be lower than in the spec, for example
 `Some(-1)` at a mark of 0. A `size()` with side effects sees more calls.
 
-**Verdict:** no chunk is lost, delayed or reordered, and the difference ends when the task runs. Pinned
-by `a_chunk_for_a_waiting_read_is_measured`.
+**What else is possible:**
+
+| option | effect | cost |
+| --- | --- | --- |
+| Keep the reads in the task (current) | `size()` runs, and `desired_size()` can be low for a moment | none |
+| Keep a count of waiting reads where `enqueue()` can see it | still wrong for a read that was dropped after it was counted | a second record of the reads, kept in step with the task's |
+| Put the queue and the waiting reads behind one lock, as byte streams do | follows the spec | most of the default stream's controller and task rewritten |
+
+**Verdict:** no chunk is lost, delayed or reordered, and the difference ends when the task runs. That
+does not pay for the rewrite. It is worth another look if a source needs an exact `desired_size()`, if
+a `size()` is costly or has side effects, or if the default stream's task is being restructured anyway.
+Pinned by `a_chunk_for_a_waiting_read_is_measured`.
 
 ## 9. Transforms: cancelling the readable side stops the call in progress
 
@@ -288,3 +298,31 @@ no call running, and that is the state the spec looks at.
 
 **Verdict:** the error is reported in both cases. Pinned by `terminate_during_cancel_errors_the_writable`
 and `terminate_during_cancel_rejects_it_during_a_write_too`.
+
+## 11. Byte tees: a branch's BYOB buffer does not reach the source
+
+A BYOB read on a `tee()` branch offers a buffer. **Can the source write into it?**
+
+| | `byob_request()` in the source | how the bytes get into the branches |
+| --- | --- | --- |
+| Spec | the reading branch's buffer | written into that buffer, and copied for the other branch |
+| This impl | `None` | one chunk shared by both branches, and copied out by each BYOB read |
+
+**Why:** the tee reads the source with a plain `read()`, which lends no buffer. The chunk it gets is a
+`Bytes`, which is immutable, so both branches can hold the same one. The spec copies for the second
+branch because a JavaScript buffer can be changed by whoever holds it.
+
+**What else is possible:** the tee can read into the buffer of a branch that has a BYOB read waiting,
+and copy the result for the other one. That saves a copy on one branch, and lets the source skip
+allocating a chunk of its own. It adds cases that the tee does not have today:
+
+- the read is dropped while its buffer is with the source
+- either branch is cancelled or dropped during the read
+- the stream closes while the buffer is out
+
+**What it means for a source:** `byob_request()` returns `None` under a tee, as it does for a plain
+`read()`. A source has to handle that with `enqueue()`.
+
+**Verdict:** the bytes and their order are the same. One saved copy does not pay for the new cases. It
+is worth another look if the copy shows up in a profile. No public signature stands in the way. Pinned
+by `a_byte_tee_lends_its_source_no_buffer`.
