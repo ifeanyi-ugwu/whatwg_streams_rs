@@ -521,7 +521,7 @@ fn a_signal_that_fires_while_the_pipe_runs_outranks_the_failure_it_causes() {
     impl QueuingStrategy<Bytes> for StopsWhenMeasured {
         fn size(&self, _chunk: &Bytes) -> usize {
             self.controller.abort(Some("stop".into()));
-            self.source.error("request failed".into()).unwrap();
+            self.source.error("request failed".into());
             1
         }
 
@@ -656,7 +656,8 @@ impl ReadableSource<u32> for FailsInStart {
         &mut self,
         controller: &mut ReadableStreamDefaultController<u32>,
     ) -> StreamResult<()> {
-        controller.error("source".into())
+        controller.error("source".into());
+        Ok(())
     }
 }
 

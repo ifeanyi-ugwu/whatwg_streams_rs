@@ -105,7 +105,7 @@ fn an_io_error_gives_back_the_stream_error_it_holds() {
             let mut buf = [0; 8];
             let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
             assert_eq!(read.unwrap(), 1);
-            source.controller().error(error.clone()).unwrap();
+            source.controller().error(error.clone());
             let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
             assert_eq!(StreamError::from(read.unwrap_err()), error);
 
@@ -178,7 +178,7 @@ macro_rules! assert_refusals_name_the_state {
             let reader = stream.get_reader();
             timeout(reader.ready()).await.unwrap();
             let controller = source.controller();
-            controller.error(BadRecord(2).into()).unwrap();
+            controller.error(BadRecord(2).into());
             assert_eq!(controller.enqueue($chunk), Err(StreamError::Errored));
             assert_eq!(controller.close(), Err(StreamError::Errored));
         })

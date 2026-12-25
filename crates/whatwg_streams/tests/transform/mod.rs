@@ -282,7 +282,7 @@ async fn terminate_closes_readable_side() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             controller.enqueue(chunk)?;
-            controller.terminate()?; // close readable, error writable
+            controller.terminate(); // close readable, error writable
             Ok(())
         }
     }
@@ -315,7 +315,7 @@ async fn terminate_errors_writable_side() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             controller.enqueue(chunk)?;
-            controller.terminate()?;
+            controller.terminate();
             Ok(())
         }
     }
@@ -349,7 +349,7 @@ async fn terminate_in_start_closes_immediately() {
             &mut self,
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.terminate()?;
+            controller.terminate();
             Ok(())
         }
 
@@ -393,7 +393,7 @@ async fn terminate_in_flush_closes_after_chunks() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             // terminate() in flush: readable closes, no sentinel chunk needed
-            controller.terminate()?;
+            controller.terminate();
             Ok(())
         }
     }
@@ -439,7 +439,7 @@ async fn controller_desired_size_reflects_readable_hwm() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             *self.captured.lock().unwrap() = controller.desired_size();
-            controller.terminate()?;
+            controller.terminate();
             Ok(())
         }
     }
@@ -759,7 +759,7 @@ async fn cancel_calling_controller_error_rejects_cancel_and_parallel_close() {
         async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             // Signal failure by erroring the controller, not by returning Err.
             if let Some(c) = self.ctrl.lock().unwrap().clone() {
-                c.error("thrown".into())?;
+                c.error("thrown".into());
             }
             Ok(())
         }
@@ -820,7 +820,7 @@ async fn abort_calling_controller_error_rejects_abort_and_later_cancel() {
         }
         async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
             if let Some(c) = self.ctrl.lock().unwrap().clone() {
-                c.error("thrown".into())?;
+                c.error("thrown".into());
             }
             Ok(())
         }
@@ -1069,7 +1069,7 @@ async fn transform_desired_size_goes_negative_when_over_hwm() {
             controller.enqueue(2u32)?;
             controller.enqueue(3u32)?;
             *self.final_size.lock().unwrap() = controller.desired_size();
-            controller.terminate()?;
+            controller.terminate();
             Ok(())
         }
     }
@@ -1707,7 +1707,7 @@ async fn enqueue_after_terminate_errors() {
             chunk: u32,
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.terminate()?;
+            controller.terminate();
             // enqueue() after terminate() must be rejected.
             let result = controller.enqueue(chunk);
             *self.enqueue_was_err.lock().unwrap() = Some(result.is_err());
@@ -1834,7 +1834,7 @@ async fn transform_throw_after_terminate_errors_readable() {
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             controller.enqueue(chunk)?;
-            controller.terminate()?;
+            controller.terminate();
             Err("transform boom".into())
         }
     }
@@ -1880,8 +1880,8 @@ async fn transform_surplus_controller_error_is_noop_first_wins() {
             _chunk: u32,
             controller: &mut TransformStreamDefaultController<u32>,
         ) -> StreamResult<()> {
-            controller.error("first".into())?;
-            let _ = controller.error("second".into());
+            controller.error("first".into());
+            controller.error("second".into());
             Ok(())
         }
     }

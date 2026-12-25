@@ -496,8 +496,8 @@ mod ending {
     fn byte_first_error_wins() {
         run(|| async {
             let source = OnPull::new(|_, controller| {
-                controller.error("first".into())?;
-                controller.error("second".into())?;
+                controller.error("first".into());
+                controller.error("second".into());
                 Err("third".into())
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
@@ -511,7 +511,7 @@ mod ending {
             let reader = stream.get_reader();
             source.controller().enqueue("ab").unwrap();
             source.controller().close().unwrap();
-            source.controller().error("late".into()).unwrap();
+            source.controller().error("late".into());
             assert_eq!(message(timeout(reader.read()).await), "late");
         });
     }
@@ -521,7 +521,7 @@ mod ending {
         run(|| async {
             let source = OnPull::new(|_, controller| {
                 controller.close()?;
-                controller.error("late".into())?;
+                controller.error("late".into());
                 Err("later".into())
             });
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
@@ -1160,7 +1160,7 @@ mod waiters {
             let reader = stream.get_reader();
             let mut ready = pin!(reader.ready());
             assert!(poll!(&mut ready).is_pending());
-            source.controller().error("boom".into()).unwrap();
+            source.controller().error("boom".into());
             assert_eq!(message(timeout(ready).await), "boom");
         });
     }

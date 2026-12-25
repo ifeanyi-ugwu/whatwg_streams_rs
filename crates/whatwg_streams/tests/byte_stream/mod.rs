@@ -714,7 +714,7 @@ async fn byte_controller_desired_size_is_none_when_errored() {
             &mut self,
             controller: &mut ReadableByteStreamController,
         ) -> StreamResult<()> {
-            controller.error("boom".into())?;
+            controller.error("boom".into());
             *self.after_error.lock().unwrap() = controller.desired_size();
             *self.captured.lock().unwrap() = true;
             Ok(())
@@ -762,7 +762,7 @@ async fn byte_parked_read_then_error_rejects() {
             controller: &mut ReadableByteStreamController,
         ) -> StreamResult<()> {
             self.fire.notified().await;
-            controller.error("error1".into())?;
+            controller.error("error1".into());
             Ok(())
         }
     }

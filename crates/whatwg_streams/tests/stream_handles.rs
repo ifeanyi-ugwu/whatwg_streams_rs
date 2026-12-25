@@ -397,8 +397,9 @@ impl ReadableSource<u32> for Ends {
     ) -> StreamResult<()> {
         match self.0.take() {
             Some(error) => controller.error(error),
-            None => controller.close(),
+            None => controller.close()?,
         }
+        Ok(())
     }
 }
 
@@ -467,7 +468,11 @@ mod stuck_transform {
             let closed = drop_output(|controller| controller.close(), false).await;
             assert_eq!(closed, Err(StreamError::Canceled));
 
-            let failed = drop_output(|controller| controller.error("no disk".into()), false);
+            let fail = |controller: &ReadableStreamDefaultController<u32>| {
+                controller.error("no disk".into());
+                Ok(())
+            };
+            let failed = drop_output(fail, false);
             assert_eq!(message(failed.await), "no disk");
 
             let signalled = drop_output(|_| Ok(()), true).await;
@@ -529,7 +534,10 @@ mod stuck_transform {
                 false,
                 move |controller: &ReadableStreamDefaultController<u32>| match round % 4 {
                     0 => controller.close(),
-                    1 => controller.error("no disk".into()),
+                    1 => {
+                        controller.error("no disk".into());
+                        Ok(())
+                    }
                     _ => Ok(()),
                 },
             ))
@@ -650,7 +658,11 @@ mod late_signal {
             let closed = fire_late(|controller| controller.close()).await;
             assert_eq!(closed, expected("disk full"));
 
-            let failed = fire_late(|controller| controller.error("no disk".into())).await;
+            let failed = fire_late(|controller| {
+                controller.error("no disk".into());
+                Ok(())
+            })
+            .await;
             assert_eq!(failed, expected("no disk"));
         });
     }
@@ -740,7 +752,10 @@ mod late_signal {
                 move |controller: &ReadableStreamDefaultController<u32>| match round % 3 {
                     0 => Ok(()),
                     1 => controller.close(),
-                    _ => controller.error("no disk".into()),
+                    _ => {
+                        controller.error("no disk".into());
+                        Ok(())
+                    }
                 },
             ))
             .spawn(spawn);

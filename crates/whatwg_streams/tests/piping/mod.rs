@@ -1850,7 +1850,7 @@ async fn pipe_to_late_abort_no_effect_after_readable_errored_with_pending_write(
             _controller: &mut WritableStreamDefaultController,
         ) -> StreamResult<()> {
             if let Some(rc) = self.read_ctrl.lock().unwrap().clone() {
-                let _ = rc.error("error1".into());
+                rc.error("error1".into());
             }
             self.write_started.notify_one();
             self.release.notified().await;

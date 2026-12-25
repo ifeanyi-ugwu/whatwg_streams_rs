@@ -304,7 +304,7 @@ mod controller_order {
         run(|| async {
             for in_start in [false, true] {
                 let (read, closed) = run_script(in_start, |controller| {
-                    controller.error("first".into())?;
+                    controller.error("first".into());
                     Err("second".into())
                 })
                 .await;

@@ -234,7 +234,7 @@ mod pipe {
                 settle().await;
                 assert!(poll!(&mut pipe).is_pending());
 
-                push.controller().error("source".into()).unwrap();
+                push.controller().error("source".into());
                 settle().await;
                 let controller = sink.controller.lock().unwrap().clone().unwrap();
                 controller.error("destination".into());
@@ -288,7 +288,7 @@ mod pipe {
 
             let controller = captured.lock().unwrap().clone().unwrap();
             controller.enqueue(vec![1]).unwrap();
-            controller.error("boom".into()).unwrap();
+            controller.error("boom".into());
             assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
             assert_eq!(log.events(), ["write [1]"]);
         });
@@ -322,7 +322,7 @@ mod pipe {
             assert!(poll!(&mut pipe).is_pending());
             settle().await;
 
-            push.controller().error("boom".into()).unwrap();
+            push.controller().error("boom".into());
             assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
             assert_eq!(log.events(), ["abort Some(\"boom\")"]);
         });
@@ -355,7 +355,7 @@ mod pipe {
                 let mut source = ReadableStream::builder(push.clone()).spawn(spawn);
                 let mut dest = WritableStream::builder(Broken).spawn(spawn);
                 settle().await;
-                push.controller().error("source".into()).unwrap();
+                push.controller().error("source".into());
                 settle().await;
                 let options = StreamPipeOptions::new().prevent_cancel(prevent_cancel);
                 let result = timeout(source.pipe_to(&mut dest, Some(options))).await;
@@ -534,8 +534,7 @@ mod pipe {
         run(|| async {
             let options = StreamPipeOptions::new().prevent_abort(true);
             let (result, events) =
-                end_source_with_writes_queued(options, None, |c| c.error("boom".into()).unwrap())
-                    .await;
+                end_source_with_writes_queued(options, None, |c| c.error("boom".into())).await;
             assert_eq!(result, Err("boom".into()));
             assert_eq!(events, ["write 1", "write 2", "write 3", "returned"]);
         });
@@ -544,10 +543,9 @@ mod pipe {
     #[test]
     fn source_error_aborts_only_after_queued_writes() {
         run(|| async {
-            let (result, events) = end_source_with_writes_queued(Default::default(), None, |c| {
-                c.error("boom".into()).unwrap()
-            })
-            .await;
+            let (result, events) =
+                end_source_with_writes_queued(Default::default(), None, |c| c.error("boom".into()))
+                    .await;
             assert_eq!(result, Err("boom".into()));
             assert_eq!(
                 events,
@@ -836,7 +834,7 @@ mod tee {
                 settle().await;
                 push.controller().enqueue(1).unwrap();
                 settle().await;
-                push.controller().error("boom".into()).unwrap();
+                push.controller().error("boom".into());
                 for branch in [first, second] {
                     let reader = branch.get_reader();
                     let closed = timeout(reader.closed()).await;
@@ -1303,7 +1301,7 @@ mod byte_tee {
                 .spawn(spawn);
             settle().await;
             let controller = captured.lock().unwrap().clone().unwrap();
-            controller.error("boom".into()).unwrap();
+            controller.error("boom".into());
             for branch in [first, second] {
                 let reader = branch.get_reader();
                 let closed = timeout(reader.closed()).await;
@@ -1464,7 +1462,7 @@ mod parallel {
                     std::hint::spin_loop();
                 }
                 if fail {
-                    controller.error("boom".into()).unwrap();
+                    controller.error("boom".into());
                 } else {
                     controller.close().unwrap();
                 }

@@ -3,7 +3,10 @@
 mod support;
 
 use support::{run, spawn, timeout};
-use whatwg_streams::{ReadableStream, StreamError, StreamResult};
+use whatwg_streams::{
+    ReadableByteStreamController, ReadableStream, ReadableStreamDefaultController, StreamError,
+    StreamResult, TransformStreamDefaultController, WritableStreamDefaultController,
+};
 
 async fn read_all<T: Send + 'static>(stream: ReadableStream<T>) -> StreamResult<Vec<T>> {
     let reader = stream.get_reader();
@@ -191,7 +194,6 @@ mod abort_signal {
     use super::*;
     use whatwg_streams::{
         AbortController, ReadableSource, StreamPipeOptions, WritableSink, WritableStream,
-        WritableStreamDefaultController,
     };
 
     struct Idle;
@@ -255,4 +257,17 @@ mod abort_signal {
             assert_eq!(timeout(signal.with_abort(async { 2 })).await, Ok(2));
         });
     }
+}
+
+/// None of them can fail, so none has a result to handle.
+#[test]
+fn error_and_terminate_return_nothing() {
+    let _: fn(&ReadableStreamDefaultController<u32>, StreamError) =
+        ReadableStreamDefaultController::error;
+    let _: fn(&ReadableByteStreamController, StreamError) = ReadableByteStreamController::error;
+    let _: fn(&WritableStreamDefaultController, StreamError) =
+        WritableStreamDefaultController::error;
+    let _: fn(&TransformStreamDefaultController<u32>, StreamError) =
+        TransformStreamDefaultController::error;
+    let _: fn(&TransformStreamDefaultController<u32>) = TransformStreamDefaultController::terminate;
 }

@@ -396,7 +396,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             .map_err(|_refused| self.refusal())
     }
 
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    /// Errors the stream and discards the queue. Does nothing if it has already closed or errored.
+    ///
+    /// A [`close`](Self::close) that is still waiting for the queue to drain does not count as closed,
+    /// and the error replaces it.
+    pub fn error(&self, error: StreamError) {
         // Spec §3.6.5: error() takes effect while the state is "readable". A close() whose queue
         // is still draining stays "readable" (closing), so error() must still apply then — hence
         // this does NOT gate on `close_requested` (unlike enqueue/close). Only a closed, errored,
@@ -411,7 +415,6 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             }
             applies
         });
-        Ok(())
     }
 
     /// The error the stream has failed with, if its task has applied one or died.

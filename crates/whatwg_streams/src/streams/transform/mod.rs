@@ -200,14 +200,13 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     ///
     /// Does nothing once [`terminate`](Self::terminate) has closed the readable side, which takes
     /// effect when the chunks queued before it have been read.
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    pub fn error(&self, error: StreamError) {
         self.errored_with
             .lock()
             .unwrap()
             .get_or_insert_with(|| error.clone());
-        let result = self.readable_controller.error(error.clone());
+        self.readable_controller.error(error.clone());
         self.error_writable(error);
-        result
     }
 
     /// How a `flush()` or `cancel()` that returned `result` ended. The spec looks at the stream's
@@ -242,12 +241,11 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// Closes the readable side, and errors the writable side with [`StreamError::Terminated`].
     ///
     /// Chunks already enqueued can still be read. A side that is already closing, closed or errored
-    /// stays as it is, so calling this again does nothing. It always returns `Ok`.
-    pub fn terminate(&self) -> StreamResult<()> {
+    /// stays as it is, so calling this again does nothing.
+    pub fn terminate(&self) {
         // Fails only for a side that has ended or is about to, which the spec passes over.
         let _ = self.readable_controller.close();
         self.error_writable(StreamError::Terminated);
-        Ok(())
     }
 
     /// How much more the readable side can take before it reaches its high-water mark, by the
@@ -752,7 +750,7 @@ impl<O: MaybeSend + 'static> Drop for TaskEnd<O> {
         } = &self.0;
         // An error would discard what a readable side that is about to end still has queued.
         if !readable_controller.is_closed_or_errored() {
-            let _ = readable_controller.error(StreamError::TaskDropped);
+            readable_controller.error(StreamError::TaskDropped);
         }
         shared.error_writable(StreamError::TaskDropped);
     }
@@ -901,10 +899,10 @@ where
             Some(TransformCommand::Close { completion }) => {
                 let flushed = transformer.flush(controller).await;
                 let outcome = controller.outcome(flushed).await;
-                let _ = match &outcome {
+                match &outcome {
                     Ok(()) => controller.terminate(),
                     Err(error) => controller.error(error.clone()),
-                };
+                }
                 controller.shared.finish(&outcome);
                 let _ = completion.send(outcome.clone());
                 return outcome;
@@ -967,14 +965,14 @@ async fn fail<O: MaybeSend + 'static>(
     cancel_rx: &mut CancelRx,
     error: &StreamError,
 ) -> Option<CancelRequest> {
-    let _ = controller.readable_controller.error(error.clone());
+    controller.readable_controller.error(error.clone());
     let request = if controller.readable_controller.ended_by_cancel().await {
         cancel_rx.next().await
     } else {
         None
     };
     if request.is_none() {
-        let _ = controller.error(error.clone());
+        controller.error(error.clone());
     }
     request
 }
@@ -997,7 +995,7 @@ where
         Ok(()) => reason.unwrap_or(StreamError::Aborted),
         Err(error) => error.clone(),
     };
-    let _ = controller.error(error);
+    controller.error(error);
     outcome
 }
 

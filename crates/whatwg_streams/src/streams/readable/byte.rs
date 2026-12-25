@@ -84,9 +84,8 @@ impl ReadableByteStreamController {
     }
 
     /// Errors the stream and discards the queue. Does nothing if it has already closed or errored.
-    pub fn error(&self, error: StreamError) -> StreamResult<()> {
+    pub fn error(&self, error: StreamError) {
         self.byte_state.error(error);
-        Ok(())
     }
 
     /// If a [`read_owned`](ReadableStreamBYOBReader::read_owned) is waiting, returns its buffer for

@@ -295,7 +295,7 @@ mod stuck_call {
         struct ErrorsThenHangs;
         impl Transformer<u32, u32> for ErrorsThenHangs {
             async fn transform(&mut self, _: u32, controller: &mut Controller) -> StreamResult<()> {
-                controller.error("bad chunk".into())?;
+                controller.error("bad chunk".into());
                 std::future::pending().await
             }
         }
@@ -505,14 +505,17 @@ mod started_write {
 
     #[test]
     fn a_controller_error_does_not_overtake_it() {
-        write_then(|controller| controller.error("too late".into()).is_ok());
+        write_then(|controller| {
+            controller.error("too late".into());
+            true
+        });
     }
 }
 
 mod terminate {
     use super::*;
 
-    /// Terminates twice in `transform()`, and fails if the second call does.
+    /// Terminates twice in `transform()`.
     struct Twice {
         enqueue_first: bool,
     }
@@ -521,8 +524,9 @@ mod terminate {
             if self.enqueue_first {
                 controller.enqueue(chunk)?;
             }
-            controller.terminate()?;
-            controller.terminate()
+            controller.terminate();
+            controller.terminate();
+            Ok(())
         }
     }
 
@@ -551,8 +555,9 @@ mod terminate {
         struct ErrorsFirst;
         impl Transformer<u32, u32> for ErrorsFirst {
             async fn transform(&mut self, _: u32, controller: &mut Controller) -> StreamResult<()> {
-                controller.error("bad chunk".into())?;
-                controller.terminate()
+                controller.error("bad chunk".into());
+                controller.terminate();
+                Ok(())
             }
         }
         run(|| async {
@@ -586,8 +591,8 @@ mod terminate {
 
         async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
             let controller = self.controller.lock().unwrap().clone().unwrap();
-            self.terminated
-                .store(controller.terminate().is_ok(), SeqCst);
+            controller.terminate();
+            self.terminated.store(true, SeqCst);
             Ok(())
         }
     }

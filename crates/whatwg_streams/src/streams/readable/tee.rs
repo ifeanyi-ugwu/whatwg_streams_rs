@@ -209,7 +209,7 @@ trait TeeBranch<T>: Clone {
     /// Wakes `waker` once `desired_size()` has grown.
     fn wake_on_room(&self, waker: &Waker);
     fn close(&self) -> StreamResult<()>;
-    fn error(&self, error: StreamError) -> StreamResult<()>;
+    fn error(&self, error: StreamError);
 }
 
 impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T> {
@@ -225,8 +225,8 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     fn close(&self) -> StreamResult<()> {
         ReadableStreamDefaultController::close(self)
     }
-    fn error(&self, error: StreamError) -> StreamResult<()> {
-        ReadableStreamDefaultController::error(self, error)
+    fn error(&self, error: StreamError) {
+        ReadableStreamDefaultController::error(self, error);
     }
 }
 
@@ -243,9 +243,8 @@ impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
     fn close(&self) -> StreamResult<()> {
         ByteStreamState::close(self)
     }
-    fn error(&self, error: StreamError) -> StreamResult<()> {
+    fn error(&self, error: StreamError) {
         ByteStreamState::error(self, error);
-        Ok(())
     }
 }
 
@@ -403,7 +402,7 @@ where
 
     fn error_branches(&self, err: StreamError) {
         for branch in &self.branches {
-            let _ = branch.error(err.clone());
+            branch.error(err.clone());
         }
     }
 

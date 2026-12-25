@@ -148,7 +148,7 @@ mod backpressure {
                 sizes.push(controller.desired_size());
                 controller.enqueue(chunk)?;
                 sizes.push(controller.desired_size());
-                controller.terminate()?;
+                controller.terminate();
                 Ok(())
             }
         }
@@ -236,7 +236,8 @@ mod flush {
             }
 
             async fn flush(&mut self, controller: &mut Controller) -> StreamResult<()> {
-                controller.error("bad trailer".into())
+                controller.error("bad trailer".into());
+                Ok(())
             }
         }
         run(|| async {
@@ -261,8 +262,9 @@ mod flush {
             if let Some(chunk) = self.0 {
                 controller.enqueue(chunk)?;
             }
-            controller.terminate()?;
-            controller.error("too late".into())
+            controller.terminate();
+            controller.error("too late".into());
+            Ok(())
         }
     }
 
@@ -330,8 +332,9 @@ mod flush {
         async fn flush(&mut self, controller: &mut Controller) -> StreamResult<()> {
             *self.0.lock().unwrap() = Some(controller.clone());
             controller.enqueue(1)?;
-            controller.terminate()?;
-            controller.error("too late".into())
+            controller.terminate();
+            controller.error("too late".into());
+            Ok(())
         }
     }
 }
@@ -418,7 +421,7 @@ mod parked_write {
             settle().await;
 
             let controller = controller.lock().unwrap().clone().expect("start() has run");
-            controller.error("upstream failed".into()).unwrap();
+            controller.error("upstream failed".into());
             let expected = "upstream failed";
             assert_eq!(message(timeout(parked).await), expected);
             assert_eq!(transformed.load(SeqCst), 0, "transform() ran after error");
@@ -482,7 +485,8 @@ mod dropped_side {
                 controller: &mut Controller,
             ) -> StreamResult<()> {
                 controller.enqueue(chunk)?;
-                controller.terminate()
+                controller.terminate();
+                Ok(())
             }
         }
         run(|| async {
@@ -802,8 +806,7 @@ mod cancel_during_a_call {
                     .split();
                 let writer = writable.get_writer();
                 let write = writer.write(1);
-                let terminated =
-                    std::thread::spawn(move || received.recv().unwrap().terminate().unwrap());
+                let terminated = std::thread::spawn(move || received.recv().unwrap().terminate());
                 timeout(write).await.expect_err("the enqueue failed");
                 terminated.join().unwrap();
             }
