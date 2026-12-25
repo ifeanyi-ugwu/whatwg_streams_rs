@@ -394,3 +394,50 @@ mod bytes {
         });
     }
 }
+
+mod async_write {
+    use super::*;
+    use futures::AsyncWriteExt;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use whatwg_streams::{Bytes, BytesMut, FromByteSlice, WritableSink, WritableStream};
+
+    #[derive(Clone)]
+    struct Collect(Arc<Mutex<Vec<u8>>>);
+
+    impl<T: AsRef<[u8]> + Send + 'static> WritableSink<T> for Collect {
+        async fn write(
+            &mut self,
+            chunk: T,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            self.0.lock().unwrap().extend_from_slice(chunk.as_ref());
+            Ok(())
+        }
+    }
+
+    async fn written_as<T: FromByteSlice + AsRef<[u8]> + Send + 'static>() -> Vec<u8> {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = WritableStream::<T>::builder(Collect(written.clone())).spawn(spawn);
+        timeout(stream.write_all(b"ab")).await.unwrap();
+        timeout(stream.write_all(b"cd")).await.unwrap();
+        timeout(stream.close()).await.unwrap();
+        written.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn bytes_stream_is_async_write() {
+        run(|| async {
+            assert_eq!(written_as::<Bytes>().await, b"abcd");
+            assert_eq!(written_as::<BytesMut>().await, b"abcd");
+            assert_eq!(written_as::<Vec<u8>>().await, b"abcd");
+            assert_eq!(written_as::<Box<[u8]>>().await, b"abcd");
+            assert_eq!(written_as::<Arc<[u8]>>().await, b"abcd");
+        });
+    }
+
+    #[test]
+    fn a_reference_counted_slice_is_made_from_bytes() {
+        assert_eq!(*Rc::<[u8]>::from_byte_slice(b"ab"), *b"ab");
+    }
+}

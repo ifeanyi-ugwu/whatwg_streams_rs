@@ -3,13 +3,14 @@
 
 use whatwg_streams::{
     AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteLengthQueuingStrategy,
-    ByteStream, Bytes, BytesMut, CountQueuingStrategy, DefaultStream, IdentityTransformer,
-    OtherError, PipeBuilder, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
-    ReadableSource, ReadableStream, ReadableStreamBYOBReader, ReadableStreamBuilder,
-    ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError, StreamPipeOptions,
-    StreamResult, StreamTypeMarker, TeeBuilder, TransformStream, TransformStreamBuilder,
-    TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
-    WritableStreamBuilder, WritableStreamDefaultController, WritableStreamDefaultWriter,
+    ByteStream, Bytes, BytesMut, CountQueuingStrategy, DefaultStream, FromByteSlice,
+    IdentityTransformer, OtherError, PipeBuilder, QueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
+    ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
+    StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, TeeBuilder, TransformStream,
+    TransformStreamBuilder, TransformStreamDefaultController, Transformer, WritableSink,
+    WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
+    WritableStreamDefaultWriter,
 };
 
 struct Source;
@@ -73,6 +74,7 @@ fn every_type_is_exported() {
 fn every_trait_is_exported() {
     fn strategy<T, S: QueuingStrategy<T>>() {}
     fn kind<K: StreamTypeMarker>() {}
+    fn from_byte_slice<T: FromByteSlice>() {}
     fn transformer<I, O, X: Transformer<I, O>>()
     where
         I: Send + 'static,
@@ -82,6 +84,7 @@ fn every_trait_is_exported() {
 
     strategy::<Bytes, ByteLengthQueuingStrategy>();
     kind::<ByteStream>();
+    from_byte_slice::<Bytes>();
     transformer::<u32, u32, IdentityTransformer<u32>>();
 }
 

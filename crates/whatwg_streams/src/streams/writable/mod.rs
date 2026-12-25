@@ -5,7 +5,7 @@ mod task;
 mod writer;
 
 pub use self::{
-    builder::WritableStreamBuilder, controller::WritableStreamDefaultController,
+    builder::WritableStreamBuilder, controller::WritableStreamDefaultController, io::FromByteSlice,
     writer::WritableStreamDefaultWriter,
 };
 

@@ -1,4 +1,4 @@
-// WritableStream implements futures::AsyncWrite when T: for<'a> From<&'a [u8]>.
+// WritableStream implements futures::AsyncWrite when T: FromByteSlice.
 // These tests exercise the AsyncWrite contract: poll_write / poll_flush / poll_close.
 // WPT has no direct equivalent; this covers the Rust trait surface.
 

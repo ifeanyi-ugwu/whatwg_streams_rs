@@ -64,8 +64,8 @@ pub use streams::{
         TransformStreamDefaultController, Transformer,
     },
     writable::{
-        WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-        WritableStreamDefaultWriter,
+        FromByteSlice, WritableSink, WritableStream, WritableStreamBuilder,
+        WritableStreamDefaultController, WritableStreamDefaultWriter,
     },
 };
 
