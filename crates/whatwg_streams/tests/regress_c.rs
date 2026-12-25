@@ -133,9 +133,18 @@ mod pipe {
         log: Log,
         started: Arc<Notify>,
         finish: Arc<Notify>,
+        controller: Arc<Mutex<Option<WritableStreamDefaultController>>>,
     }
 
     impl WritableSink<u32> for SlowClose {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
         async fn write(
             &mut self,
             chunk: u32,
@@ -210,6 +219,84 @@ mod pipe {
             assert!(poll!(&mut close).is_pending());
             assert_eq!(outcome(timeout(pipe).await), Err(CLOSED.into()));
             assert_eq!(push.log.events(), [format!("cancel Some({CLOSED:?})")]);
+        });
+    }
+
+    #[test]
+    fn a_source_that_fails_first_is_reported_while_waiting_for_a_chunk() {
+        run(|| async {
+            // Cancelling a failed source returns its error, which hides a wrong choice here.
+            for prevent_cancel in [false, true] {
+                let push = Push::default();
+                let source = ReadableStream::builder(push.clone()).spawn(spawn);
+                let sink = SlowClose::default();
+                let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+                let options = StreamPipeOptions {
+                    prevent_cancel,
+                    ..Default::default()
+                };
+                let mut pipe = Box::pin(source.pipe_to(&dest, Some(options)));
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+                assert!(poll!(&mut pipe).is_pending());
+
+                push.controller().error("source".into()).unwrap();
+                settle().await;
+                let controller = sink.controller.lock().unwrap().clone().unwrap();
+                controller.error("destination".into());
+                settle().await;
+                let result = outcome(timeout(pipe).await);
+                assert_eq!(result, Err("source".into()), "{prevent_cancel}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_chunk_read_before_the_source_failed_is_written() {
+        type Captured = Arc<Mutex<Option<ReadableByteStreamController>>>;
+        struct Idle(Captured);
+        impl ReadableByteSource for Idle {
+            async fn start(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                *self.0.lock().unwrap() = Some(controller.clone());
+                Ok(())
+            }
+
+            async fn pull(
+                &mut self,
+                _controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                Ok(())
+            }
+        }
+        struct Record(Log);
+        impl WritableSink<bytes::Bytes> for Record {
+            async fn write(
+                &mut self,
+                chunk: bytes::Bytes,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                self.0.push(format!("write {:?}", &chunk[..]));
+                Ok(())
+            }
+        }
+
+        run(|| async {
+            let captured = Captured::default();
+            let log = Log::default();
+            let source = ReadableStream::builder_bytes(Idle(captured.clone())).spawn(spawn);
+            let dest = WritableStream::builder(Record(log.clone())).spawn(spawn);
+            let mut pipe = Box::pin(source.pipe_to(&dest, None));
+            settle().await;
+            assert!(poll!(&mut pipe).is_pending());
+
+            let controller = captured.lock().unwrap().clone().unwrap();
+            controller.enqueue(vec![1]).unwrap();
+            controller.error("boom".into()).unwrap();
+            assert_eq!(outcome(timeout(pipe).await), Err("boom".into()));
+            assert_eq!(log.events(), ["write [1]"]);
         });
     }
 
@@ -536,6 +623,37 @@ mod pipe {
             };
             let (result, ()) = timeout(async { futures::join!(pipe, stop) }).await;
             assert_eq!(result, Ok(()));
+        });
+    }
+
+    // The source closes with its last chunk, while the pipe waits for that chunk.
+    #[test]
+    fn signal_during_the_last_write_is_ignored() {
+        run(|| async {
+            let log = Log::default();
+            let push = Push::default();
+            let source = ReadableStream::builder(push.clone()).spawn(spawn);
+            let sink = GatedSink::new(&log, 0);
+            let writes = sink.writes.clone();
+            let dest = WritableStream::builder(sink).spawn(spawn);
+            let controller = AbortController::new();
+            let options = StreamPipeOptions {
+                signal: Some(controller.signal()),
+                ..Default::default()
+            };
+            let pipe = source.pipe_to(&dest, Some(options));
+            let drive = async {
+                settle().await;
+                push.controller().enqueue(1).unwrap();
+                push.controller().close().unwrap();
+                settle().await;
+                controller.abort(Some("late".into()));
+                settle().await;
+                writes.add_permits(1);
+            };
+            let (result, ()) = timeout(async { futures::join!(pipe, drive) }).await;
+            assert_eq!(result, Ok(()));
+            assert_eq!(log.events(), ["write 1", "close"]);
         });
     }
 

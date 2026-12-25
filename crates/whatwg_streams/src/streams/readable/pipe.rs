@@ -7,7 +7,7 @@ use crate::streams::Unlocked;
 use crate::streams::shared::{AbortSignal, StreamResult};
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, join, join3, poll_fn, select},
+    future::{Either, join, join3, maybe_done, poll_fn, select},
     stream::FuturesUnordered,
 };
 use std::{future::Future, pin::pin, task::Poll};
@@ -45,7 +45,8 @@ where
 
         let mut writes = FuturesUnordered::new();
         let transfer = async {
-            let mut source_closed = pin!(reader.closed().fuse());
+            // Keeps its result, because the loop comes back to it after a chunk is written.
+            let mut source_closed = pin!(maybe_done(reader.closed()));
             let mut destination_closing = pin!(writer.closing().fuse());
             let mut left_over = None;
             loop {
@@ -55,18 +56,18 @@ where
 
                 // A destination may never have room, so both ends are watched while waiting for
                 // it. The order of the checks decides which end is reported when both are over.
+                let holds_chunk = left_over.is_some();
                 let mut ready = pin!(writer.ready());
                 let end = poll_fn(|cx| {
-                    let source_is_closed = match source_closed.as_mut().poll(cx) {
-                        Poll::Ready(Err(err)) => {
-                            return Poll::Ready(Some(End::SourceErrored(err)));
-                        }
-                        closed => closed.is_ready(),
-                    };
+                    let _ = source_closed.as_mut().poll(cx);
+                    let closed = source_closed.as_mut().output_mut();
+                    if let Some(Err(err)) = closed {
+                        return Poll::Ready(Some(End::SourceErrored(err.clone())));
+                    }
                     if let Poll::Ready(closing) = destination_closing.as_mut().poll(cx) {
                         return Poll::Ready(Some(End::of_destination(closing)));
                     }
-                    if source_is_closed {
+                    if closed.is_some() && !holds_chunk {
                         return Poll::Ready(Some(End::SourceClosed));
                     }
                     ready
@@ -93,12 +94,25 @@ where
                 let chunk = match left_over.take() {
                     Some(chunk) => chunk,
                     None => {
-                        let read = pin!(reader.read());
-                        match select(destination_closing.as_mut(), read).await {
-                            Either::Left((closing, _)) => return End::of_destination(closing),
-                            Either::Right((Ok(Some(chunk)), _)) => chunk,
-                            Either::Right((Ok(None), _)) => return End::SourceClosed,
-                            Either::Right((Err(err), _)) => return End::SourceErrored(err),
+                        let mut read = pin!(reader.read());
+                        let read = poll_fn(|cx| {
+                            let _ = source_closed.as_mut().poll(cx);
+                            let source_failed =
+                                matches!(source_closed.as_mut().output_mut(), Some(Err(_)));
+                            // Once the source has failed, the read settles by itself: with that
+                            // error, or with a chunk it was given earlier, which is still written.
+                            let closing = destination_closing.as_mut().poll(cx);
+                            if let (false, Poll::Ready(closing)) = (source_failed, closing) {
+                                return Poll::Ready(Err(End::of_destination(closing)));
+                            }
+                            read.as_mut().poll(cx).map(Ok)
+                        })
+                        .await;
+                        match read {
+                            Err(end) => return end,
+                            Ok(Ok(Some(chunk))) => chunk,
+                            Ok(Ok(None)) => return End::SourceClosed,
+                            Ok(Err(err)) => return End::SourceErrored(err),
                         }
                     }
                 };
