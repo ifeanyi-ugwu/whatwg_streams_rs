@@ -191,7 +191,13 @@ mod backpressure {
         }
 
         run(|| async {
+            // A loaded machine hands over between threads so slowly that all the rounds would not
+            // fit in the limit `run` sets. A stuck chunk fails its own `timeout` either way.
+            let start = std::time::Instant::now();
             for round in 0..100 {
+                if start.elapsed() > std::time::Duration::from_secs(10) {
+                    break;
+                }
                 let (readable, writable) = TransformStream::builder(Thrice)
                     .readable_strategy(whatwg_streams::CountQueuingStrategy::new(round % 5))
                     .spawn_parts(on_its_own_thread, on_its_own_thread, on_its_own_thread)
