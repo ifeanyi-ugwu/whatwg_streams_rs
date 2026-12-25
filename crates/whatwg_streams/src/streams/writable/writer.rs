@@ -1,8 +1,7 @@
-use super::{StreamCommand, WritableStream};
+use super::WritableStream;
 use crate::platform::{MaybeSend, SharedPtr};
 use crate::streams::error::StreamError;
 use crate::streams::shared::StreamResult;
-use futures::channel::oneshot;
 use futures::future::poll_fn;
 use std::future::Future;
 
@@ -194,11 +193,7 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub async fn flush(&self) -> StreamResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.stream
-            .handle
-            .send_command(StreamCommand::Flush { completion: tx })?;
-        rx.await.unwrap_or_else(|_| Err(StreamError::TaskDropped))
+        self.stream.flush().await
     }
 
     /// Abort the stream asynchronously with an optional reason.

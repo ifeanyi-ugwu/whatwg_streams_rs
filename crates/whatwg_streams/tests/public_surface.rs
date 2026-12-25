@@ -395,6 +395,42 @@ mod bytes {
     }
 }
 
+mod flush {
+    use super::*;
+    use futures::{AsyncWriteExt, SinkExt};
+    use std::sync::{Arc, Mutex};
+    use whatwg_streams::{WritableSink, WritableStream};
+
+    struct Slow(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl WritableSink<Vec<u8>> for Slow {
+        async fn write(
+            &mut self,
+            chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            settle().await;
+            self.0.lock().unwrap().push(chunk);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stream_flushes_with_both_extension_traits_in_scope() {
+        run(|| async {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let mut stream = WritableStream::builder(Slow(written.clone())).spawn(spawn);
+            timeout(stream.feed(b"ab".to_vec())).await.unwrap();
+            timeout(stream.write_all(b"cd")).await.unwrap();
+
+            timeout(stream.flush()).await.unwrap();
+
+            assert_eq!(*written.lock().unwrap(), [b"ab", b"cd"]);
+            assert_eq!(timeout(stream.close()).await, Ok(()));
+        });
+    }
+}
+
 mod async_write {
     use super::*;
     use futures::AsyncWriteExt;

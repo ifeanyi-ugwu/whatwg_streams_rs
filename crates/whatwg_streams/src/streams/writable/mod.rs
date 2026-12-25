@@ -497,8 +497,24 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
         self.handle.abort(reason).await
     }
 
+    /// Closes the stream once every accepted chunk is written. See
+    /// [`WritableStreamDefaultWriter::close`].
     pub async fn close(&self) -> StreamResult<()> {
         self.handle.close().await
+    }
+
+    /// Waits until every chunk accepted so far has been written by the sink. See
+    /// [`WritableStreamDefaultWriter::flush`].
+    ///
+    /// `stream.flush()` calls this method rather than the ones of `futures::SinkExt` and
+    /// `futures::AsyncWriteExt`, which would be ambiguous where both traits are in scope.
+    pub async fn flush(&self) -> StreamResult<()> {
+        let (completion, result) = oneshot::channel();
+        self.handle
+            .send_command(StreamCommand::Flush { completion })?;
+        result
+            .await
+            .unwrap_or_else(|_| Err(StreamError::TaskDropped))
     }
 
     /// Turns the stream into its writer. [`release_lock`](WritableStreamDefaultWriter::release_lock)

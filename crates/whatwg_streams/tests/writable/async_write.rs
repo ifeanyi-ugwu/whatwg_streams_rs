@@ -25,7 +25,7 @@ async fn async_write_all_delivers_bytes() {
         .spawn(tokio::spawn);
 
     stream.write_all(b"hello world").await.unwrap();
-    stream.flush().await.unwrap();
+    AsyncWriteExt::flush(&mut stream).await.unwrap();
     stream.close().await.unwrap();
 
     let written: Vec<u8> = collected
@@ -79,7 +79,7 @@ async fn async_write_empty_slice_is_noop() {
     assert_eq!(n, 0);
 
     // Nothing should have been enqueued
-    stream.flush().await.unwrap();
+    AsyncWriteExt::flush(&mut stream).await.unwrap();
     assert!(collected.lock().unwrap().is_empty());
 }
 
@@ -102,7 +102,7 @@ async fn async_write_multiple_writes_in_order() {
     stream.write_all(b"foo").await.unwrap();
     stream.write_all(b"bar").await.unwrap();
     stream.write_all(b"baz").await.unwrap();
-    stream.flush().await.unwrap();
+    AsyncWriteExt::flush(&mut stream).await.unwrap();
     stream.close().await.unwrap();
 
     let written: Vec<u8> = collected
@@ -132,7 +132,7 @@ async fn async_write_flush_waits_for_writes() {
         .spawn(tokio::spawn);
 
     stream.write_all(b"abc").await.unwrap();
-    stream.flush().await.unwrap();
+    AsyncWriteExt::flush(&mut stream).await.unwrap();
 
     let written: Vec<u8> = collected
         .lock()

@@ -83,7 +83,7 @@ async fn sink_flush_waits_for_writes() {
     futures::Sink::start_send(std::pin::Pin::new(&mut stream), 7u32).unwrap();
     futures::Sink::start_send(std::pin::Pin::new(&mut stream), 8u32).unwrap();
 
-    stream.flush().await.unwrap();
+    SinkExt::flush(&mut stream).await.unwrap();
     assert_eq!(*collected.lock().unwrap(), vec![7, 8]);
 }
 
