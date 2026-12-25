@@ -4,10 +4,12 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 use support::{run, spawn, timeout};
+use tokio::sync::Semaphore;
 use whatwg_streams::{
-    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError,
-    StreamPipeOptions, StreamResult, TransformStream, TransformStreamDefaultController,
-    Transformer, WritableSink, WritableStream, WritableStreamDefaultController,
+    CountQueuingStrategy, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamPipeOptions, StreamResult, TransformStream,
+    TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
+    WritableStreamDefaultController,
 };
 
 struct Once(u32);
@@ -142,5 +144,38 @@ fn prevent_cancel_returns_a_usable_source() {
 
         let writer = destination.get_writer();
         assert_eq!(timeout(writer.write(4)).await, Err(StreamError::Closed));
+    });
+}
+
+/// Takes a chunk for each permit.
+struct Gated(Arc<Semaphore>);
+
+impl WritableSink<u32> for Gated {
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        self.0.acquire().await.unwrap().forget();
+        Ok(())
+    }
+}
+
+#[test]
+fn writer_desired_size_goes_negative() {
+    run(|| async {
+        let gate = Arc::new(Semaphore::new(0));
+        let writer = WritableStream::builder(Gated(gate.clone()))
+            .strategy(CountQueuingStrategy::new(1))
+            .spawn(spawn)
+            .get_writer();
+        writer.enqueue(1).unwrap();
+        writer.enqueue(2).unwrap();
+        let last = writer.write(3);
+        assert_eq!(writer.desired_size(), Some(-2));
+
+        gate.add_permits(3);
+        timeout(last).await.unwrap();
+        assert_eq!(writer.desired_size(), Some(1));
     });
 }

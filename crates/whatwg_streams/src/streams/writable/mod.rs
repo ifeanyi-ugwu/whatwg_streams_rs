@@ -12,7 +12,7 @@ pub use self::{
 use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::shared::{StreamResult, WakerSet, WakerSlot};
+use super::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
 use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
@@ -152,14 +152,13 @@ impl<T> Shared<T> {
         }
     }
 
-    fn desired_size(&self) -> Option<usize> {
+    fn desired_size(&self) -> Option<isize> {
         let status = self.status.lock();
         match status.state {
             StreamState::Erroring(_) | StreamState::Errored(_) => None,
             StreamState::Closed => Some(0),
             StreamState::Writable => {
-                let queued = usize::try_from(status.queued_size).unwrap_or(usize::MAX);
-                Some(self.high_water_mark.saturating_sub(queued))
+                Some(remaining_capacity(self.high_water_mark, status.queued_size))
             }
         }
     }

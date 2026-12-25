@@ -193,6 +193,8 @@ function with no stream access.
 
 Covered in `writable/general.rs`, including desiredSize on errored streams,
 and `get_writer()` on closing, closed, aborted and errored streams.
+`desired_size()` goes negative past the high-water mark, as in the spec
+(`writer_desired_size_goes_negative` in `stream_handles.rs`).
 Skipped: the `locked` getter and `getWriter()` on a locked stream (§2), released-writer observations (§2), sink-as-method / `.apply`-`.call` (§5),
 and subclassing (§6).
 

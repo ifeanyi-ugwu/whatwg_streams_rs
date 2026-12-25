@@ -841,7 +841,7 @@ mod accepting {
             let (first, second) = (writer.write(1), writer.write(2));
             probe.release_write();
             timeout(first).await.unwrap();
-            assert_eq!(writer.desired_size(), Some(0));
+            assert_eq!(writer.desired_size(), Some(isize::MIN));
 
             probe.release_write();
             timeout(second).await.unwrap();

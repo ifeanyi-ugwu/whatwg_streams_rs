@@ -207,12 +207,13 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
         self.stream.handle.abort(reason).await
     }
 
-    /// How much more the stream can take before its queue is full. A chunk counts from the
-    /// moment `write()` or `enqueue()` is called until the sink has written it.
+    /// How much more the stream can take before its queue is full, or a negative value if it holds
+    /// more than its high-water mark. A chunk counts from the moment `write()` or `enqueue()` is
+    /// called until the sink has written it.
     ///
     /// Returns `None` if the stream has failed, even if the sink is still running, and `Some(0)` once
     /// it is closed.
-    pub fn desired_size(&self) -> Option<usize> {
+    pub fn desired_size(&self) -> Option<isize> {
         self.stream.handle.shared.desired_size()
     }
 
