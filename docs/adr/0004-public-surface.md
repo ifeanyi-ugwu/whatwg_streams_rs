@@ -103,7 +103,11 @@ Costs:
 - A chunk type of another crate, such as a `SmallVec<[u8; 64]>`, was writable through `AsyncWrite` if it had
   the `From`. It now needs a newtype.
 - `stream.flush()` returns a `StreamError` where a file imports only `AsyncWriteExt` and used to get an
-  `io::Error`. `?` converts it. A plain call on a stream reaches this method and not the trait's.
+  `io::Error`. `?` converts it, and a function that returned the call's result needs
+  `Ok(stream.flush().await?)`. A plain call on a stream reaches this method and not the trait's.
+- The future of `stream.flush()` is not `Unpin`, which `SinkExt::flush` was. A caller that passes it
+  to `futures::future::select`, or to anything else that needs `Unpin`, pins it with `pin!` or calls
+  `SinkExt::flush(&mut stream)`.
 - Each new export is added by hand to `lib.rs` and to the export test. A type without `Debug` fails a lint.
 
 ## Alternatives rejected
@@ -174,7 +178,8 @@ A source that has nothing to pass on for now, and is not at its end, waits for t
   `try_from_stream_accepts_try_unfold`
 - `strategies_on_two_threads_do_not_deadlock` and `writers_on_two_threads_do_not_deadlock`
 - `a_sink_passes_its_signal_to_a_pipe` and `with_abort_returns_the_reason_or_the_result`
-- `byte_hwm_is_bytes` and `a_byte_tee_takes_a_mark_for_each_branch`
+- `byte_hwm_is_bytes`, `a_byte_tee_takes_a_mark_for_each_branch` and
+  `a_byte_tee_gives_each_branch_its_own_mark`
 - `empty_enqueue_is_an_error` and `empty_read_owned_is_an_error`
 - `bytes_stream_is_async_write` and `a_stream_flushes_with_both_extension_traits_in_scope`
 - `error_and_terminate_return_nothing` and `a_builder_dropped_unused_is_a_warning`
