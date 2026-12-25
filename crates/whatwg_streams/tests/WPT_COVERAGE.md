@@ -299,7 +299,10 @@ source and rejects — with a throwing `source.cancel()` surfacing its rejection
 `pipe_to_cancel_rejection_on_dest_close_propagates_backward` — see also
 `pipe_to_closed_dest_cancels_source_and_rejects`. The pipe's own close (source exhausted →
 `writer.close()`) is a separate arm that returns directly, so this only affects a destination
-closed out from under the pipe.
+closed out from under the pipe. A destination counts as closed from the moment its close is requested,
+as with the spec's `WritableStreamCloseQueuedOrInFlight`, and no chunk is taken from the source after
+that (`a_closing_destination_costs_the_source_nothing`,
+`closing_the_destination_ends_a_pipe_that_waits_for_a_chunk`).
 
 The mirror case — the *source* is already closed when the destination errors — must NOT cancel
 the source: the last write rejects, `pipe_to` rejects with that write error, and the source's

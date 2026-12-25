@@ -119,7 +119,8 @@ then seals the bucket.
 **The mechanic:** `pipe_to` grabs a writer on the destination and checks its state before doing
 anything useful. The destination is already closed, so it bails immediately with *"cannot pipe to a
 closed writable stream"* — the same rule as `pipe_to_closed_dest_cancels_source_and_rejects`, with no
-exception carved out for "…but the source happened to be empty."
+exception carved out for "…but the source happened to be empty." The same goes for a destination that
+has been told to close and has not finished.
 
 **On determinism** (an audit worried this was luck): "source is done" and "destination closed" are
 **both** true at once here. The fear was a coin flip: sometimes fulfil, sometimes reject. It is not —

@@ -127,6 +127,92 @@ mod pipe {
         }
     }
 
+    /// Takes every chunk at once, and finishes closing only when told to.
+    #[derive(Clone, Default)]
+    struct SlowClose {
+        log: Log,
+        started: Arc<Notify>,
+        finish: Arc<Notify>,
+    }
+
+    impl WritableSink<u32> for SlowClose {
+        async fn write(
+            &mut self,
+            chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            self.log.push(format!("write {chunk}"));
+            Ok(())
+        }
+
+        async fn close(self) -> StreamResult<()> {
+            self.started.notify_one();
+            self.finish.notified().await;
+            Ok(())
+        }
+    }
+
+    const CLOSED: &str = "cannot pipe to a closed writable stream";
+
+    #[test]
+    fn a_closing_destination_costs_the_source_nothing() {
+        run(|| async {
+            for prevent_close in [false, true] {
+                let taken = Arc::new(AtomicUsize::new(0));
+                let counted = taken.clone();
+                let source = ReadableStream::from_iterator((0u32..3).inspect(move |_| {
+                    counted.fetch_add(1, SeqCst);
+                }))
+                .strategy(CountQueuingStrategy::new(0))
+                .spawn(spawn);
+                let sink = SlowClose::default();
+                let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+                let mut close = Box::pin(dest.close());
+                assert!(poll!(&mut close).is_pending());
+                timeout(sink.started.notified()).await;
+
+                let options = StreamPipeOptions {
+                    prevent_close,
+                    ..Default::default()
+                };
+                let result = timeout(source.pipe_to(&dest, Some(options))).await;
+                assert_eq!(outcome(result), Err(CLOSED.into()), "{prevent_close}");
+                assert_eq!(taken.load(SeqCst), 0, "{prevent_close}");
+                sink.finish.notify_one();
+                assert_eq!(timeout(close).await, Ok(()));
+            }
+        });
+    }
+
+    // Nothing happens at the source, so the close is all there is to wake the pipe.
+    #[test]
+    fn closing_the_destination_ends_a_pipe_that_waits_for_a_chunk() {
+        run(|| async {
+            let push = Push::default();
+            let source = ReadableStream::builder(push.clone()).spawn(spawn);
+            let sink = SlowClose::default();
+            let dest = WritableStream::builder(sink.clone()).spawn(spawn);
+            let options = StreamPipeOptions {
+                prevent_close: true,
+                ..Default::default()
+            };
+            let mut pipe = Box::pin(source.pipe_to(&dest, Some(options)));
+            assert!(poll!(&mut pipe).is_pending());
+            settle().await;
+            push.controller().enqueue(1).unwrap();
+            for _ in 0..4 {
+                assert!(poll!(&mut pipe).is_pending());
+                settle().await;
+            }
+            assert_eq!(sink.log.events(), ["write 1"]);
+
+            let mut close = Box::pin(dest.close());
+            assert!(poll!(&mut close).is_pending());
+            assert_eq!(outcome(timeout(pipe).await), Err(CLOSED.into()));
+            assert_eq!(push.log.events(), [format!("cancel Some({CLOSED:?})")]);
+        });
+    }
+
     #[test]
     fn closed_source_reaches_hwm_zero_dest() {
         run(|| async {
@@ -432,27 +518,6 @@ mod pipe {
 
     #[test]
     fn signal_during_final_close_is_ignored() {
-        #[derive(Clone, Default)]
-        struct SlowClose {
-            started: Arc<Notify>,
-            finish: Arc<Notify>,
-        }
-        impl WritableSink<u32> for SlowClose {
-            async fn write(
-                &mut self,
-                _chunk: u32,
-                _controller: &mut WritableStreamDefaultController,
-            ) -> StreamResult<()> {
-                Ok(())
-            }
-
-            async fn close(self) -> StreamResult<()> {
-                self.started.notify_one();
-                self.finish.notified().await;
-                Ok(())
-            }
-        }
-
         run(|| async {
             let sink = SlowClose::default();
             let source = ReadableStream::from_vec(vec![1u32]).spawn(spawn);
@@ -955,6 +1020,49 @@ mod parallel {
             };
             assert_eq!(timeout(source.pipe_to(&dest, Some(options))).await, Ok(()));
             assert_eq!(written.load(SeqCst), chunks, "round {round}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipe_beside_a_close_does_not_lose_chunks_unreported() {
+        struct SlowToClose(Arc<AtomicUsize>);
+        impl WritableSink<usize> for SlowToClose {
+            async fn write(
+                &mut self,
+                _chunk: usize,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                self.0.fetch_add(1, SeqCst);
+                Ok(())
+            }
+
+            async fn close(self) -> StreamResult<()> {
+                for _ in 0..20 {
+                    yield_now().await;
+                }
+                Ok(())
+            }
+        }
+
+        for round in 0..ROUNDS {
+            let written = Arc::new(AtomicUsize::new(0));
+            let source = ReadableStream::from_iterator(0..10).spawn(tokio::spawn);
+            let dest = WritableStream::builder(SlowToClose(written.clone())).spawn(tokio::spawn);
+            let options = StreamPipeOptions {
+                prevent_close: true,
+                ..Default::default()
+            };
+            let pipe = source.pipe_to(&dest, Some(options));
+            let close = async {
+                for _ in 0..round % 30 {
+                    yield_now().await;
+                }
+                dest.close().await
+            };
+            let (piped, closed) = timeout(async { futures::join!(pipe, close) }).await;
+            assert_eq!(closed, Ok(()), "round {round}");
+            let all_written = written.load(SeqCst) == 10;
+            assert!(piped.is_err() || all_written, "round {round}");
         }
     }
 

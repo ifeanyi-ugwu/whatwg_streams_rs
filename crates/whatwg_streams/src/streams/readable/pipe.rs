@@ -22,8 +22,8 @@ enum End {
 }
 
 impl End {
-    fn of_destination(closed: StreamResult<()>) -> Self {
-        closed.map_or_else(Self::DestinationErrored, |()| Self::DestinationClosed)
+    fn of_destination(closing: StreamResult<()>) -> Self {
+        closing.map_or_else(Self::DestinationErrored, |()| Self::DestinationClosed)
     }
 }
 
@@ -46,10 +46,11 @@ where
         let mut writes = FuturesUnordered::new();
         let transfer = async {
             let mut source_closed = pin!(reader.closed().fuse());
-            let mut destination_closed = pin!(writer.closed().fuse());
+            let mut destination_closing = pin!(writer.closing().fuse());
             let mut left_over = None;
             loop {
-                // A failed write also errors the destination, which is checked next.
+                // A write fails only if the destination has failed or is closing, and that is
+                // checked next.
                 while let Some(Some(_)) = writes.next().now_or_never() {}
 
                 // A destination may never have room, so both ends are watched while waiting for
@@ -62,8 +63,8 @@ where
                         }
                         closed => closed.is_ready(),
                     };
-                    if let Poll::Ready(closed) = destination_closed.as_mut().poll(cx) {
-                        return Poll::Ready(Some(End::of_destination(closed)));
+                    if let Poll::Ready(closing) = destination_closing.as_mut().poll(cx) {
+                        return Poll::Ready(Some(End::of_destination(closing)));
                     }
                     if source_is_closed {
                         return Poll::Ready(Some(End::SourceClosed));
@@ -93,8 +94,8 @@ where
                     Some(chunk) => chunk,
                     None => {
                         let read = pin!(reader.read());
-                        match select(destination_closed.as_mut(), read).await {
-                            Either::Left((closed, _)) => return End::of_destination(closed),
+                        match select(destination_closing.as_mut(), read).await {
+                            Either::Left((closing, _)) => return End::of_destination(closing),
                             Either::Right((Ok(Some(chunk)), _)) => chunk,
                             Either::Right((Ok(None), _)) => return End::SourceClosed,
                             Either::Right((Err(err), _)) => return End::SourceErrored(err),
@@ -175,8 +176,8 @@ where
 
     /// Moves every chunk into `destination`, then closes it.
     ///
-    /// If the source fails, the destination is aborted. If the destination fails or is closed by
-    /// someone else, the source is cancelled. Either way the pipe returns the error.
+    /// If the source fails, the destination is aborted. If the destination fails, or someone else
+    /// starts to close it, the source is cancelled. Either way the pipe returns the error.
     /// [`StreamPipeOptions`] can turn off each of these effects on the other end.
     ///
     /// The pipe returns only when the destination has settled every chunk it was given. With
