@@ -29,6 +29,7 @@ async fn settle() {
 struct Push {
     controller: Arc<Mutex<Option<Controller>>>,
     pulls: Arc<AtomicUsize>,
+    cancels: Arc<AtomicUsize>,
 }
 
 impl Push {
@@ -46,6 +47,11 @@ impl ReadableSource<u32> for Push {
 
     async fn pull(&mut self, _controller: &mut Controller) -> StreamResult<()> {
         self.pulls.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    async fn cancel(&mut self, _reason: Option<String>) -> StreamResult<()> {
+        self.cancels.fetch_add(1, SeqCst);
         Ok(())
     }
 }
@@ -427,6 +433,94 @@ mod ready_made_sources {
                 .spawn(spawn);
             settle().await;
             assert_eq!(taken.load(SeqCst), 3);
+        });
+    }
+}
+
+/// A controller call and a `cancel()` that both come while the stream's task is polling.
+#[cfg(feature = "send")]
+mod cancel_order {
+    use super::*;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Wake, Waker},
+    };
+
+    type Cancel = Pin<Box<dyn Future<Output = StreamResult<()>> + Send>>;
+
+    /// Runs `call` and then starts the cancel, from inside the task's poll that wakes it.
+    struct CallThenCancel {
+        controller: Controller,
+        call: fn(&Controller),
+        cancel: Mutex<Cancel>,
+    }
+
+    impl Wake for CallThenCancel {
+        fn wake(self: Arc<Self>) {
+            (self.call)(&self.controller);
+            let mut cancel = self.cancel.lock().unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(cancel.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+
+    /// Returns the outcome of the cancel, and how often the source was cancelled. `queued` chunks
+    /// are left in the queue when `call` runs.
+    async fn cancel_after(queued: u32, call: fn(&Controller)) -> (StreamResult<()>, usize) {
+        let source = Push::default();
+        let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+        settle().await;
+        for chunk in 0..=queued {
+            source.controller().enqueue(chunk).unwrap();
+        }
+        settle().await;
+        let (_locked, reader) = stream.get_reader().unwrap();
+        let reader = Arc::new(reader);
+        let canceller = reader.clone();
+        let waker = Arc::new(CallThenCancel {
+            controller: source.controller(),
+            call,
+            cancel: Mutex::new(Box::pin(async move { canceller.cancel(None).await })),
+        });
+        {
+            let task_waker = Waker::from(waker.clone());
+            let mut cx = Context::from_waker(&task_waker);
+            let mut read = Box::pin(reader.read());
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+            settle().await;
+            assert_eq!(timeout(read).await.unwrap(), Some(0));
+        }
+        let outcome = timeout(std::future::poll_fn(|cx| {
+            waker.cancel.lock().unwrap().as_mut().poll(cx)
+        }))
+        .await;
+        (outcome, source.cancels.load(SeqCst))
+    }
+
+    #[test]
+    fn an_error_wins_over_a_later_cancel() {
+        run(|| async {
+            for queued in [0, 1] {
+                let error = |controller: &Controller| controller.error("boom".into()).unwrap();
+                let (outcome, cancels) = cancel_after(queued, error).await;
+                assert_eq!(outcome.unwrap_err().to_string(), "boom", "{queued} queued");
+                assert_eq!(cancels, 0, "{queued} queued");
+            }
+        });
+    }
+
+    /// With an empty queue the close is already complete. With chunks queued the stream is still
+    /// readable, and the cancel reaches the source.
+    #[test]
+    fn a_close_comes_before_a_later_cancel() {
+        run(|| async {
+            for (queued, expected_cancels) in [(0, 0), (1, 1)] {
+                let close = |controller: &Controller| controller.close().unwrap();
+                let (outcome, cancels) = cancel_after(queued, close).await;
+                assert_eq!(outcome, Ok(()), "{queued} queued");
+                assert_eq!(cancels, expected_cancels, "{queued} queued");
+            }
         });
     }
 }

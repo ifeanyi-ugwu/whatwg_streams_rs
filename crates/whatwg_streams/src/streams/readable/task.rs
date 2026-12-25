@@ -206,6 +206,8 @@ where
                 Poll::Ready(Some(StreamCommand::Read { completion })) => self.read(completion),
                 Poll::Ready(Some(StreamCommand::Unread { chunk })) => self.unread(chunk),
                 Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
+                    // An error() or close() made since they were last applied came before this.
+                    self.apply_controller_msgs(cx);
                     self.cancel(CancelRequest { reason, completion });
                 }
                 Poll::Ready(None) => self.handles_dropped = true,
