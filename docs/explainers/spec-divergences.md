@@ -235,3 +235,27 @@ source is pulled as in the spec. Until then `desired_size()` can be lower than i
 
 **Verdict:** no chunk is lost, delayed or reordered, and the difference ends when the task runs. Pinned
 by `a_chunk_for_a_waiting_read_is_measured`.
+
+## 9. Transforms: cancelling the readable side stops the call in progress
+
+`reader.cancel()` can arrive while `Transformer::start()` or `Transformer::transform()` is still
+running. **What happens to that call?**
+
+| | the call in progress | the write in progress |
+| --- | --- | --- |
+| Spec | keeps running, at the same time as `cancel()` | settles with the call's result |
+| This impl | its future is dropped, and then `cancel()` runs | rejects with the cancel reason |
+
+**Why the calls cannot overlap:** both take `&mut self`. `cancel()` can run only once the call has
+given up its borrow of the transformer, either by returning or by being dropped.
+
+**Why the call is dropped:** waiting for it would let a transformer that is stuck on its upstream
+hold up `reader.cancel()`, and with it every pipe downstream. In the spec neither waits.
+
+`writable.abort()` waits for the call in progress, as in the spec. A `flush()` in progress is not
+stopped either: a cancel that arrives during it returns the outcome of the close, also as in the
+spec.
+
+**Verdict:** `cancel()` is as prompt as in the spec. The cost is that a transformer can be
+interrupted at any `.await` in those two calls, which the docs of `Transformer` state. Pinned by
+`cancel_does_not_wait_for_a_stuck_transform` and `cancel_does_not_wait_for_a_stuck_start`.

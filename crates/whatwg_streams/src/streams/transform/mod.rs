@@ -253,6 +253,17 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 }
 
 /// Transformer trait
+///
+/// # Interrupted calls
+///
+/// Cancelling the readable side does not wait for a [`start`](Self::start) or
+/// [`transform`](Self::transform) in progress. The call's future is dropped at the `.await` it has
+/// reached, and [`cancel`](Self::cancel) runs next. The write in progress then fails with the cancel
+/// reason. State that has to stay consistent across an `.await` belongs in `self`, where `cancel`
+/// and [`Drop`] can deal with it.
+///
+/// [`flush`](Self::flush) is not interrupted, and an `abort()` of the writable side waits for the
+/// call in progress.
 pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend + 'static {
     /// Called once when the transform stream is created
     fn start(
@@ -288,7 +299,9 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// both `readable.cancel(reason)` and `writable.abort(reason)`. Use it to release
     /// any resources the transformer holds (upstream handles, file descriptors, etc.).
     ///
-    /// It runs even if [`start`](Self::start) fails, when the `cancel()` or `abort()` came first.
+    /// It runs even if [`start`](Self::start) fails, when the `cancel()` or `abort()` came first,
+    /// and after a `start` or [`transform`](Self::transform) that a `cancel()`
+    /// [interrupted](Self#interrupted-calls).
     ///
     /// If this method returns `Err`, or errors a controller cloned in `start`, the `cancel()`
     /// or `abort()` call returns that error.
@@ -654,8 +667,10 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     T: Transformer<I, O>,
 {
     let mut start_failed = false;
-    let mut finished = match transformer.start(&mut controller).await {
-        Ok(()) => {
+    let started = unless_cancelled(transformer.start(&mut controller), &mut cancel_rx).await;
+    let mut finished = match started {
+        Err(request) => cancel(&mut transformer, &controller, request).await,
+        Ok(Ok(())) => {
             serve(
                 &mut transformer,
                 &mut transform_rx,
@@ -664,7 +679,7 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
             )
             .await
         }
-        Err(error) => match fail(&controller, &mut cancel_rx, &error).await {
+        Ok(Err(error)) => match fail(&controller, &mut cancel_rx, &error).await {
             Some(request) => cancel(&mut transformer, &controller, request).await,
             None => {
                 start_failed = true;
@@ -725,10 +740,7 @@ where
             Some(TransformCommand::Write { chunk, completion }) => {
                 let space = futures::select_biased! {
                     request = cancel_rx.select_next_some() => {
-                        let finished = cancel(transformer, controller, request).await;
-                        let error = controller.shared.writable_error();
-                        let _ = completion.send(Err(error.unwrap_or(StreamError::Canceled)));
-                        return finished;
+                        return cancel_write(transformer, controller, request, completion).await;
                     }
                     space = controller.wait_for_readable_space().fuse() => space,
                 };
@@ -738,7 +750,13 @@ where
                     continue;
                 }
 
-                let result = transformer.transform(chunk, controller).await;
+                let call = transformer.transform(chunk, controller);
+                let result = match unless_cancelled(call, cancel_rx).await {
+                    Ok(result) => result,
+                    Err(request) => {
+                        return cancel_write(transformer, controller, request, completion).await;
+                    }
+                };
                 if let Err(error) = &result {
                     // The call often fails because a cancel closed the readable side under it.
                     // That cancel still runs, as it would have in the spec, during the call.
@@ -776,6 +794,23 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+/// Drives `start()` or `transform()` until it returns, or until a cancel of the readable side
+/// arrives, which is then the `Err`.
+///
+/// Returning on a cancel drops the call, which gives up its borrow of the transformer. That is what
+/// lets `Transformer::cancel()` run without waiting for a stuck call. The cancel is checked first,
+/// so a call that fails at the same moment cannot win.
+async fn unless_cancelled(
+    call: impl Future<Output = StreamResult<()>>,
+    cancel_rx: &mut CancelRx,
+) -> Result<StreamResult<()>, CancelRequest> {
+    let mut call = std::pin::pin!(call.fuse());
+    futures::select_biased! {
+        request = cancel_rx.select_next_some() => Err(request),
+        result = call => Ok(result),
     }
 }
 
@@ -841,6 +876,22 @@ where
     controller.error_writable(error);
     let _ = completion.send(outcome.clone());
     outcome
+}
+
+/// Runs a [`cancel`] that arrived during a write, which then fails with the writable side's error.
+async fn cancel_write<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
+    transformer: &mut T,
+    controller: &TransformStreamDefaultController<O>,
+    request: CancelRequest,
+    write: oneshot::Sender<StreamResult<()>>,
+) -> StreamResult<()>
+where
+    T: Transformer<I, O>,
+{
+    let finished = cancel(transformer, controller, request).await;
+    let error = controller.shared.writable_error();
+    let _ = write.send(Err(error.unwrap_or(StreamError::Canceled)));
+    finished
 }
 
 /// An identity transformer that passes chunks through unchanged.
