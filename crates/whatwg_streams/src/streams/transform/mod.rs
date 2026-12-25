@@ -82,7 +82,6 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
             backpressure: Backpressure::new(high_water_mark),
             writable_controller: writable.controller.clone(),
             writable_error: std::sync::Mutex::new(None),
-            unclosed: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             terminated_empty: AtomicBool::new(false),
             finished: std::sync::Mutex::new(None),
@@ -230,16 +229,9 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
 
     /// Ends the readable side for a writable side that went away without closing.
     fn writable_dropped(&self) {
-        if self.readable_controller.is_closed_or_errored() {
-            return;
-        }
-        self.shared.unclosed.store(true, Ordering::Release);
-        match self.shared.unclosed_error(&self.readable_controller) {
-            Some(error) => {
-                let _ = self.readable_controller.error(error);
-            }
-            None => self.shared.backpressure.wake_all(),
-        }
+        self.readable_controller.error_once_drained(
+            "The writable side of the TransformStream was dropped without being closed".into(),
+        );
     }
 
     /// Closes the readable side and errors the writable side of the stream
@@ -338,9 +330,6 @@ struct Shared {
     /// The first error sent to the writable side from here. The writable side stores it only when
     /// its own task runs, and a write waiting in the transform has to fail with it before that.
     writable_error: std::sync::Mutex<Option<StreamError>>,
-    /// The writable side is gone and was not closed. The readable side errors for it once its
-    /// queue is empty, since an error discards what is queued.
-    unclosed: AtomicBool,
     /// `terminate()` closed the readable side.
     terminated: AtomicBool,
     /// It did so with nothing queued, which leaves no chunk to wait for: the readable side is
@@ -388,17 +377,6 @@ impl Shared {
         readable.desired_size() == Some(self.backpressure.high_water_mark)
     }
 
-    /// What the readable side fails with if the writable side went away without closing and
-    /// everything it wrote has been read.
-    fn unclosed_error<O: MaybeSend + 'static>(
-        &self,
-        readable: &ReadableStreamDefaultController<O>,
-    ) -> Option<StreamError> {
-        (self.unclosed.load(Ordering::Acquire) && self.is_empty(readable)).then(|| {
-            "The writable side of the TransformStream was dropped without being closed".into()
-        })
-    }
-
     /// Resolves once the `round` that a `pull()` released is over, or no chunk will end it.
     fn poll_applied<O: MaybeSend + 'static>(
         &self,
@@ -407,9 +385,7 @@ impl Shared {
         readable: &ReadableStreamDefaultController<O>,
     ) -> Poll<()> {
         poll_registered(&self.backpressure.pull_waker, cx, || {
-            self.backpressure.round() != round
-                || self.unclosed.load(Ordering::Acquire)
-                || readable.is_closed_or_errored()
+            self.backpressure.round() != round || readable.is_closed_or_errored()
         })
     }
 
@@ -579,8 +555,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
             // returning before a chunk came would spin while the upstream is still working.
             poll_fn(|cx| self.shared.poll_applied(cx, round, controller)).await;
         }
-        // With chunks still queued, the read that takes the next one brings another pull.
-        self.shared.unclosed_error(controller).map_or(Ok(()), Err)
+        Ok(())
     }
 
     async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
@@ -672,9 +647,8 @@ impl<O: MaybeSend + 'static> Drop for TaskEnd<O> {
             shared,
             ..
         } = &self.0;
-        // An error would discard what a closing readable side, or one whose writable side was
-        // dropped, still has queued.
-        if !readable_controller.is_closed_or_errored() && !shared.unclosed.load(Ordering::Acquire) {
+        // An error would discard what a readable side that is about to end still has queued.
+        if !readable_controller.is_closed_or_errored() {
             let _ = readable_controller.error(StreamError::TaskDropped);
         }
         shared.error_writable(StreamError::TaskDropped);

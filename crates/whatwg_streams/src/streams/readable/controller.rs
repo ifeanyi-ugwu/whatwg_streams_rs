@@ -13,6 +13,7 @@ pub(super) enum ControllerMsg<T> {
     Enqueue { chunk: T, size: usize },
     Close,
     Error(StreamError),
+    ErrorOnceDrained(StreamError),
 }
 
 /// What the stream task, the controllers and the readers of one default stream all see.
@@ -143,8 +144,11 @@ impl<T> SharedState<T> {
         cx: &mut Context<'_>,
     ) -> Poll<StreamResult<()>> {
         waiter.poll_until(cx, || {
-            self.outcome()
-                .or_else(|| (self.readable_chunks.load(Ordering::Acquire) > 0).then_some(Ok(())))
+            // A stream that errored once drained can still hold a chunk that an abandoned read gave
+            // back.
+            (self.readable_chunks.load(Ordering::Acquire) > 0)
+                .then_some(Ok(()))
+                .or_else(|| self.outcome())
         })
     }
 
@@ -278,5 +282,20 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
             .unbounded_send(ControllerMsg::Error(error))
             .map_err(|_| StreamError::from("Failed to error stream"))?;
         Ok(())
+    }
+
+    /// Ends the stream as [`close`](Self::close) does, but with an error in place of the clean
+    /// end. [`error`](Self::error) would discard the chunks still queued.
+    ///
+    /// Does nothing if the stream is already closing, closed or errored.
+    pub(crate) fn error_once_drained(&self, error: StreamError) {
+        if self.is_stream_unusable() {
+            return;
+        }
+        self.shared.close_requested.store(true, Ordering::Release);
+        // A task that is gone has ended the stream already.
+        let _ = self
+            .tx
+            .unbounded_send(ControllerMsg::ErrorOnceDrained(error));
     }
 }

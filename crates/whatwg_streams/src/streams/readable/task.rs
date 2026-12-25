@@ -70,11 +70,13 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     /// this, a level-triggered `desired_size > 0` gate re-pulls forever on a source whose pull()
     /// enqueues nothing (busy loop). Starts armed for the post-start pull.
     needs_pull: bool,
-    /// A close() requested while the queue still holds chunks. The spec keeps the stream
-    /// "readable" (closing) until the queue drains, so a controller.error() in that window still
-    /// errors the stream. The Closed transition is deferred until the read that empties the queue.
-    close_pending: bool,
-    cancelled: bool,
+    /// How the stream ends once its queue has drained. Set by a close(), or an
+    /// error_once_drained(), requested while the queue still holds chunks. The spec keeps a closing
+    /// stream "readable" until the queue drains, so a controller.error() in that window still
+    /// errors the stream. The transition is deferred until the read that empties the queue.
+    pending_end: Option<StreamResult<()>>,
+    /// cancel() or error() discarded the queue, and a chunk that a read gives back belongs to it.
+    queue_discarded: bool,
     handles_dropped: bool,
 }
 
@@ -109,8 +111,8 @@ where
             cancel_request: None,
             cancel_call: None,
             needs_pull: true,
-            close_pending: false,
-            cancelled: false,
+            pending_end: None,
+            queue_discarded: false,
             handles_dropped: false,
         }
     }
@@ -160,12 +162,12 @@ where
         while let Poll::Ready(Some(msg)) = self.ctrl_rx.poll_next_unpin(cx) {
             match msg {
                 ControllerMsg::Enqueue { chunk, size } => {
-                    // No chunk may enter the queue once the stream is closing (close_pending),
+                    // No chunk may enter the queue once the stream is closing (pending_end),
                     // closed, or errored. The controller's enqueue() rejects this synchronously in
                     // the usual single-task case; this also drops a stray enqueue from a cross-task
                     // enqueue/close race (the controller is Clone and Send, so that race is real in
                     // Rust even though it cannot happen in single-threaded JS).
-                    if self.close_pending || self.state != StreamState::Readable {
+                    if self.pending_end.is_some() || self.state != StreamState::Readable {
                         self.shared.uncount(size);
                         continue;
                     }
@@ -180,19 +182,8 @@ where
                     // was in flight — the analogue of [[pullAgain]].
                     self.needs_pull = true;
                 }
-                ControllerMsg::Close => {
-                    if self.state == StreamState::Readable {
-                        if self.queue.is_empty() {
-                            self.close();
-                        } else {
-                            // Queue not empty: stay "readable" (closing) so a later
-                            // controller.error() still applies. The read that drains the last
-                            // chunk finalizes the close. (pending_reads is empty here — a pending
-                            // read would have dequeued from the queue.)
-                            self.close_pending = true;
-                        }
-                    }
-                }
+                ControllerMsg::Close => self.end_once_drained(Ok(())),
+                ControllerMsg::ErrorOnceDrained(err) => self.end_once_drained(Err(err)),
                 ControllerMsg::Error(err) => self.error(err),
             }
         }
@@ -217,22 +208,26 @@ where
         if completion.is_canceled() {
             return;
         }
-        if self.state == StreamState::Errored {
-            let _ = completion.send(Err(self.shared.stored_error()));
-            return;
-        }
-        // A closed stream can still hold a chunk that an abandoned read gave back.
+        // The queue comes first, because a stream that ended once it had drained can still hold a
+        // chunk that an abandoned read gave back.
         let Some(QueuedChunk { chunk, size }) = self.queue.pop_front() else {
-            if self.state == StreamState::Closed {
-                let _ = completion.send(Ok(None));
-            } else {
-                // Reads that time out during a long pull would otherwise pile up until it ends.
-                // Checked only when the queue is about to grow, which keeps the cost per read low.
-                if self.pending_reads.len() == self.pending_reads.capacity() {
-                    self.pending_reads.retain(|read| !read.is_canceled());
+            match self.state {
+                StreamState::Closed => {
+                    let _ = completion.send(Ok(None));
                 }
-                self.pending_reads.push_back(completion);
-                self.needs_pull = true;
+                StreamState::Errored => {
+                    let _ = completion.send(Err(self.shared.stored_error()));
+                }
+                StreamState::Readable => {
+                    // Reads that time out during a long pull would otherwise pile up until it ends.
+                    // Checked only when the queue is about to grow, which keeps the cost per read
+                    // low.
+                    if self.pending_reads.len() == self.pending_reads.capacity() {
+                        self.pending_reads.retain(|read| !read.is_canceled());
+                    }
+                    self.pending_reads.push_back(completion);
+                    self.needs_pull = true;
+                }
             }
             return;
         };
@@ -247,15 +242,36 @@ where
         self.needs_pull = true;
         // Draining the last chunk of a stream that was closing finalizes the deferred close (spec:
         // the queue is empty, so ReadableStreamClose runs).
-        if self.close_pending && self.queue.is_empty() {
-            self.close();
+        if !self.queue.is_empty() {
+            return;
+        }
+        if let Some(end) = self.pending_end.take() {
+            self.end(end);
+        }
+    }
+
+    fn end_once_drained(&mut self, end: StreamResult<()>) {
+        if self.state != StreamState::Readable {
+            return;
+        }
+        if self.queue.is_empty() {
+            self.end(end);
+        } else if self.pending_end.is_none() {
+            // No read is waiting here, or it would have taken a chunk from the queue.
+            self.pending_end = Some(end);
+        }
+    }
+
+    fn end(&mut self, end: StreamResult<()>) {
+        match end {
+            Ok(()) => self.close(),
+            Err(err) => self.set_errored(err),
         }
     }
 
     /// Takes back a chunk whose read was dropped after the chunk reached it.
     fn unread(&mut self, chunk: T) {
-        // cancel() and error() discard the queue, and this chunk belongs to it.
-        if self.cancelled || self.state == StreamState::Errored {
+        if self.queue_discarded {
             return;
         }
         if let Some(chunk) = self.offer_to_waiting_read(chunk) {
@@ -278,8 +294,7 @@ where
 
     fn cancel(&mut self, request: CancelRequest) {
         // Even a closed stream can hold a chunk that an abandoned read gave back, or get one later.
-        self.cancelled = true;
-        self.clear_queue();
+        self.discard_queue();
         // Spec ReadableStreamCancel: a closed stream resolves with undefined,
         // an errored stream rejects with the stored error — in both cases
         // without running the controller's cancel steps.
@@ -300,7 +315,7 @@ where
 
     /// Spec ReadableStreamClose.
     fn close(&mut self) {
-        self.close_pending = false;
+        self.pending_end = None;
         self.state = StreamState::Closed;
         self.shared.set_closed();
         for completion in self.pending_reads.drain(..) {
@@ -314,16 +329,21 @@ where
         if self.state != StreamState::Readable {
             return;
         }
-        self.close_pending = false;
+        self.discard_queue();
+        self.set_errored(err);
+    }
+
+    fn set_errored(&mut self, err: StreamError) {
+        self.pending_end = None;
         self.state = StreamState::Errored;
-        self.clear_queue();
         self.shared.set_errored(err.clone());
         for completion in self.pending_reads.drain(..) {
             let _ = completion.send(Err(err.clone()));
         }
     }
 
-    fn clear_queue(&mut self) {
+    fn discard_queue(&mut self) {
+        self.queue_discarded = true;
         for QueuedChunk { size, .. } in self.queue.drain(..) {
             self.shared.uncount(size);
         }
@@ -379,7 +399,7 @@ where
         // close() has been requested (spec ShouldCallPull → false when closeRequested).
         if !self.needs_pull
             || self.state != StreamState::Readable
-            || self.close_pending
+            || self.pending_end.is_some()
             || self.source_call.is_some()
         {
             return false;

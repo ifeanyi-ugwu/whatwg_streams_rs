@@ -553,6 +553,91 @@ mod dropped_side {
             assert_dropped_writable(timeout(reader.read()).await);
         });
     }
+
+    #[test]
+    fn dropped_writable_keeps_queued_chunks_of_size_zero() {
+        struct Weightless;
+        impl QueuingStrategy<u32> for Weightless {
+            fn size(&self, _: &u32) -> usize {
+                0
+            }
+
+            fn high_water_mark(&self) -> usize {
+                1
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Identity::default())
+                .readable_strategy(Weightless)
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                timeout(writer.write(1)).await.unwrap();
+                timeout(writer.write(2)).await.unwrap();
+            }
+            drop(writable);
+            settle().await;
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+            assert_dropped_writable(timeout(reader.read()).await);
+        });
+    }
+
+    #[test]
+    fn dropped_writable_keeps_the_chunk_of_an_abandoned_read() {
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Identity::default())
+                .readable_strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                timeout(writer.write(7)).await.unwrap();
+            }
+            drop(writable);
+            settle().await;
+            {
+                let mut read = Box::pin(reader.read());
+                assert!(futures::poll!(&mut read).is_pending());
+                settle().await;
+            }
+            settle().await;
+            assert_eq!(timeout(reader.ready()).await, Ok(()));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
+            assert_dropped_writable(timeout(reader.read()).await);
+        });
+    }
+
+    #[test]
+    fn dropped_writable_settles_closed_once_drained() {
+        struct Twice;
+        impl Transformer<u32, u32> for Twice {
+            async fn transform(
+                &mut self,
+                chunk: u32,
+                controller: &mut Controller,
+            ) -> StreamResult<()> {
+                controller.enqueue(chunk)?;
+                controller.enqueue(chunk)
+            }
+        }
+        run(|| async {
+            let (readable, writable) = TransformStream::builder(Twice).spawn(spawn).split();
+            let (_locked, reader) = readable.get_reader().unwrap();
+            {
+                let (_locked, writer) = writable.get_writer().unwrap();
+                writer.enqueue(7).unwrap();
+            }
+            drop(writable);
+            assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
+            settle().await;
+            assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
+            assert_dropped_writable(timeout(reader.closed()).await.map(|()| None));
+        });
+    }
 }
 
 /// `reader.cancel()` arriving while the transformer is busy with another call.
