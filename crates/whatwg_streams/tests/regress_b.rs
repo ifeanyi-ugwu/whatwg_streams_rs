@@ -901,6 +901,53 @@ mod outstanding_request {
         (delivered, lent, request)
     }
 
+    /// Keeps the first request it gets outside `pull()`, and enqueues from then on.
+    #[derive(Default)]
+    struct Offload {
+        pulls: Arc<AtomicUsize>,
+        lent: Arc<Mutex<Option<ByobRequest>>>,
+    }
+
+    impl ReadableByteSource for Offload {
+        async fn pull(&mut self, controller: &mut Controller) -> StreamResult<()> {
+            count_pull(&self.pulls).await;
+            let mut lent = self.lent.lock().unwrap();
+            if lent.is_none() {
+                *lent = controller.byob_request();
+                return Ok(());
+            }
+            controller.enqueue("ab")
+        }
+    }
+
+    #[test]
+    fn queued_bytes_behind_a_lent_buffer_are_not_demand() {
+        run(|| async {
+            let source = Offload::default();
+            let (pulls, lent) = (source.pulls.clone(), source.lent.clone());
+            let stream = ReadableStream::builder_bytes(source).spawn(spawn);
+            let (_locked, reader) = stream.get_byob_reader().unwrap();
+            let mut first = pin!(reader.read_owned(BytesMut::zeroed(4)));
+            assert!(poll!(&mut first).is_pending());
+            settle().await;
+            let mut second = pin!(reader.read_owned(BytesMut::zeroed(4)));
+            assert!(poll!(&mut second).is_pending());
+            // Long enough for a source that is always ready to reach the limit.
+            for _ in 0..2 * SPINNING {
+                yield_now().await;
+            }
+            assert_eq!(pulls.load(SeqCst), 2);
+
+            // The buffer comes back, so the first read takes the queued bytes and the second is
+            // demand again.
+            drop(lent.lock().unwrap().take());
+            let (buf, n) = timeout(first).await.unwrap();
+            assert_eq!(&buf[..n], b"ab");
+            settle().await;
+            assert_eq!(pulls.load(SeqCst), 3);
+        });
+    }
+
     /// Its `pull()` never ends. The request goes in `kept` if there is one, else the pull holds it.
     struct Stuck {
         controller: Arc<Mutex<Option<Controller>>>,

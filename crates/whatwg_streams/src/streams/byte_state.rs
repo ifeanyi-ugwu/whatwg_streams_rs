@@ -130,7 +130,9 @@ impl ByteInner {
     fn should_pull(&self) -> bool {
         self.started
             && matches!(self.state, State::Readable)
-            && (!self.waiting.is_empty() || self.queued < self.high_water_mark as u64)
+            && (self.queued < self.high_water_mark as u64
+                // Queued bytes behind a lent buffer are for the reads that wait behind it.
+                || (self.queue.is_empty() && !self.waiting.is_empty()))
     }
 
     /// Spec ReadableByteStreamControllerCallPullIfNeeded, up to the pull itself, which is the

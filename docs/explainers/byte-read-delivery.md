@@ -87,8 +87,10 @@ A pull has to be *asked for* and *justified*.
 It is asked for where the spec runs `CallPullIfNeeded`: after `start()`, when a read joins the
 line, when a read takes from the queue, on `enqueue` and on `respond`. Asking sets `needs_pull`.
 
-It is justified if a read is waiting, at any high-water mark, or if the queue is below the
-high-water mark. The default mark is 0, which leaves waiting reads as the only reason.
+It is justified if a read is waiting and nothing is queued, at any high-water mark, or if the
+queue is below the high-water mark. The default mark is 0, which leaves waiting reads as the only
+reason. Reads and queued bytes wait at the same time only behind a lent buffer, and those reads
+need the buffer back before they need more bytes.
 
 The task looks at `needs_pull` when no pull is running, clears it, and pulls if that is
 justified. Two things follow:
