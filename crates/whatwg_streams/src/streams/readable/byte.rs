@@ -220,9 +220,13 @@ impl ReadableStreamBYOBReader {
     ///
     /// `BytesMut` is the transfer unit — Rust's analog of a transferred
     /// `ArrayBuffer`: ownership leaves the caller for the duration and returns
-    /// here, so the source can fill it safely across tasks. The buffer's length
-    /// bounds how many bytes a single read takes; `freeze()` the result for
+    /// here, so the source can fill it safely across tasks. `freeze()` the result for
     /// zero-copy onward use, or reuse the buffer across reads.
+    ///
+    /// The buffer's length bounds how many bytes a single read takes, and its capacity does not
+    /// count. A buffer of length 0, such as `BytesMut::with_capacity(n)` returns, fails with
+    /// [`StreamError::InvalidArgument`], because an `n` of 0 would read as the end of the stream.
+    /// `BytesMut::zeroed(n)` has a length of `n`.
     ///
     /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
     /// them. With several reads in flight, a read that already has later bytes keeps them, and the

@@ -283,7 +283,7 @@ mod bytes {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use whatwg_streams::{BackpressureMode, ReadableByteSource};
+    use whatwg_streams::{BackpressureMode, BytesMut, ReadableByteSource};
 
     /// Enqueues three bytes for each pull.
     #[derive(Clone, Default)]
@@ -299,6 +299,33 @@ mod bytes {
             self.pulls.fetch_add(1, SeqCst);
             controller.enqueue("abc")
         }
+    }
+
+    /// `BytesMut::with_capacity` has a length of 0. Read as the end of the stream, it would stop a read
+    /// loop before the first chunk.
+    #[test]
+    fn empty_read_owned_is_an_error() {
+        run(|| async {
+            for closed in [false, true] {
+                let stream = ReadableStream::builder_bytes(Threes::default()).spawn(spawn);
+                if closed {
+                    stream.cancel(None).await.unwrap();
+                }
+                let reader = stream.get_byob_reader();
+
+                let empty = timeout(reader.read_owned(BytesMut::with_capacity(8))).await;
+                assert!(
+                    matches!(empty, Err(StreamError::InvalidArgument(_))),
+                    "closed: {closed}, {empty:?}"
+                );
+
+                let (buffer, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+                    .await
+                    .unwrap();
+                assert_eq!(&buffer[..n], if closed { "" } else { "abc" }.as_bytes());
+                assert_eq!(timeout(reader.read(&mut [])).await, Ok(0));
+            }
+        });
     }
 
     #[test]

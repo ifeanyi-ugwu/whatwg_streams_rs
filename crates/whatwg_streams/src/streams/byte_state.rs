@@ -640,10 +640,9 @@ impl ByteStreamState {
         buf: BytesMut,
     ) -> StreamResult<(BytesMut, usize)> {
         if buf.is_empty() {
-            return match self.outcome() {
-                Some(Err(err)) => Err(err),
-                _ => Ok((buf, 0)),
-            };
+            return Err(StreamError::InvalidArgument(
+                "read_owned() fills the length of its buffer, which is 0; use BytesMut::zeroed(n)",
+            ));
         }
         let mut read = ByteRead::new(self.clone());
         let mut buf = Some(buf);
