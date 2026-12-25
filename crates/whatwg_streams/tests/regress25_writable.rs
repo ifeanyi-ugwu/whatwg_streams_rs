@@ -431,6 +431,111 @@ mod order {
         });
     }
 
+    /// Runs its action when the last waker made from it is gone.
+    ///
+    /// A channel lets go of the waker of the previous poll once it has found itself empty. The
+    /// task reads the channel of failures last, so the action runs after it has read the requests
+    /// and before it reads the failures.
+    #[cfg(feature = "send")]
+    struct OnRelease(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    #[cfg(feature = "send")]
+    #[expect(clippy::manual_noop_waker, reason = "what it does is in its `Drop`")]
+    impl std::task::Wake for OnRelease {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    #[cfg(feature = "send")]
+    impl Drop for OnRelease {
+        fn drop(&mut self) {
+            if let Some(action) = self.0.get_mut().unwrap().take() {
+                action();
+            }
+        }
+    }
+
+    /// Makes a request and then a failure between the task's reads of the two channels, as another
+    /// thread can. Returns the result of the request and the calls that the sink got.
+    #[cfg(feature = "send")]
+    fn between_reads(
+        request: impl FnOnce(&Writer) -> futures::future::BoxFuture<'static, StreamResult<()>>
+        + Send
+        + 'static,
+        failure: impl FnOnce(&Writer, &Probe) + Send + 'static,
+    ) -> (Outcome, Vec<String>) {
+        use std::task::{Context, Waker};
+
+        let probe = Probe::default();
+        let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+        let mut task = Box::pin(task);
+        let mut poll = |waker: &Waker| {
+            let _ = task.as_mut().poll(&mut Context::from_waker(waker));
+        };
+        let (_locked, writer) = stream.get_writer().unwrap();
+        for _ in 0..5 {
+            poll(Waker::noop());
+        }
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let sink = probe.clone();
+        let action = move || {
+            let mut result = request(&writer);
+            assert!(result.as_mut().now_or_never().is_none());
+            failure(&writer, &sink);
+            result_tx.send(result).unwrap();
+        };
+        poll(&Arc::new(OnRelease(Mutex::new(Some(Box::new(action))))).into());
+        assert!(result_rx.try_recv().is_err(), "the action ran too early");
+        poll(Waker::noop());
+        let result = result_rx.try_recv().expect("the action did not run");
+        for _ in 0..5 {
+            poll(Waker::noop());
+        }
+        let result = result.now_or_never().expect("still pending");
+        (outcome(result), probe.calls())
+    }
+
+    #[cfg(feature = "send")]
+    type Writer = WritableStreamDefaultWriter<u32, HeldSink>;
+
+    #[cfg(feature = "send")]
+    fn abort(writer: &Writer, _probe: &Probe) {
+        let _ = writer.abort(Some("stop".into())).now_or_never();
+    }
+
+    #[cfg(feature = "send")]
+    fn close(writer: &Writer) -> futures::future::BoxFuture<'static, StreamResult<()>> {
+        let writer = writer.clone();
+        async move { writer.close().await }.boxed()
+    }
+
+    #[cfg(feature = "send")]
+    #[test]
+    fn a_write_the_task_has_not_read_starts_before_a_later_abort() {
+        let (write, calls) = between_reads(|writer| writer.write(1).boxed(), abort);
+        assert_eq!(write, Ok(()));
+        assert_eq!(calls, ["write 1", "abort"]);
+    }
+
+    #[cfg(feature = "send")]
+    #[test]
+    fn a_close_the_task_has_not_read_starts_before_a_later_abort() {
+        let (closed, calls) = between_reads(close, abort);
+        assert_eq!(closed, Ok(()));
+        assert_eq!(calls, ["close"]);
+    }
+
+    #[cfg(feature = "send")]
+    #[test]
+    fn a_write_the_task_has_not_read_starts_before_a_later_controller_error() {
+        let (write, calls) = between_reads(
+            |writer| writer.write(1).boxed(),
+            |_writer, probe| probe.error("boom"),
+        );
+        assert_eq!(write, Ok(()));
+        assert_eq!(calls, ["write 1"]);
+    }
+
     // Writes and aborts reach the task through different channels, so it can see them in either
     // order.
     #[cfg(feature = "send")]

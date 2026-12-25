@@ -129,13 +129,7 @@ where
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        while !self.abandoned {
-            match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(command)) => self.handle_command(command),
-                Poll::Ready(None) => self.abandoned = true,
-                Poll::Pending => break,
-            }
-        }
+        self.handle_commands(cx);
         // After the commands, so an abort sent just before the last handle dropped is seen.
         self.handle_controller_msgs(cx);
 
@@ -301,6 +295,16 @@ where
         }
     }
 
+    fn handle_commands(&mut self, cx: &mut Context<'_>) {
+        while !self.abandoned {
+            match self.command_rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(command)) => self.handle_command(command),
+                Poll::Ready(None) => self.abandoned = true,
+                Poll::Pending => break,
+            }
+        }
+    }
+
     fn handle_command(&mut self, command: StreamCommand<T>) {
         match command {
             StreamCommand::Write(write) => match self.shared.state() {
@@ -340,6 +344,8 @@ where
         while let Poll::Ready(Some(ControllerMsg { after, failure })) =
             self.ctrl_rx.poll_next_unpin(cx)
         {
+            // A request made before this failure may have come since the commands were last read.
+            self.handle_commands(cx);
             self.start_operation_requested_by(after, cx);
             match failure {
                 Failure::Error(error) => self.fail(error),
