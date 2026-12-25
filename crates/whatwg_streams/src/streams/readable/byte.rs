@@ -4,7 +4,6 @@ use super::{
     ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
 };
 use crate::platform::{PlatformBoxFuture, SharedPtr};
-use crate::streams::QueuingStrategy;
 use crate::streams::byte_state::ByteRead;
 use crate::streams::shared::StreamResult;
 use bytes::{Bytes, BytesMut};
@@ -160,10 +159,10 @@ impl Drop for ByobRequest {
 impl ReadableStream<Bytes, ByteStream> {
     pub(crate) fn new_bytes_inner<Source: ReadableByteSource>(
         source: Source,
-        strategy: Box<dyn QueuingStrategy<Bytes> + 'static>,
+        high_water_mark: usize,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let state = ByteStreamState::new(strategy.high_water_mark());
+        let state = ByteStreamState::new(high_water_mark);
         let controller = ReadableByteStreamController::new(state.clone());
         let task = ByteStreamTask::new(source, state.clone(), command_rx);
 

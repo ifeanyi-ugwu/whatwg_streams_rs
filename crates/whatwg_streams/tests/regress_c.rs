@@ -1107,7 +1107,7 @@ mod byte_tee {
         run(|| async {
             let idle = Idle::default();
             let source = ReadableStream::builder_bytes(idle.clone())
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn);
             let (first, second) = source.tee().spawn(spawn);
             let first = first.get_reader();
@@ -1132,7 +1132,7 @@ mod byte_tee {
                 let (first, second) = source
                     .tee()
                     .backpressure_mode(mode)
-                    .strategy(CountQueuingStrategy::new(0))
+                    .high_water_mark(0)
                     .spawn(spawn);
                 // One branch through each kind of reader.
                 let first = first.get_reader();
@@ -1220,7 +1220,7 @@ mod byte_tee {
             let (fast, slow) = source
                 .tee()
                 .backpressure_mode(BackpressureMode::SlowestConsumer)
-                .strategy(CountQueuingStrategy::new(1))
+                .high_water_mark(1)
                 .spawn(spawn);
             let reader = fast.get_reader();
             let first = timeout(reader.read()).await.unwrap();
@@ -1295,10 +1295,7 @@ mod byte_tee {
         run(|| async {
             let captured = Arc::<Mutex<Option<ReadableByteStreamController>>>::default();
             let source = ReadableStream::builder_bytes(One(captured.clone())).spawn(spawn);
-            let (first, second) = source
-                .tee()
-                .strategy(CountQueuingStrategy::new(1))
-                .spawn(spawn);
+            let (first, second) = source.tee().high_water_mark(1).spawn(spawn);
             settle().await;
             let controller = captured.lock().unwrap().clone().unwrap();
             controller.error("boom".into());
@@ -1315,7 +1312,7 @@ mod byte_tee {
         run(|| async {
             let bytes = ThreeBytes::default();
             let source = ReadableStream::builder_bytes(bytes.clone())
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn);
             let (first, second) = source.tee().spawn(spawn);
             settle().await;

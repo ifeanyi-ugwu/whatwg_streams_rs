@@ -104,7 +104,7 @@ fn tee_bytes(mode: BackpressureMode, high_water_mark: usize, last: u32) -> Tee<B
     .spawn(spawn)
     .tee()
     .backpressure_mode(mode)
-    .strategy(CountQueuingStrategy::new(high_water_mark))
+    .high_water_mark(high_water_mark)
     .spawn(spawn);
     Tee {
         fast: fast.get_reader(),

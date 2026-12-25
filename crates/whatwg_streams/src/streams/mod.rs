@@ -45,6 +45,9 @@ impl<T> QueuingStrategy<T> for CountQueuingStrategy {
 }
 
 /// Counts bytes, for chunks that know their length.
+///
+/// A byte stream counts bytes already, and takes a mark through
+/// [`high_water_mark`](crate::ReadableStreamBuilder::high_water_mark) instead.
 #[derive(Clone)]
 pub struct ByteLengthQueuingStrategy {
     high_water_mark: usize,

@@ -16,9 +16,9 @@ use std::{
 use support::{run, spawn, timeout};
 use tokio::{sync::Notify, task::yield_now};
 use whatwg_streams::{
-    ByobRequest, ByteLengthQueuingStrategy, ByteStream, Bytes, BytesMut, CountQueuingStrategy,
-    ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
-    ReadableStreamBYOBReader, ReadableStreamDefaultController, StreamError, StreamResult,
+    ByobRequest, ByteStream, Bytes, BytesMut, CountQueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
+    ReadableStreamDefaultController, StreamError, StreamResult,
 };
 
 type Controller = ReadableByteStreamController;
@@ -125,7 +125,7 @@ where
 async fn push_stream(hwm: usize) -> (ReadableStream<Bytes, ByteStream>, Push) {
     let source = Push::default();
     let stream = ReadableStream::builder_bytes(source.clone())
-        .strategy(ByteLengthQueuingStrategy::new(hwm))
+        .high_water_mark(hwm)
         .spawn(spawn);
     settle().await;
     (stream, source)
@@ -157,7 +157,7 @@ mod demand {
         run(|| async {
             let source = Push::default();
             let stream = ReadableStream::builder_bytes(source.clone())
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn);
             let (branch, _other) = stream.tee().spawn(spawn);
             let reader = branch.get_byob_reader();
@@ -215,7 +215,7 @@ mod demand {
     fn byte_read_at_hwm_zero() {
         fn stream() -> ReadableStream<Bytes, ByteStream> {
             ReadableStream::builder_bytes(OnPull::new(|_, controller| controller.enqueue("ab")))
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(spawn)
         }
 
@@ -250,7 +250,7 @@ mod demand {
         run(|| async {
             let gate = Arc::new(Notify::new());
             let mut stream = ReadableStream::builder_bytes(Gated(gate.clone(), 0))
-                .strategy(CountQueuingStrategy::new(1))
+                .high_water_mark(1)
                 .spawn(spawn);
             let mut buf = [0; 8];
             assert_eq!(timeout(stream.read(&mut buf)).await.unwrap(), 1);
@@ -271,7 +271,7 @@ mod demand {
             let source = OnPull::new(|_, controller| controller.enqueue("a"));
             let pulls = source.pulls.clone();
             let _stream = ReadableStream::builder_bytes(source)
-                .strategy(ByteLengthQueuingStrategy::new(4))
+                .high_water_mark(4)
                 .spawn(spawn);
             settle().await;
             assert_eq!(pulls.load(SeqCst), 4);
@@ -344,7 +344,7 @@ mod demand {
                 }
             }
             let stream = ReadableStream::builder_bytes(Counted(AtomicUsize::new(0)))
-                .strategy(CountQueuingStrategy::new(0))
+                .high_water_mark(0)
                 .spawn(tokio::spawn);
             let reader = stream.get_reader();
             let consumer = tokio::spawn(async move {
@@ -1283,7 +1283,7 @@ mod dropped_handles {
         run(|| async {
             let alive = Arc::new(());
             let stream = ReadableStream::builder_bytes(Stuck(alive.clone()))
-                .strategy(CountQueuingStrategy::new(1))
+                .high_water_mark(1)
                 .spawn(spawn);
             let reader = stream.get_reader();
             {

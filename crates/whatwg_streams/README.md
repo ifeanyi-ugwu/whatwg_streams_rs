@@ -459,6 +459,8 @@ async fn main() {
 }
 ```
 
+A byte stream always counts bytes. Its builder takes the mark alone, as `.high_water_mark(bytes)`.
+
 ## Errors
 
 Operations return `StreamError`. Its `Other` variant wraps an error from your

@@ -895,7 +895,7 @@ mod cancelled_reads {
         chunks: Vec<&'static [u8]>,
     ) -> ReadableStream<whatwg_streams::Bytes, ByteStream> {
         ReadableStream::builder_bytes(Chunks(chunks.into_iter()))
-            .strategy(CountQueuingStrategy::new(4))
+            .high_water_mark(4)
             .spawn(spawn)
     }
 
@@ -969,7 +969,7 @@ mod cancelled_reads {
 
         run(|| async {
             let stream = ReadableStream::builder_bytes(CloseThenFail)
-                .strategy(CountQueuingStrategy::new(8))
+                .high_water_mark(8)
                 .spawn(spawn);
             let reader = stream.get_byob_reader();
             // Too small for the chunk, so the queue still holds a byte.

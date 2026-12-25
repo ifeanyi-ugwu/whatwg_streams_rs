@@ -17,6 +17,13 @@ async fn read_all<T: Send + 'static>(stream: ReadableStream<T>) -> StreamResult<
     Ok(chunks)
 }
 
+/// Lets every task run until none has anything left to do.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
 mod ready_made_sources {
     use super::*;
     use std::collections::BTreeSet;
@@ -270,4 +277,60 @@ fn error_and_terminate_return_nothing() {
     let _: fn(&TransformStreamDefaultController<u32>, StreamError) =
         TransformStreamDefaultController::error;
     let _: fn(&TransformStreamDefaultController<u32>) = TransformStreamDefaultController::terminate;
+}
+
+mod bytes {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use whatwg_streams::{BackpressureMode, ReadableByteSource};
+
+    /// Enqueues three bytes for each pull.
+    #[derive(Clone, Default)]
+    struct Threes {
+        pulls: Arc<AtomicUsize>,
+    }
+
+    impl ReadableByteSource for Threes {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.pulls.fetch_add(1, SeqCst);
+            controller.enqueue("abc")
+        }
+    }
+
+    #[test]
+    fn byte_hwm_is_bytes() {
+        run(|| async {
+            for (high_water_mark, pulls) in [(0, 0), (3, 1), (4, 2), (7, 3)] {
+                let source = Threes::default();
+                let _stream = ReadableStream::builder_bytes(source.clone())
+                    .high_water_mark(high_water_mark)
+                    .spawn(spawn);
+                settle().await;
+                assert_eq!(source.pulls.load(SeqCst), pulls, "mark: {high_water_mark}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_byte_tee_takes_a_mark_for_each_branch() {
+        run(|| async {
+            for (marks, pulls) in [([0, 0], 0), ([4, 7], 2), ([7, 4], 2), ([7, 7], 3)] {
+                let source = Threes::default();
+                let _branches = ReadableStream::builder_bytes(source.clone())
+                    .spawn(spawn)
+                    .tee()
+                    .backpressure_mode(BackpressureMode::SlowestConsumer)
+                    .high_water_mark(100)
+                    .branch1_high_water_mark(marks[0])
+                    .branch2_high_water_mark(marks[1])
+                    .spawn(spawn);
+                settle().await;
+                assert_eq!(source.pulls.load(SeqCst), pulls, "marks: {marks:?}");
+            }
+        });
+    }
 }

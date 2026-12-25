@@ -4,7 +4,7 @@ use super::{
     sources::{AsyncStreamSource, IteratorSource, TryAsyncStreamSource},
 };
 use crate::platform::{MaybeSend, MaybeSync};
-use crate::streams::{CountQueuingStrategy, QueuingStrategy};
+use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::stream::{Stream, TryStream};
 use std::{future::Future, marker::PhantomData};
@@ -77,27 +77,24 @@ where
     fn new_bytes(source: Source) -> Self {
         Self {
             source,
-            strategy: Box::new(CountQueuingStrategy::new(0)),
+            strategy: Box::new(ByteLengthQueuingStrategy::new(0)),
             _phantom: PhantomData,
         }
     }
 
-    /// Sets the high-water mark, in bytes. A byte stream always counts bytes, and does not call
-    /// the strategy's `size()`.
+    /// Sets the high-water mark, in bytes. A byte stream takes this in place of a strategy, because it
+    /// always counts bytes.
     ///
     /// The default is 0, which pulls only while a read or a `ready()` is waiting. Above that, the
     /// stream pulls ahead of its reads from `start()` on, until that many bytes are queued.
-    pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + MaybeSync + 'static>(
-        mut self,
-        s: S,
-    ) -> Self {
-        self.strategy = Box::new(s);
+    pub fn high_water_mark(mut self, bytes: usize) -> Self {
+        self.strategy = Box::new(ByteLengthQueuingStrategy::new(bytes));
         self
     }
 
     /// Return stream + future without spawning
     pub fn prepare(self) -> (ReadableStream<Bytes, ByteStream>, impl Future<Output = ()>) {
-        ReadableStream::new_bytes_inner(self.source, self.strategy)
+        ReadableStream::new_bytes_inner(self.source, self.strategy.high_water_mark())
     }
 
     /// Hands the stream's task to `spawn_fn` and returns the stream.
@@ -187,7 +184,7 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
 // Byte streams
 impl ReadableStream<Bytes, ByteStream> {
     /// Returns a builder for byte streams. The source is not pulled until a reader asks, unless
-    /// [`strategy`](ReadableStreamBuilder::strategy) sets a high-water mark.
+    /// [`high_water_mark`](ReadableStreamBuilder::high_water_mark) says otherwise.
     pub fn builder_bytes<Source: ReadableByteSource>(
         source: Source,
     ) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {

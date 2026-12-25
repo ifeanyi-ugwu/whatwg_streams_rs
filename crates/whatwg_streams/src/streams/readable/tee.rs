@@ -6,7 +6,7 @@ use super::{
 use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use crate::streams::byte_state::ByteStreamState;
 use crate::streams::shared::StreamResult;
-use crate::streams::{CountQueuingStrategy, QueuingStrategy};
+use crate::streams::{ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::{
     future::{Either, maybe_done, poll_fn, select},
@@ -568,19 +568,17 @@ where
         }
     }
 
-    fn strategy_or_default(
-        strategy: Option<crate::platform::BoxedStrategy<T>>,
-        high_water_mark: usize,
-    ) -> crate::platform::BoxedStrategy<T> {
-        strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(high_water_mark)))
-    }
-
+    /// Sets how the branches share the demand on the source. The default is
+    /// [`BackpressureMode::SpecCompliant`].
     pub fn backpressure_mode(mut self, mode: BackpressureMode) -> Self {
         self.mode = mode;
         self
     }
+}
 
-    /// Set queuing strategy for the first branch
+// Terminal methods for a default-stream tee: the branches are default streams.
+impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
+    /// Sets the queuing strategy of the first branch.
     pub fn branch1_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
@@ -589,7 +587,7 @@ where
         self
     }
 
-    /// Set queuing strategy for the second branch
+    /// Sets the queuing strategy of the second branch.
     pub fn branch2_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
@@ -598,7 +596,7 @@ where
         self
     }
 
-    /// Set the same queuing strategy for both branches
+    /// Sets the queuing strategy of both branches.
     pub fn strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static + Clone>(
         mut self,
         strategy: Strategy,
@@ -607,10 +605,7 @@ where
         self.branch2_strategy = Some(Box::new(strategy));
         self
     }
-}
 
-// Terminal methods for a default-stream tee: the branches are default streams.
-impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     /// Prepare without spawning: returns streams + futures for coordinator and branches
     pub fn prepare(
         self,
@@ -621,8 +616,8 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
         impl Future<Output = ()>, // branch1 future
         impl Future<Output = ()>, // branch2 future
     ) {
-        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 1);
-        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 1);
+        let [strategy1, strategy2] = [self.branch1_strategy, self.branch2_strategy]
+            .map(|strategy| strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(1))));
         self.stream.tee_inner(self.mode, strategy1, strategy2)
     }
 
@@ -660,9 +655,26 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
 }
 
 // Terminal methods for a byte-stream tee: the branches are byte streams, so a consumer
-// can `get_byob_reader()` on either branch. Config (backpressure_mode/strategies) is
-// shared with the default tee via the universal TeeBuilder impl above.
+// can `get_byob_reader()` on either branch.
 impl TeeBuilder<Bytes, ByteStream> {
+    /// Sets the high-water mark of the first branch, in bytes. The default is 0.
+    pub fn branch1_high_water_mark(mut self, bytes: usize) -> Self {
+        self.branch1_strategy = Some(Box::new(ByteLengthQueuingStrategy::new(bytes)));
+        self
+    }
+
+    /// Sets the high-water mark of the second branch, in bytes. The default is 0.
+    pub fn branch2_high_water_mark(mut self, bytes: usize) -> Self {
+        self.branch2_strategy = Some(Box::new(ByteLengthQueuingStrategy::new(bytes)));
+        self
+    }
+
+    /// Sets the high-water mark of both branches, in bytes. The default is 0.
+    pub fn high_water_mark(self, bytes: usize) -> Self {
+        self.branch1_high_water_mark(bytes)
+            .branch2_high_water_mark(bytes)
+    }
+
     /// Prepare without spawning: returns byte branches + futures for coordinator and branches
     pub fn prepare(
         self,
@@ -673,9 +685,9 @@ impl TeeBuilder<Bytes, ByteStream> {
         impl Future<Output = ()>, // branch1 future
         impl Future<Output = ()>, // branch2 future
     ) {
-        let strategy1 = Self::strategy_or_default(self.branch1_strategy, 0);
-        let strategy2 = Self::strategy_or_default(self.branch2_strategy, 0);
-        self.stream.tee_inner_bytes(self.mode, strategy1, strategy2)
+        let high_water_marks = [self.branch1_strategy, self.branch2_strategy]
+            .map(|strategy| strategy.map_or(0, |strategy| strategy.high_water_mark()));
+        self.stream.tee_inner_bytes(self.mode, high_water_marks)
     }
 
     /// Spawn the coordinator and both branches in a single task
@@ -789,8 +801,7 @@ impl ReadableStream<Bytes, ByteStream> {
     fn tee_inner_bytes(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategy<Bytes>,
-        branch2_strategy: crate::platform::BoxedStrategy<Bytes>,
+        high_water_marks: [usize; 2],
     ) -> (
         ReadableStream<Bytes, ByteStream>,
         ReadableStream<Bytes, ByteStream>,
@@ -802,13 +813,9 @@ impl ReadableStream<Bytes, ByteStream> {
 
         let shared = SharedPtr::new(TeeShared::default());
         let (source1, source2) = tee_sources::<Bytes>(&shared);
-        let high_water_marks = [
-            branch1_strategy.high_water_mark(),
-            branch2_strategy.high_water_mark(),
-        ];
 
-        let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, branch1_strategy);
-        let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, branch2_strategy);
+        let (stream1, rfut1) = ReadableStream::new_bytes_inner(source1, high_water_marks[0]);
+        let (stream2, rfut2) = ReadableStream::new_bytes_inner(source2, high_water_marks[1]);
 
         let coordinator = TeeCoordinator {
             reader,

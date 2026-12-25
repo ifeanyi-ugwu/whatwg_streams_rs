@@ -1,8 +1,8 @@
 // WPT: streams/readable-streams/byte-source.any.js
 
 use whatwg_streams::{
-    ByteLengthQueuingStrategy, Bytes, BytesMut, ReadableByteSource, ReadableByteStreamController,
-    ReadableStream, StreamError, StreamResult,
+    Bytes, BytesMut, ReadableByteSource, ReadableByteStreamController, ReadableStream, StreamError,
+    StreamResult,
 };
 
 struct ChunkedByteSource {
@@ -681,7 +681,7 @@ async fn byte_controller_desired_size_is_zero_when_closed() {
         initial: initial.clone(),
         after_close: after_close.clone(),
     })
-    .strategy(ByteLengthQueuingStrategy::new(10))
+    .high_water_mark(10)
     .spawn(tokio::spawn);
     let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task so start() runs to completion
@@ -733,7 +733,7 @@ async fn byte_controller_desired_size_is_none_when_errored() {
         after_error: after_error.clone(),
         captured: captured.clone(),
     })
-    .strategy(ByteLengthQueuingStrategy::new(10))
+    .high_water_mark(10)
     .spawn(tokio::spawn);
     let reader = stream.get_reader();
     let _ = reader.read().await; // drive the task so start() runs
