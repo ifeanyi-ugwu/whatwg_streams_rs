@@ -41,7 +41,7 @@ struct ByteInner {
     state: State,
     high_water_mark: usize,
     /// Bytes that came back from abandoned reads, by `place`, and then bytes that no read has been
-    /// given yet.
+    /// given yet. A chunk from [`unread`](Self::unread) comes before them all.
     queue: VecDeque<Chunk>,
     /// The bytes in `queue`. Chunks can share memory, so the sum can exceed a `usize`.
     queued: u64,
@@ -277,6 +277,11 @@ impl ByteInner {
             return;
         }
         self.queued += chunk.bytes.len() as u64;
+        debug_assert!(
+            self.queue
+                .iter()
+                .is_sorted_by_key(|queued| queued.place.is_none())
+        );
         let earlier = |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
         let index = self.queue.partition_point(earlier);
         self.queue.insert(index, chunk);
@@ -289,11 +294,9 @@ impl ByteInner {
             effects.discarded.push(bytes);
             return;
         }
-        // Places order the bytes of reads in flight, and there are none. A chunk that kept its place
-        // would come before this one, which has none.
-        for chunk in &mut self.queue {
-            chunk.place = None;
-        }
+        // This chunk has no place, and may now be ahead of chunks that do. Places matter only to
+        // `put_back`, for reads that waited, and none will wait until the queue has been emptied.
+        debug_assert!(self.waiting.is_empty() && self.delivered.is_empty());
         self.queued += bytes.len() as u64;
         self.queue.push_front(Chunk { bytes, place: None });
         effects.ready = true;
