@@ -251,7 +251,7 @@ impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
 /// The source of one tee branch. It holds no buffer: its `pull()` only signals the
 /// coordinator that this branch wants a chunk, and the coordinator enqueues into the
 /// branch's controller externally. The branch's own queue is the single buffer.
-pub struct TeeSource<T: MaybeSend + 'static> {
+struct TeeSource<T: MaybeSend + 'static> {
     shared: SharedPtr<TeeShared>,
     /// Which branch this is, as an index into [`TeeState::branches`].
     branch: usize,

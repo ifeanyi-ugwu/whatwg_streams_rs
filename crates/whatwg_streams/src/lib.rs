@@ -45,14 +45,29 @@ compile_error!(
      For single-threaded: cargo build --no-default-features --features local"
 );
 
-// Platform abstraction layer
 mod platform;
+mod streams;
 
-// Unified streams implementation
-pub mod streams;
-
-// Re-export everything from streams
-pub use streams::*;
+pub use streams::{
+    ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy,
+    byte_source_trait::ReadableByteSource,
+    error::{OtherError, StreamError},
+    readable::{
+        BackpressureMode, ByobRequest, ByteStream, DefaultStream, PipeBuilder,
+        ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
+        ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
+        StreamPipeOptions, StreamTypeMarker, TeeBuilder,
+    },
+    shared::{AbortController, AbortSignal, StreamResult},
+    transform::{
+        IdentityTransformer, TransformStream, TransformStreamBuilder,
+        TransformStreamDefaultController, Transformer,
+    },
+    writable::{
+        WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
+        WritableStreamDefaultWriter,
+    },
+};
 
 // Byte streams surface `Bytes`/`BytesMut` in their public API (reads yield `Bytes`,
 // enqueue takes `impl Into<Bytes>`, `read_owned` transfers a `BytesMut`). Re-exporting
@@ -63,3 +78,17 @@ pub use bytes::{self, Bytes, BytesMut};
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+/// The items are at the root of the crate:
+///
+/// ```
+/// use whatwg_streams::ReadableStream;
+/// ```
+///
+/// The module that defines them is private:
+///
+/// ```compile_fail,E0603
+/// use whatwg_streams::streams::readable::ReadableStream;
+/// ```
+#[cfg(doctest)]
+struct ModulesArePrivate;

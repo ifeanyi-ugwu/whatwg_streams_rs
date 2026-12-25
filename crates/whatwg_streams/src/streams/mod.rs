@@ -1,30 +1,12 @@
 use bytes::Bytes;
 
-pub mod byte_source_trait;
-pub mod byte_state;
-pub mod error;
-pub mod readable;
+pub(crate) mod byte_source_trait;
+mod byte_state;
+pub(crate) mod error;
+pub(crate) mod readable;
 pub(crate) mod shared;
-pub mod transform;
-pub mod writable;
-
-pub use byte_source_trait::ReadableByteSource;
-pub use error::{OtherError, StreamError};
-pub use readable::{
-    AsyncStreamSource, BackpressureMode, ByobRequest, ByteStream, DefaultStream, IteratorSource,
-    PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,
-    ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
-    ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder,
-    TryAsyncStreamSource,
-};
-pub use shared::{AbortController, AbortSignal, StreamResult};
-pub use transform::{
-    TransformStream, TransformStreamBuilder, TransformStreamDefaultController, Transformer,
-};
-pub use writable::{
-    WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-    WritableStreamDefaultWriter,
-};
+pub(crate) mod transform;
+pub(crate) mod writable;
 
 /// Generic queuing strategy trait
 pub trait QueuingStrategy<T> {

@@ -54,7 +54,7 @@ pub struct ReadableByteStreamController {
 }
 
 impl ReadableByteStreamController {
-    pub fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
+    fn new(byte_state: SharedPtr<ByteStreamState>) -> Self {
         Self { byte_state }
     }
 

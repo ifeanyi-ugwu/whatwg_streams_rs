@@ -400,7 +400,7 @@ where
     O: MaybeSend + 'static,
     K: StreamTypeMarker,
 {
-    pub fn new(
+    fn new(
         source_stream: ReadableStream<T, K>,
         transform: TransformStream<T, O>,
         options: Option<StreamPipeOptions>,

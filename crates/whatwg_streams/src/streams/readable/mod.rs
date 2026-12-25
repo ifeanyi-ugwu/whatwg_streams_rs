@@ -4,23 +4,21 @@ mod controller;
 mod handle;
 mod pipe;
 mod reader;
+mod sources;
 mod task;
 mod tee;
 
 pub use self::{
-    builder::{ReadableStreamBuilder, TryAsyncStreamSource},
+    builder::ReadableStreamBuilder,
     byte::{ByobRequest, ReadableByteStreamController, ReadableStreamBYOBReader},
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},
     reader::ReadableStreamDefaultReader,
-    tee::{BackpressureMode, TeeBuilder, TeeSource},
+    tee::{BackpressureMode, TeeBuilder},
 };
-pub use super::{
-    byte_source_trait::ReadableByteSource,
-    byte_state::ByteStreamState,
-    error::StreamError,
-    transform::{TransformReadableSource, TransformStream},
-    writable::{WritableSink, WritableStream},
+use super::{
+    byte_source_trait::ReadableByteSource, byte_state::ByteStreamState, error::StreamError,
+    transform::TransformStream, writable::WritableStream,
 };
 
 use self::{
@@ -31,7 +29,7 @@ use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
     io::AsyncRead,
-    stream::{Stream, StreamExt},
+    stream::Stream,
 };
 use std::{
     future::Future,
@@ -289,52 +287,6 @@ impl<T: MaybeSend + 'static> AsyncRead for ReadableStream<T, ByteStream> {
         let result = ready!(read.poll_read_into(cx, buf));
         *in_flight = None;
         Poll::Ready(result.map_err(Into::into))
-    }
-}
-
-pub struct IteratorSource<I: MaybeSend + 'static> {
-    iter: I,
-}
-
-impl<I: MaybeSend + 'static, T: MaybeSend + 'static> ReadableSource<T> for IteratorSource<I>
-where
-    I: Iterator<Item = T> + MaybeSend + 'static,
-{
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<T>,
-    ) -> StreamResult<()> {
-        let Some(item) = self.iter.next() else {
-            return controller.close();
-        };
-        controller.enqueue(item)?;
-        // Closing now, if the iterator can tell, spares the reader another read to find the end.
-        // Calling `next()` to find out could block, with this item still undelivered.
-        if self.iter.size_hint().1 == Some(0) {
-            controller.close()?;
-        }
-        Ok(())
-    }
-}
-
-pub struct AsyncStreamSource<S: MaybeSend + 'static> {
-    stream: S,
-}
-
-impl<S: MaybeSend + 'static, T: MaybeSend + 'static> ReadableSource<T> for AsyncStreamSource<S>
-where
-    S: Stream<Item = T> + Unpin + MaybeSend + 'static,
-{
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<T>,
-    ) -> StreamResult<()> {
-        if let Some(item) = self.stream.next().await {
-            controller.enqueue(item)?;
-        } else {
-            controller.close()?;
-        }
-        Ok(())
     }
 }
 

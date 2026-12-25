@@ -1,5 +1,6 @@
 use super::super::writable::WritableStreamDefaultController;
 use super::*;
+use crate::WritableSink;
 use crate::streams::CountQueuingStrategy;
 use parking_lot::Mutex;
 

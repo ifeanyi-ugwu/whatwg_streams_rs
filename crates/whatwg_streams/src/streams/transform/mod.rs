@@ -14,6 +14,7 @@ use futures::{
     future::{self, Future, poll_fn},
     stream::StreamExt,
 };
+use std::marker::PhantomData;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -567,7 +568,7 @@ fn poll_registered(
 /// - `pull()` releases backpressure (readable has room → transform can proceed)
 /// - `cancel()` invokes `Transformer::cancel()` via the cancel channel, after which the
 ///   transform task errors the writable side
-pub struct TransformReadableSource<O: MaybeSend + 'static> {
+struct TransformReadableSource<O: MaybeSend + 'static> {
     cancel_tx: CancelTx,
     shared: SharedPtr<Shared>,
     cancelled: bool,
@@ -639,7 +640,7 @@ impl<O: MaybeSend + 'static> ReadableSource<O> for TransformReadableSource<O> {
 }
 
 /// Writable sink
-pub struct TransformWritableSink<I: MaybeSend + 'static> {
+struct TransformWritableSink<I: MaybeSend + 'static> {
     transform_tx: UnboundedSender<TransformCommand<I>>,
     /// Closes once the transformer's `start()` is over, however it ended.
     started: oneshot::Receiver<()>,
@@ -1044,17 +1045,26 @@ where
     finished
 }
 
-/// An identity transformer that passes chunks through unchanged.
+/// A [`Transformer`] that passes chunks on unchanged, as a transform stream without a transformer does
+/// in the spec.
+///
+/// It turns a writable side into a readable one, as a channel does, and its strategies make a buffer
+/// between two parts of a pipeline.
 pub struct IdentityTransformer<T> {
-    _phantom: std::marker::PhantomData<T>,
+    _phantom: PhantomData<fn(T) -> T>,
 }
 
 impl<T> IdentityTransformer<T> {
-    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            _phantom: std::marker::PhantomData,
+            _phantom: PhantomData,
         }
+    }
+}
+
+impl<T> Default for IdentityTransformer<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

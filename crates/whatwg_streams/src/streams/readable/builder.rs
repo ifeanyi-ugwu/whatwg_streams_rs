@@ -1,12 +1,12 @@
 use super::{
-    AsyncStreamSource, ByteStream, DefaultStream, IteratorSource, ReadableByteSource,
-    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError, StreamTypeMarker,
+    ByteStream, DefaultStream, ReadableByteSource, ReadableSource, ReadableStream, StreamError,
+    StreamTypeMarker,
+    sources::{AsyncStreamSource, IteratorSource, TryAsyncStreamSource},
 };
 use crate::platform::MaybeSend;
-use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
-use futures::stream::{Stream, TryStream, TryStreamExt};
+use futures::stream::{Stream, TryStream};
 use std::{future::Future, marker::PhantomData};
 
 // ----------- Builder Pattern Implementation -----------
@@ -116,37 +116,61 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
         ReadableStreamBuilder::new(source)
     }
 
-    /// Create from Vec - shortcut for ReadableStreamBuilder::from_vec()
-    pub fn from_vec(
-        vec: Vec<T>,
-    ) -> ReadableStreamBuilder<T, IteratorSource<std::vec::IntoIter<T>>> {
-        ReadableStreamBuilder::from_vec(vec)
+    /// Returns a builder for a stream of the items of a `Vec`.
+    ///
+    /// Items are taken only while a read or a `ready()` is waiting.
+    /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
+    /// that many ahead of the reads.
+    ///
+    /// The stream closes along with its last item.
+    pub fn from_vec(vec: Vec<T>) -> ReadableStreamBuilder<T, impl ReadableSource<T>> {
+        ReadableStreamBuilder::on_demand(IteratorSource {
+            iter: vec.into_iter(),
+        })
     }
 
-    /// Create from Iterator - shortcut for ReadableStreamBuilder::from_iterator()
-    pub fn from_iterator<I>(iter: I) -> ReadableStreamBuilder<T, IteratorSource<I>>
+    /// Returns a builder for a stream of the items of an iterator.
+    ///
+    /// Items are taken only while a read or a `ready()` is waiting.
+    /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
+    /// that many ahead of the reads.
+    ///
+    /// The stream closes along with its last item if the iterator's `size_hint()` then says that none
+    /// are left. Otherwise the read after the last item finds the end. `next()` is not called to find
+    /// out early, because it may block or have effects.
+    pub fn from_iterator<I>(iter: I) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
         I: Iterator<Item = T> + MaybeSend + 'static,
     {
-        ReadableStreamBuilder::from_iterator(iter)
+        ReadableStreamBuilder::on_demand(IteratorSource { iter })
     }
 
-    /// Create from Stream - shortcut for ReadableStreamBuilder::from_stream()
-    pub fn from_stream<S>(stream: S) -> ReadableStreamBuilder<T, AsyncStreamSource<S>>
+    /// Returns a builder for a stream of the items of a [`Stream`].
+    ///
+    /// Items are taken only while a read or a `ready()` is waiting.
+    /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
+    /// that many ahead of the reads.
+    pub fn from_stream<S>(stream: S) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
         S: Stream<Item = T> + Unpin + MaybeSend + 'static,
     {
-        ReadableStreamBuilder::from_stream(stream)
+        ReadableStreamBuilder::on_demand(AsyncStreamSource { stream })
     }
 
-    /// Create from a fallible stream - shortcut for
-    /// [`ReadableStreamBuilder::try_from_stream`]
-    pub fn try_from_stream<S>(stream: S) -> ReadableStreamBuilder<T, TryAsyncStreamSource<S>>
+    /// Returns a builder for a stream of the `Ok` items of a fallible stream. The first `Err` item
+    /// errors the stream with that error, and chunks still queued are discarded.
+    ///
+    /// [`from_stream`](Self::from_stream) passes each item through as a chunk, `Err` items included.
+    ///
+    /// Items are taken only while a read or a `ready()` is waiting.
+    /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
+    /// that many ahead of the reads.
+    pub fn try_from_stream<S>(stream: S) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
         S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
         S::Error: Into<StreamError>,
     {
-        ReadableStreamBuilder::try_from_stream(stream)
+        ReadableStreamBuilder::on_demand(TryAsyncStreamSource { stream })
     }
 }
 
@@ -158,92 +182,5 @@ impl ReadableStream<Bytes, ByteStream> {
         source: Source,
     ) -> ReadableStreamBuilder<Bytes, Source, ByteStream> {
         ReadableStreamBuilder::new_bytes(source)
-    }
-}
-
-// Convenience constructors as static methods on the builder
-impl<T: MaybeSend + 'static>
-    ReadableStreamBuilder<T, IteratorSource<std::vec::IntoIter<T>>, DefaultStream>
-{
-    /// Create a builder from a Vec
-    ///
-    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
-    /// can set a high-water mark above 0, which takes that many ahead of the reads.
-    ///
-    /// The stream closes along with its last item.
-    pub fn from_vec(vec: Vec<T>) -> Self {
-        Self::on_demand(IteratorSource {
-            iter: vec.into_iter(),
-        })
-    }
-}
-
-impl<T: MaybeSend + 'static, I> ReadableStreamBuilder<T, IteratorSource<I>, DefaultStream>
-where
-    I: Iterator<Item = T> + MaybeSend + 'static,
-{
-    /// Create a builder from an Iterator
-    ///
-    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
-    /// can set a high-water mark above 0, which takes that many ahead of the reads.
-    ///
-    /// The stream closes along with its last item if the iterator's `size_hint()` then says that none
-    /// are left. Otherwise the read after the last item finds the end. `next()` is not called to find
-    /// out early, because it may block or have effects.
-    pub fn from_iterator(iter: I) -> Self {
-        Self::on_demand(IteratorSource { iter })
-    }
-}
-
-impl<T: MaybeSend + 'static, S> ReadableStreamBuilder<T, AsyncStreamSource<S>, DefaultStream>
-where
-    S: Stream<Item = T> + Unpin + MaybeSend + 'static,
-{
-    /// Create a builder from a Stream
-    ///
-    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
-    /// can set a high-water mark above 0, which takes that many ahead of the reads.
-    pub fn from_stream(stream: S) -> Self {
-        Self::on_demand(AsyncStreamSource { stream })
-    }
-}
-
-impl<T: MaybeSend + 'static, S> ReadableStreamBuilder<T, TryAsyncStreamSource<S>, DefaultStream>
-where
-    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
-    S::Error: Into<StreamError>,
-{
-    /// Create a builder from a fallible stream. `Ok` items become chunks. The first
-    /// `Err` item errors the stream with that error, and chunks still queued are
-    /// discarded.
-    ///
-    /// [`from_stream`](Self::from_stream) passes each item through as a chunk, `Err`
-    /// items included.
-    ///
-    /// Items are taken only while a read or a `ready()` is waiting. [`strategy`](Self::strategy)
-    /// can set a high-water mark above 0, which takes that many ahead of the reads.
-    pub fn try_from_stream(stream: S) -> Self {
-        Self::on_demand(TryAsyncStreamSource { stream })
-    }
-}
-
-/// The source behind [`ReadableStream::try_from_stream`].
-pub struct TryAsyncStreamSource<S: MaybeSend + 'static> {
-    stream: S,
-}
-
-impl<S, T: MaybeSend + 'static> ReadableSource<T> for TryAsyncStreamSource<S>
-where
-    S: TryStream<Ok = T> + Unpin + MaybeSend + 'static,
-    S::Error: Into<StreamError>,
-{
-    async fn pull(
-        &mut self,
-        controller: &mut ReadableStreamDefaultController<T>,
-    ) -> StreamResult<()> {
-        match self.stream.try_next().await.map_err(Into::into)? {
-            Some(item) => controller.enqueue(item),
-            None => controller.close(),
-        }
     }
 }

@@ -110,8 +110,8 @@ struct AbortInner {
 /// Clones share one abort state, so a signal can be observed from several
 /// places at once.
 ///
-/// [`pipe_to`]: crate::streams::ReadableStream::pipe_to
-/// [`StreamPipeOptions::signal`]: crate::streams::StreamPipeOptions::signal
+/// [`pipe_to`]: crate::ReadableStream::pipe_to
+/// [`StreamPipeOptions::signal`]: crate::StreamPipeOptions::signal
 /// [`reason()`]: AbortSignal::reason
 #[derive(Clone, Default)]
 pub struct AbortSignal {

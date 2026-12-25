@@ -19,7 +19,7 @@ use std::{
 ///
 /// No waker is woken and no chunk is dropped under that lock. Either can run user code that calls
 /// back into the stream.
-pub struct ByteStreamState {
+pub(crate) struct ByteStreamState {
     inner: Mutex<ByteInner>,
     ready_wakers: WakerSet,
     closed_wakers: WakerSet,
