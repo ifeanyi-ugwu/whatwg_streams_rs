@@ -90,7 +90,6 @@ impl<T> Drop for TaskRead<T> {
     }
 }
 
-// ----------- Waiting for a chunk -----------
 pub(super) enum ReadyState<'a, T> {
     Default(&'a SharedState<T>),
     Byte(&'a ByteStreamState),
@@ -146,7 +145,6 @@ impl<T> Drop for ReadyWait<'_, T> {
     }
 }
 
-// ----------- Default Reader -----------
 /// The one reader of a [`ReadableStream`], which it holds until
 /// [`release_lock`](Self::release_lock). Dropping the reader drops the stream with it.
 ///

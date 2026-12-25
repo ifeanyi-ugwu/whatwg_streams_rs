@@ -22,8 +22,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-// ===== Tee implementation =====
-//
 // The tee follows the spec model (whatwg ReadableStreamDefaultTee): the coordinator
 // reads one chunk from the source and enqueues it directly into both branch
 // controllers. Each branch is a real ReadableStream whose only buffer is its own

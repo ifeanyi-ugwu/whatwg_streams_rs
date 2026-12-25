@@ -6,9 +6,6 @@
 //! - `send` feature (default): Uses Arc and requires Send+Sync bounds
 //! - `local` feature: Uses Rc and removes Send+Sync requirements
 
-// ============================================================================
-// MULTI-THREADED (send feature - default)
-// ============================================================================
 #[cfg(feature = "send")]
 pub use std::sync::Arc as SharedPtr;
 
@@ -38,9 +35,6 @@ pub type PlatformBoxFutureStatic<T> =
 #[cfg(feature = "send")]
 pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send + Sync>;
 
-// ============================================================================
-// SINGLE-THREADED (local feature)
-// ============================================================================
 #[cfg(feature = "local")]
 pub use std::rc::Rc as SharedPtr;
 

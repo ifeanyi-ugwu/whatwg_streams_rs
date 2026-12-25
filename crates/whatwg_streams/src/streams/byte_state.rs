@@ -395,8 +395,6 @@ impl ByteStreamState {
         result
     }
 
-    // ----------- For the controllers -----------
-
     pub(crate) fn desired_size(&self) -> Option<isize> {
         let inner = self.inner.lock();
         match inner.state {
@@ -523,8 +521,6 @@ impl ByteStreamState {
         })
     }
 
-    // ----------- For the task -----------
-
     pub(crate) fn mark_started(&self) {
         self.update(|inner, effects| {
             if !inner.started {
@@ -582,8 +578,6 @@ impl ByteStreamState {
             inner.serve(effects);
         });
     }
-
-    // ----------- For the readers -----------
 
     /// `None` while the stream is still open.
     fn outcome(&self) -> Option<StreamResult<()>> {
