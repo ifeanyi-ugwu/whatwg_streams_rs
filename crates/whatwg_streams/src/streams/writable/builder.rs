@@ -1,5 +1,5 @@
 use super::{WritableSink, WritableStream};
-use crate::platform::MaybeSend;
+use crate::platform::{MaybeSend, MaybeSync};
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -10,7 +10,7 @@ where
     Sink: WritableSink<T> + 'static,
 {
     sink: Sink,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
+    strategy: crate::platform::BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> T>,
 }
 
@@ -26,7 +26,10 @@ where
         }
     }
 
-    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.strategy = Box::new(s);
         self
     }

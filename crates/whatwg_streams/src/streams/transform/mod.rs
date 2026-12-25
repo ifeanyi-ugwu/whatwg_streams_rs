@@ -4,7 +4,7 @@ use super::{
     readable::{ReadableSource, ReadableStream, ReadableStreamDefaultController},
     writable::{WritableSink, WritableStream, WritableStreamDefaultController},
 };
-use crate::platform::{MaybeSend, SharedPtr};
+use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use futures::{
     FutureExt,
     channel::{
@@ -1081,8 +1081,8 @@ impl<T: MaybeSend + 'static> Transformer<T, T> for IdentityTransformer<T> {
 
 pub struct TransformStreamBuilder<I, O, T> {
     transformer: T,
-    writable_strategy: crate::platform::BoxedStrategyStatic<I>,
-    readable_strategy: crate::platform::BoxedStrategyStatic<O>,
+    writable_strategy: crate::platform::BoxedStrategy<I>,
+    readable_strategy: crate::platform::BoxedStrategy<O>,
 }
 
 impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'static>
@@ -1097,12 +1097,18 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         }
     }
 
-    pub fn writable_strategy<S: QueuingStrategy<I> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    pub fn writable_strategy<S: QueuingStrategy<I> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.writable_strategy = Box::new(s);
         self
     }
 
-    pub fn readable_strategy<S: QueuingStrategy<O> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    pub fn readable_strategy<S: QueuingStrategy<O> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.readable_strategy = Box::new(s);
         self
     }

@@ -1,8 +1,8 @@
 use super::StreamError;
-use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
+use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use crate::streams::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
-use parking_lot::{Mutex, ReentrantMutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::VecDeque,
     mem,
@@ -63,9 +63,9 @@ impl<T> Inbox<T> {
 /// Only the task moves the stream to closed or errored. Everything here can be read or awaited
 /// without the task's help, which is what lets a waiter find out that the task has died.
 pub(super) struct SharedState<T> {
-    /// Reentrant because `size()` is user code that may hold a controller for this stream and
-    /// enqueue on it.
-    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
+    /// No lock is held during `size()`, which is user code and may enqueue on this stream or on
+    /// another one.
+    strategy: BoxedStrategy<T>,
     high_water_mark: usize,
     /// Chunks a `read()` would get at once. Unlike the inbox's `queued_size`, this leaves out
     /// chunks the task has yet to process, since an earlier read may be waiting for those.
@@ -95,10 +95,10 @@ pub(super) struct SharedState<T> {
 }
 
 impl<T> SharedState<T> {
-    pub(super) fn new(strategy: BoxedStrategyStatic<T>) -> Self {
+    pub(super) fn new(strategy: BoxedStrategy<T>) -> Self {
         Self {
             high_water_mark: strategy.high_water_mark(),
-            strategy: ReentrantMutex::new(strategy),
+            strategy,
             readable_chunks: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             errored: AtomicBool::new(false),
@@ -150,7 +150,7 @@ impl<T> SharedState<T> {
     /// The caller keeps the size and hands it to [`uncount`](Self::uncount), because `size()` may
     /// answer differently the next time.
     pub(super) fn measure(&self, chunk: &T) -> usize {
-        self.strategy.lock().size(chunk)
+        self.strategy.size(chunk)
     }
 
     pub(super) fn count(&self, size: usize) {

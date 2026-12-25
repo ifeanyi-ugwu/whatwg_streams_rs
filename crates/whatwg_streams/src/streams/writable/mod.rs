@@ -13,11 +13,11 @@ use self::controller::{ControllerMsg, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity};
-use crate::platform::{BoxedStrategyStatic, MaybeSend, SharedPtr};
+use crate::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
-use parking_lot::{Mutex, ReentrantMutex};
+use parking_lot::Mutex;
 use pin_project::pin_project;
 use std::future::Future;
 use std::task::{Context, Poll};
@@ -49,9 +49,9 @@ impl StreamState {
 struct Shared<T> {
     status: Mutex<Status>,
     requests: Requests,
-    /// Handles measure their own chunks. Reentrant because `size()` is user code that may hold
-    /// a writer for this stream and use it.
-    strategy: ReentrantMutex<BoxedStrategyStatic<T>>,
+    /// Handles measure their own chunks. No lock is held during `size()`, which is user code and may
+    /// use a writer of this stream or of another one.
+    strategy: BoxedStrategy<T>,
     high_water_mark: usize,
     ready_wakers: WakerSet,
     closed_wakers: WakerSet,
@@ -95,10 +95,10 @@ impl Status {
 }
 
 impl<T> Shared<T> {
-    fn new(strategy: BoxedStrategyStatic<T>, requests: Requests) -> Self {
+    fn new(strategy: BoxedStrategy<T>, requests: Requests) -> Self {
         Self {
             high_water_mark: strategy.high_water_mark(),
-            strategy: ReentrantMutex::new(strategy),
+            strategy,
             status: Mutex::new(Status {
                 state: StreamState::Writable,
                 closing: false,
@@ -358,7 +358,7 @@ impl<T> WritableHandle<T> {
 
     /// Hands a chunk to the task, however full the queue is.
     fn submit_write(&self, chunk: T, completion: Option<Completion>) -> Result<(), Refused<T>> {
-        let size = self.shared.strategy.lock().size(&chunk);
+        let size = self.shared.strategy.size(&chunk);
         let request = match self.shared.accept(size) {
             Ok(request) => request,
             Err(error) => return Err(Refused { chunk, error }),

@@ -3,7 +3,7 @@ use super::{
     StreamTypeMarker,
     sources::{AsyncStreamSource, IteratorSource, TryAsyncStreamSource},
 };
-use crate::platform::MaybeSend;
+use crate::platform::{MaybeSend, MaybeSync};
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
 use bytes::Bytes;
 use futures::stream::{Stream, TryStream};
@@ -16,7 +16,7 @@ where
     StreamType: StreamTypeMarker,
 {
     source: Source,
-    strategy: crate::platform::BoxedStrategyStatic<T>,
+    strategy: crate::platform::BoxedStrategy<T>,
     _phantom: PhantomData<fn() -> (T, StreamType)>,
 }
 
@@ -41,7 +41,10 @@ where
     ///
     /// The default counts chunks. Its mark is 1 for [`builder`](ReadableStream::builder), and 0 for
     /// the `from_*` and `try_from_*` constructors.
-    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    pub fn strategy<S: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.strategy = Box::new(s);
         self
     }
@@ -84,7 +87,10 @@ where
     ///
     /// The default is 0, which pulls only while a read or a `ready()` is waiting. Above that, the
     /// stream pulls ahead of its reads from `start()` on, until that many bytes are queued.
-    pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + 'static>(mut self, s: S) -> Self {
+    pub fn strategy<S: QueuingStrategy<Bytes> + MaybeSend + MaybeSync + 'static>(
+        mut self,
+        s: S,
+    ) -> Self {
         self.strategy = Box::new(s);
         self
     }

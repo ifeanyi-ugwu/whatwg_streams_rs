@@ -117,3 +117,35 @@ struct ModulesArePrivate;
 /// ```
 #[cfg(doctest)]
 struct BackpressureModeCanGrow;
+
+/// Two threads can measure at the same time, so a strategy that counts does it with an atomic:
+///
+/// ```
+/// # use whatwg_streams::{QueuingStrategy, ReadableStream};
+/// type Counter = std::sync::atomic::AtomicUsize;
+///
+/// struct Measured(Counter);
+///
+/// impl QueuingStrategy<u32> for Measured {
+///     fn size(&self, _chunk: &u32) -> usize { 1 }
+///     fn high_water_mark(&self) -> usize { 1 }
+/// }
+///
+/// let builder = ReadableStream::from_vec(vec![1]).strategy(Measured(Counter::new(0)));
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use whatwg_streams::{QueuingStrategy, ReadableStream};
+/// type Counter = std::cell::Cell<usize>;
+///
+/// struct Measured(Counter);
+///
+/// impl QueuingStrategy<u32> for Measured {
+///     fn size(&self, _chunk: &u32) -> usize { 1 }
+///     fn high_water_mark(&self) -> usize { 1 }
+/// }
+///
+/// let builder = ReadableStream::from_vec(vec![1]).strategy(Measured(Counter::new(0)));
+/// ```
+#[cfg(all(doctest, feature = "send"))]
+struct StrategiesAreSync;

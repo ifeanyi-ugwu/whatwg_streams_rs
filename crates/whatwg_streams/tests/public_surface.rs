@@ -61,3 +61,128 @@ mod ready_made_sources {
         });
     }
 }
+
+#[cfg(feature = "send")]
+mod strategies {
+    use super::*;
+    use futures::channel::oneshot;
+    use std::{
+        sync::{Arc, Barrier, Mutex, OnceLock},
+        thread,
+    };
+    use whatwg_streams::{
+        QueuingStrategy, ReadableSource, ReadableStreamDefaultController, WritableSink,
+        WritableStream, WritableStreamDefaultController,
+    };
+
+    type Enqueue = Arc<dyn Fn(u32) + Send + Sync>;
+
+    /// Chunk 1 is measured by two strategies at the same time, and each then enqueues a 0 on the
+    /// other's stream.
+    #[derive(Clone)]
+    struct Crossing {
+        both_measure: Arc<Barrier>,
+        other: Arc<OnceLock<Enqueue>>,
+    }
+
+    impl Crossing {
+        fn pair() -> [Self; 2] {
+            let both_measure = Arc::new(Barrier::new(2));
+            [(); 2].map(|()| Self {
+                both_measure: both_measure.clone(),
+                other: Arc::default(),
+            })
+        }
+    }
+
+    impl QueuingStrategy<u32> for Crossing {
+        fn size(&self, chunk: &u32) -> usize {
+            if *chunk == 1 {
+                self.both_measure.wait();
+                self.other.get().unwrap()(0);
+            }
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            10
+        }
+    }
+
+    async fn enqueue_on_both([first, second]: [Crossing; 2], enqueue: [Enqueue; 2]) {
+        let _ = first.other.set(enqueue[1].clone());
+        let _ = second.other.set(enqueue[0].clone());
+        let finished = enqueue.map(|enqueue| {
+            let (done, finished) = oneshot::channel();
+            thread::spawn(move || {
+                enqueue(1);
+                let _ = done.send(());
+            });
+            finished
+        });
+        for finished in finished {
+            timeout(finished).await.unwrap();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Push(Arc<Mutex<Option<ReadableStreamDefaultController<u32>>>>);
+
+    impl ReadableSource<u32> for Push {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn strategies_on_two_threads_do_not_deadlock() {
+        run(|| async {
+            let strategies = Crossing::pair();
+            let push = [Push::default(), Push::default()];
+            let _streams = [0, 1].map(|i| {
+                ReadableStream::builder(push[i].clone())
+                    .strategy(strategies[i].clone())
+                    .spawn(spawn)
+            });
+            tokio::task::yield_now().await;
+
+            let enqueue = push.map(|push| {
+                let controller = push.0.lock().unwrap().clone().unwrap();
+                Arc::new(move |chunk| controller.enqueue(chunk).unwrap()) as Enqueue
+            });
+            enqueue_on_both(strategies, enqueue).await;
+        });
+    }
+
+    struct Discard;
+
+    impl WritableSink<u32> for Discard {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn writers_on_two_threads_do_not_deadlock() {
+        run(|| async {
+            let strategies = Crossing::pair();
+
+            let enqueue = strategies.clone().map(|strategy| {
+                let stream = WritableStream::builder(Discard)
+                    .strategy(strategy)
+                    .spawn(spawn);
+                let writer = stream.get_writer();
+                Arc::new(move |chunk| writer.enqueue(chunk).unwrap()) as Enqueue
+            });
+            enqueue_on_both(strategies, enqueue).await;
+        });
+    }
+}

@@ -36,10 +36,7 @@ pub type PlatformBoxFutureStatic<T> =
 
 // Type alias for boxed QueuingStrategy trait objects
 #[cfg(feature = "send")]
-pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send + 'static>;
-
-#[cfg(feature = "send")]
-pub type BoxedStrategyStatic<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send>;
+pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + Send + Sync>;
 
 // ============================================================================
 // SINGLE-THREADED (local feature)
@@ -70,7 +67,4 @@ pub type PlatformBoxFutureStatic<T> =
 
 // Type alias for boxed QueuingStrategy trait objects without Send
 #[cfg(feature = "local")]
-pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T> + 'static>;
-
-#[cfg(feature = "local")]
-pub type BoxedStrategyStatic<T> = Box<dyn crate::streams::QueuingStrategy<T>>;
+pub type BoxedStrategy<T> = Box<dyn crate::streams::QueuingStrategy<T>>;

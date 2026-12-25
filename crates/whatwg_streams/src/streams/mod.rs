@@ -8,15 +8,21 @@ pub(crate) mod shared;
 pub(crate) mod transform;
 pub(crate) mod writable;
 
-/// Generic queuing strategy trait
+/// Measures the chunks of a stream, and says how much of them its queue should hold.
+///
+/// Under the `send` feature a strategy has to be `Send + Sync`. Whoever enqueues a chunk measures it, and
+/// two threads can do that at the same time. State of its own goes in an atomic or a `Mutex`.
 pub trait QueuingStrategy<T> {
-    /// Return the size of the chunk
+    /// The size of a chunk. Called when the chunk is enqueued, and again if a read or a pipe that was
+    /// given up puts it back.
+    ///
+    /// It may use the stream that the chunk is for, or another one.
     fn size(&self, chunk: &T) -> usize;
-    /// Return high water mark (desired max queue size)
+    /// The queued size at which the stream asks for no more. Read once, when the stream is built.
     fn high_water_mark(&self) -> usize;
 }
 
-/// Count-based strategy
+/// Counts chunks: the size of each is 1.
 #[derive(Clone)]
 pub struct CountQueuingStrategy {
     high_water_mark: usize,
@@ -38,7 +44,7 @@ impl<T> QueuingStrategy<T> for CountQueuingStrategy {
     }
 }
 
-/// Byte length strategy for types with known byte sizes
+/// Counts bytes, for chunks that know their length.
 #[derive(Clone)]
 pub struct ByteLengthQueuingStrategy {
     high_water_mark: usize,

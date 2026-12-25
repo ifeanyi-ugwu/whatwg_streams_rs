@@ -3,7 +3,7 @@ use super::{
     ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError,
     StreamTypeMarker,
 };
-use crate::platform::{MaybeSend, SharedPtr};
+use crate::platform::{MaybeSend, MaybeSync, SharedPtr};
 use crate::streams::byte_state::ByteStreamState;
 use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy};
@@ -551,8 +551,8 @@ where
     mode: BackpressureMode,
     stream: ReadableStream<T, K>,
     /// `None` takes the default, which depends on the type of stream.
-    branch1_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
-    branch2_strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
+    branch1_strategy: Option<crate::platform::BoxedStrategy<T>>,
+    branch2_strategy: Option<crate::platform::BoxedStrategy<T>>,
 }
 
 impl<T, K> TeeBuilder<T, K>
@@ -570,9 +570,9 @@ where
     }
 
     fn strategy_or_default(
-        strategy: Option<crate::platform::BoxedStrategyStatic<T>>,
+        strategy: Option<crate::platform::BoxedStrategy<T>>,
         high_water_mark: usize,
-    ) -> crate::platform::BoxedStrategyStatic<T> {
+    ) -> crate::platform::BoxedStrategy<T> {
         strategy.unwrap_or_else(|| Box::new(CountQueuingStrategy::new(high_water_mark)))
     }
 
@@ -582,7 +582,7 @@ where
     }
 
     /// Set queuing strategy for the first branch
-    pub fn branch1_strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static>(
+    pub fn branch1_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -591,7 +591,7 @@ where
     }
 
     /// Set queuing strategy for the second branch
-    pub fn branch2_strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static>(
+    pub fn branch2_strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -600,7 +600,7 @@ where
     }
 
     /// Set the same queuing strategy for both branches
-    pub fn strategy<Strategy: QueuingStrategy<T> + MaybeSend + 'static + Clone>(
+    pub fn strategy<Strategy: QueuingStrategy<T> + MaybeSend + MaybeSync + 'static + Clone>(
         mut self,
         strategy: Strategy,
     ) -> Self {
@@ -725,8 +725,8 @@ impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     fn tee_inner(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategyStatic<T>,
-        branch2_strategy: crate::platform::BoxedStrategyStatic<T>,
+        branch1_strategy: crate::platform::BoxedStrategy<T>,
+        branch2_strategy: crate::platform::BoxedStrategy<T>,
     ) -> (
         ReadableStream<T>,
         ReadableStream<T>,
@@ -790,8 +790,8 @@ impl ReadableStream<Bytes, ByteStream> {
     fn tee_inner_bytes(
         self,
         mode: BackpressureMode,
-        branch1_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
-        branch2_strategy: crate::platform::BoxedStrategyStatic<Bytes>,
+        branch1_strategy: crate::platform::BoxedStrategy<Bytes>,
+        branch2_strategy: crate::platform::BoxedStrategy<Bytes>,
     ) -> (
         ReadableStream<Bytes, ByteStream>,
         ReadableStream<Bytes, ByteStream>,
