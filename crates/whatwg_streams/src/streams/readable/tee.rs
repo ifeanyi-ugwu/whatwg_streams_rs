@@ -161,9 +161,9 @@ impl TeeShared {
         both_left
     }
 
-    /// Settles the branch `cancel()` that waits for the source.
+    /// Settles the branch `cancel()` that waits for the source. The first result stays.
     fn finish_cancel(&self, result: StreamResult<()>) {
-        self.state.lock().source_cancelled = Some(result);
+        self.state.lock().source_cancelled.get_or_insert(result);
         self.last_cancel.wake();
     }
 
@@ -296,6 +296,8 @@ where
     high_water_marks: [usize; 2],
     backpressure_mode: BackpressureMode,
     shared: SharedPtr<TeeShared>,
+    /// Set once the branches have been told how the tee ended.
+    finished: bool,
 }
 
 impl<T, Source, StreamType, LockState, B> TeeCoordinator<T, Source, StreamType, LockState, B>
@@ -402,8 +404,9 @@ where
         .await
     }
 
-    async fn run(self) {
+    async fn run(mut self) {
         let result = self.run_inner().await;
+        self.finished = true;
         self.shared.finish_cancel(result);
     }
 
@@ -433,6 +436,22 @@ where
             Some(reason) => self.reader.cancel(reason).await,
             // Dropping is not cancelling: the source is dropped with the reader.
             None => Ok(()),
+        }
+    }
+}
+
+impl<T, Source, StreamType, LockState, B> Drop
+    for TeeCoordinator<T, Source, StreamType, LockState, B>
+where
+    T: MaybeSend + Clone + 'static,
+    StreamType: StreamTypeMarker,
+    B: TeeBranch<T>,
+{
+    fn drop(&mut self) {
+        // It panicked, or its runtime dropped it. Nothing will feed the branches any more.
+        if !self.finished {
+            self.error_branches(StreamError::TaskDropped);
+            self.shared.finish_cancel(Err(StreamError::TaskDropped));
         }
     }
 }
@@ -790,6 +809,7 @@ where
             high_water_marks,
             backpressure_mode: mode,
             shared,
+            finished: false,
         };
 
         let coordinator_fut = coordinator.run();
@@ -849,6 +869,7 @@ where
             high_water_marks,
             backpressure_mode: mode,
             shared,
+            finished: false,
         };
 
         let coordinator_fut = coordinator.run();

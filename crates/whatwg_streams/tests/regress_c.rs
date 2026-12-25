@@ -776,4 +776,126 @@ mod tee {
             }
         });
     }
+
+    #[test]
+    fn tee_branches_get_task_dropped_with_the_coordinator() {
+        run(|| async {
+            let push = Push::default();
+            let source = ReadableStream::builder(push.clone()).spawn(spawn);
+            let mut coordinator = None;
+            let (first, second) = source
+                .tee()
+                .spawn_parts(|task| coordinator = Some(task), spawn, spawn)
+                .unwrap();
+            let (_locked, first) = first.get_reader().unwrap();
+            let mut read = Box::pin(first.read());
+            assert!(poll!(&mut read).is_pending());
+            settle().await;
+
+            drop(coordinator);
+            assert_eq!(timeout(read).await, Err(StreamError::TaskDropped));
+            let (_locked, second) = second.get_reader().unwrap();
+            assert_eq!(timeout(second.read()).await, Err(StreamError::TaskDropped));
+        });
+    }
+}
+
+/// The same promises with the source, the destination and the coordinator on different threads.
+#[cfg(feature = "send")]
+mod parallel {
+    use super::*;
+
+    const ROUNDS: usize = 1000;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipe_returns_with_every_chunk_written() {
+        struct Count(Arc<AtomicUsize>);
+        impl WritableSink<usize> for Count {
+            async fn write(
+                &mut self,
+                _chunk: usize,
+                _controller: &mut WritableStreamDefaultController,
+            ) -> StreamResult<()> {
+                self.0.fetch_add(1, SeqCst);
+                Ok(())
+            }
+        }
+
+        for round in 0..ROUNDS {
+            let chunks = round % 20;
+            let written = Arc::new(AtomicUsize::new(0));
+            let source = ReadableStream::from_iterator(0..chunks)
+                .strategy(CountQueuingStrategy::new(round % 3))
+                .spawn(tokio::spawn);
+            let dest = WritableStream::builder(Count(written.clone()))
+                .strategy(CountQueuingStrategy::new(1 + round % 5))
+                .spawn(tokio::spawn);
+            let options = StreamPipeOptions {
+                prevent_close: true,
+                ..Default::default()
+            };
+            assert_eq!(timeout(source.pipe_to(&dest, Some(options))).await, Ok(()));
+            assert_eq!(written.load(SeqCst), chunks, "round {round}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tee_branches_read_and_cancel_concurrently() {
+        struct Numbers {
+            next: u32,
+            log: Log,
+        }
+        impl ReadableSource<u32> for Numbers {
+            async fn pull(
+                &mut self,
+                controller: &mut ReadableStreamDefaultController<u32>,
+            ) -> StreamResult<()> {
+                self.next += 1;
+                controller.enqueue(self.next)
+            }
+
+            async fn cancel(&mut self, reason: Option<String>) -> StreamResult<()> {
+                self.log.push(format!("cancel {reason:?}"));
+                Err("cancel failed".into())
+            }
+        }
+
+        for round in 0..ROUNDS {
+            let mode = [
+                BackpressureMode::SpecCompliant,
+                BackpressureMode::Unbounded,
+                BackpressureMode::SlowestConsumer,
+                BackpressureMode::Aggregate,
+            ][round % 4]
+                .clone();
+            let log = Log::default();
+            let source = ReadableStream::builder(Numbers {
+                next: 0,
+                log: log.clone(),
+            })
+            .spawn(tokio::spawn);
+            let (first, second) = source
+                .tee()
+                .backpressure_mode(mode)
+                .strategy(CountQueuingStrategy::new(round % 3))
+                .spawn_parts(tokio::spawn, tokio::spawn, tokio::spawn)
+                .unwrap();
+            let read_then_cancel = |branch: tee::Branch, reason: &'static str| {
+                tokio::spawn(async move {
+                    let (_locked, reader) = branch.get_reader().unwrap();
+                    for expected in 1..=5 {
+                        assert_eq!(timeout(reader.read()).await, Ok(Some(expected)));
+                    }
+                    outcome(timeout(reader.cancel(Some(reason.into()))).await)
+                })
+            };
+            let first = read_then_cancel(first, "a");
+            let second = read_then_cancel(second, "b");
+            let mut results = [first.await.unwrap(), second.await.unwrap()];
+            results.sort();
+            // The first to cancel has only detached its branch. The last one cancelled the source.
+            assert_eq!(results, [Ok(()), Err("cancel failed".into())], "{round}");
+            assert_eq!(log.events(), [r#"cancel Some("a; b")"#], "{round}");
+        }
+    }
 }
