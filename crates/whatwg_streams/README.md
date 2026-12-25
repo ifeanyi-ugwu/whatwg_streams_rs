@@ -525,7 +525,9 @@ async fn main() {
 ```
 
 `std::io::Error` converts into `StreamError` and back, keeping its
-`ErrorKind`.
+`ErrorKind`. In the other direction, a `StreamError` that went through an
+`io::Error` or a boxed error comes back as the same error. Under `local` an
+`io::Error` keeps only its message.
 
 ## Feature flags
 

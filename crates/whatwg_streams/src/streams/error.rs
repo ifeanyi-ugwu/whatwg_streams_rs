@@ -77,23 +77,57 @@ impl Eq for OtherError {}
 
 impl StreamError {
     /// Wrap any error type into `StreamError`
+    ///
+    /// A `StreamError` comes back as it is, also from inside an [`io::Error`](std::io::Error).
+    /// Any kind that the `io::Error` had of its own is then lost.
     pub fn other<E>(e: E) -> Self
     where
         E: Error + MaybeSend + MaybeSync + 'static,
     {
-        StreamError::Other(OtherError(SharedPtr::new(e)))
+        Self::other_boxed(Box::new(e))
     }
 
-    /// Wrap a boxed error
+    /// Wrap a boxed error. Treats a `StreamError` as [`other`](Self::other) does.
     #[cfg(feature = "send")]
     pub fn other_boxed(e: Box<dyn Error + Send + Sync>) -> Self {
-        StreamError::Other(OtherError(e.into()))
+        let e = match e.downcast::<std::io::Error>() {
+            Ok(e) if e.get_ref().is_some_and(|inner| inner.is::<StreamError>()) => {
+                match e.into_inner() {
+                    Some(inner) => inner,
+                    None => unreachable!("get_ref() returned the inner error"),
+                }
+            }
+            Ok(e) => e,
+            Err(e) => e,
+        };
+        match e.downcast::<StreamError>() {
+            Ok(e) => *e,
+            Err(e) => match e.downcast::<OtherError>() {
+                Ok(e) => StreamError::Other(*e),
+                Err(e) => StreamError::Other(OtherError(e.into())),
+            },
+        }
     }
 
-    /// Wrap a boxed error
+    /// Wrap a boxed error. Treats a `StreamError` as [`other`](Self::other) does.
     #[cfg(feature = "local")]
     pub fn other_boxed(e: Box<dyn Error>) -> Self {
-        StreamError::Other(OtherError(e.into()))
+        match e.downcast::<StreamError>() {
+            Ok(e) => *e,
+            Err(e) => match e.downcast::<OtherError>() {
+                Ok(e) => StreamError::Other(*e),
+                Err(e) => StreamError::Other(OtherError(e.into())),
+            },
+        }
+    }
+
+    /// An `io::Error` of the given kind that holds this error, or its message under `local`.
+    pub(crate) fn into_io_error(self, kind: std::io::ErrorKind) -> std::io::Error {
+        #[cfg(feature = "send")]
+        let payload = self;
+        #[cfg(feature = "local")]
+        let payload = self.to_string();
+        std::io::Error::new(kind, payload)
     }
 
     /// The error inside [`Other`](Self::Other), if it is an `E`.
@@ -154,8 +188,9 @@ impl From<std::io::Error> for StreamError {
 /// that retries on either would never stop.
 ///
 /// Under `send` the result holds the `StreamError`, which
-/// [`get_ref`](std::io::Error::get_ref) returns. Under `local` a `StreamError` is not
-/// `Send`, which `io::Error` requires, so only the kind and the message are kept.
+/// [`get_ref`](std::io::Error::get_ref) returns, and converting it back gives that same
+/// error. Under `local` a `StreamError` is not `Send`, which `io::Error` requires, so only
+/// the kind and the message are kept.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
         let kind = e
@@ -167,11 +202,7 @@ impl From<StreamError> for std::io::Error {
             }
             kind => kind,
         };
-        #[cfg(feature = "send")]
-        let payload = e;
-        #[cfg(feature = "local")]
-        let payload = e.to_string();
-        std::io::Error::new(kind, payload)
+        e.into_io_error(kind)
     }
 }
 

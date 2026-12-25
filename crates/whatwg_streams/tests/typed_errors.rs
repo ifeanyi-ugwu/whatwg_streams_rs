@@ -70,6 +70,59 @@ fn downcast_finds_the_wrapped_error_only() {
     assert!(StreamError::Closed.downcast_ref::<BadRecord>().is_none());
 }
 
+#[test]
+fn boxing_a_stream_error_does_not_hide_it() {
+    fn boxed(error: StreamError) -> StreamError {
+        #[cfg(feature = "send")]
+        let result: Result<(), Box<dyn Error + Send + Sync>> = Err(error.into());
+        #[cfg(feature = "local")]
+        let result: Result<(), Box<dyn Error>> = Err(error.into());
+        (|| -> StreamResult<()> { Ok(result?) })().unwrap_err()
+    }
+
+    let wrapped = StreamError::from(BadRecord(2));
+    let StreamError::Other(opaque) = wrapped.clone() else {
+        panic!("{wrapped:?}");
+    };
+
+    assert_eq!(StreamError::other_boxed(Box::new(opaque)), wrapped);
+    for error in [wrapped, StreamError::Closing] {
+        assert_eq!(boxed(error.clone()), error);
+        assert_eq!(StreamError::other(error.clone()), error);
+    }
+}
+
+#[cfg(feature = "send")]
+#[test]
+fn an_io_error_gives_back_the_stream_error_it_holds() {
+    run(|| async {
+        let wrapped = StreamError::from(BadRecord(2));
+        for error in [wrapped, StreamError::Terminated] {
+            let source = Push::<ReadableByteStreamController>::new();
+            let mut stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
+            let mut buf = [0; 8];
+            let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
+            assert_eq!(read.unwrap(), 1);
+            source.controller().error(error.clone()).unwrap();
+            let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
+            assert_eq!(StreamError::from(read.unwrap_err()), error);
+
+            let boxed: Box<dyn Error + Send + Sync> = std::io::Error::from(error.clone()).into();
+            assert_eq!(StreamError::from(boxed), error);
+        }
+    });
+}
+
+/// `io::Error` requires `Send`, which a `StreamError` is not under `local`.
+#[cfg(feature = "local")]
+#[test]
+fn an_io_error_holds_only_the_message() {
+    let error = StreamError::from(std::io::Error::from(StreamError::from(BadRecord(2))));
+
+    assert!(error.downcast_ref::<BadRecord>().is_none());
+    assert_eq!(error.to_string(), "bad record 2");
+}
+
 /// A source that does nothing, and hands its controller to the test.
 #[derive(Clone)]
 struct Push<C>(Arc<Mutex<Option<C>>>);
@@ -187,7 +240,10 @@ fn a_refused_async_write_close_is_a_broken_pipe() {
 
         let refused = timeout(futures::AsyncWriteExt::close(&mut stream)).await;
 
-        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
+        #[cfg(feature = "send")]
+        assert_eq!(StreamError::from(refused), StreamError::Closing);
     });
 }
 
