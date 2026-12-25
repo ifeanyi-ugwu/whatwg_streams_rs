@@ -199,8 +199,8 @@ pipe waits for them. The source is cancelled at once in both cases. Pinned by
 | This impl, end known | closed | from the iterator's `size_hint()` |
 | This impl, end not known | still readable | on the next pull |
 
-**Why it matters:** that next pull needs demand of its own. A `tee()` that waits for room in both
-branches would hold back the end from a branch that has read everything, until the other one reads.
+**Why it matters:** at a high-water mark of 0, that next pull happens only if somebody reads again. Here
+whoever waits on `closed()` learns with the last item that there are no more.
 
 **Why not ask for the next item in every case:** `next()` can block, on a channel for instance, and the
 item already taken would wait for it. It would also advance the iterator ahead of the reads.
