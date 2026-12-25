@@ -269,3 +269,15 @@ async fn test_identity_transform_default() {
         .unwrap();
     assert_eq!(result_none, None);
 }
+
+/// An `enqueue()` that measured a full queue can be overtaken by the reads that empty it and the
+/// `pull()` that follows. If it then applied backpressure, no further `pull()` would come.
+#[test]
+fn a_late_enqueue_does_not_undo_a_newer_pull() {
+    let backpressure = Backpressure::new(1);
+    let measured = backpressure.release(Some(1)).unwrap();
+    backpressure.apply(measured);
+    let newer = backpressure.release(Some(1)).unwrap();
+    backpressure.apply(measured);
+    assert_eq!(backpressure.round(), newer);
+}

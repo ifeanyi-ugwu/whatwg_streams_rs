@@ -346,7 +346,7 @@ readable is canceled" tests assert a *rejection* in their bodies — the title i
 naming quirk — matching the covered reject-on-cancel behaviour.) Added: a write parked on
 readable backpressure rejects when the writable is aborted (`errors.any.js` — the abort-side
 complement to the covered cancel-side `readable_cancel_clears_backpressure_and_closes_writer`),
-pinned by `abort_rejects_write_parked_on_backpressure`; and when `writable.close()` wins a
+pinned by `abort_rejects_write_parked_on_backpressure` in `regress_T.rs`; and when `writable.close()` wins a
 race with a parallel `readable.cancel()`, `flush()` runs, `transformer.cancel()` is not
 called, and both sides resolve cleanly (`flush.any.js` — `close_flush_wins_over_parallel_cancel`),
 the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`.
@@ -366,7 +366,7 @@ covered (`cancel_calling_controller_error_rejects_cancel_and_parallel_close`,
 `abort_calling_controller_error_rejects_abort_and_later_cancel`), expressible because
 `TransformStreamDefaultController` is `Clone`, so a transformer captures it in `start()` and reaches
 it from `cancel()` (which receives no controller). Two fixes made this work. (1) The cancel routing
-reads the controller error back (`error_raised()`): a `cancel()` that returns `Ok` but errored the
+reads the controller error back: a `cancel()` that returns `Ok` but errored the
 controller now rejects with that error (spec `TransformStreamDefaultSourceCancelAlgorithm`: a
 fulfilled cancel whose readable is now errored rejects with `readable.[[storedError]]`). (2) The
 writable is errored *after* the cancel algorithm runs, not pre-errored with the reason — so a
@@ -374,6 +374,8 @@ writable is errored *after* the cancel algorithm runs, not pre-errored with the 
 `writable.close()` rejects with it), while a clean cancel errors the writable with the reason
 (`TransformStreamErrorWritableAndUnblockWrite`). The idiomatic `Err`-returning-`cancel()` outcome is
 also covered by `cancel_that_throws_rejects_readable_cancel` / `abort_that_throws_rejects_writable_abort`.
+A `flush()` that calls `controller.error()` and returns `Ok` rejects `close()` in the same way
+(`flush_controller_error_rejects_close` in `regress_T.rs`).
 
 ## Byte streams (`readable-byte-streams/`)
 

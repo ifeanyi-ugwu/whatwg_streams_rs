@@ -325,7 +325,9 @@ async fn main() {
 ```
 
 `prevent_close`, `prevent_abort` and `prevent_cancel` leave the corresponding end
-open when the other one finishes or fails.
+open when the other one finishes or fails. In a `pipe_through`, the pipe owns the
+writable side of the transform and drops it when it ends. With `prevent_close` or
+`prevent_abort`, the output then ends in an error after the last chunk.
 
 ## Teeing
 
