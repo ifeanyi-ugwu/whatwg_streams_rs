@@ -602,7 +602,8 @@ left unpinned are now pinned directly (all found correct-by-construction — non
   channel-based; no serve gate needed, unlike the byte side).
 - `tee` enqueue()+close() to both branches mid-read — `tee_enqueue_then_close_reaches_both_branches`;
   and stops pulling once the source errors while both branches read —
-  `tee_source_error_while_reading_errors_both_and_stops_pulling`.
+  `tee_source_error_while_reading_errors_both_and_stops_pulling`. Branches that are full, so that the tee
+  is not reading, fail at once too (`full_branches_fail_as_soon_as_the_source_does`).
 - Cancel during a deferred-close drain window — `cancel_during_deferred_close_drain_succeeds`: cancel
   clears the queue and closes the closing stream, resolving rather than hanging.
 - piping `multiple-propagation` "closed readable → closed writable" —

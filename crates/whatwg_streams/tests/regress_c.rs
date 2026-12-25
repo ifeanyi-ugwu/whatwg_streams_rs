@@ -854,6 +854,34 @@ mod tee {
         });
     }
 
+    // The tee has nothing to read for, so only the error itself can tell it.
+    #[test]
+    fn full_branches_fail_as_soon_as_the_source_does() {
+        run(|| async {
+            for mode in modes() {
+                let name = format!("{mode:?}");
+                let push = Push::default();
+                let source = ReadableStream::builder(push.clone()).spawn(spawn);
+                let (first, second) = source.tee().backpressure_mode(mode).spawn(spawn).unwrap();
+                settle().await;
+                push.controller().enqueue(1).unwrap();
+                settle().await;
+                push.controller().error("boom".into()).unwrap();
+                for branch in [first, second] {
+                    let (_locked, reader) = branch.get_reader().unwrap();
+                    let closed = timeout(reader.closed()).await;
+                    assert_eq!(outcome(closed), Err("boom".into()), "{name}");
+                    let read = timeout(reader.read()).await;
+                    assert_eq!(
+                        read.map_err(|e| e.to_string()),
+                        Err("boom".into()),
+                        "{name}"
+                    );
+                }
+            }
+        });
+    }
+
     // The slow branch is full and holds the other one back until it leaves.
     #[test]
     fn a_full_branch_that_leaves_releases_the_other() {
@@ -1278,6 +1306,45 @@ mod byte_tee {
             drop(second);
             timeout(released.notified()).await;
             assert_eq!(idle.log.events().len(), 0, "dropping is not cancelling");
+        });
+    }
+
+    #[test]
+    fn full_byte_branches_fail_as_soon_as_the_source_does() {
+        struct One(Arc<Mutex<Option<ReadableByteStreamController>>>);
+        impl ReadableByteSource for One {
+            async fn start(
+                &mut self,
+                controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                *self.0.lock().unwrap() = Some(controller.clone());
+                controller.enqueue(vec![1])
+            }
+
+            async fn pull(
+                &mut self,
+                _controller: &mut ReadableByteStreamController,
+            ) -> StreamResult<()> {
+                Ok(())
+            }
+        }
+
+        run(|| async {
+            let captured = Arc::<Mutex<Option<ReadableByteStreamController>>>::default();
+            let source = ReadableStream::builder_bytes(One(captured.clone())).spawn(spawn);
+            let (first, second) = source
+                .tee()
+                .strategy(CountQueuingStrategy::new(1))
+                .spawn(spawn)
+                .unwrap();
+            settle().await;
+            let controller = captured.lock().unwrap().clone().unwrap();
+            controller.error("boom".into()).unwrap();
+            for branch in [first, second] {
+                let (_locked, reader) = branch.get_reader().unwrap();
+                let closed = timeout(reader.closed()).await;
+                assert_eq!(outcome(closed), Err("boom".into()));
+            }
         });
     }
 

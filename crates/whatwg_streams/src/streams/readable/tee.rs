@@ -8,7 +8,7 @@ use crate::streams::shared::StreamResult;
 use crate::streams::{CountQueuingStrategy, QueuingStrategy, Unlocked};
 use bytes::Bytes;
 use futures::{
-    future::{Either, poll_fn, select},
+    future::{Either, pending, poll_fn, select},
     task::AtomicWaker,
 };
 use parking_lot::Mutex;
@@ -413,7 +413,26 @@ where
     /// Runs until the source ends or both branches leave. Returns what a branch `cancel()` that
     /// waits for the source should report.
     async fn run_inner(&self) -> StreamResult<()> {
-        while self.wait_for_demand().await {
+        let mut source_error = pin!(async {
+            match self.reader.closed().await {
+                Err(err) => err,
+                // Chunks may still have to go to the branches. The read after the last one closes
+                // them.
+                Ok(()) => pending().await,
+            }
+        });
+        loop {
+            let demand = pin!(self.wait_for_demand());
+            match select(demand, source_error.as_mut()).await {
+                Either::Left((true, _)) => {}
+                Either::Left((false, _)) => break,
+                // The branches fail with the source, even while they are full and nothing is read.
+                Either::Right((err, _)) => {
+                    self.error_branches(err);
+                    return Ok(());
+                }
+            }
+
             // The source may have nothing for a long time, or ever.
             let both_left = pin!(self.wait_until_both_left());
             let read = pin!(self.reader.read());
@@ -833,6 +852,8 @@ where
     /// left, the source is cancelled if either branch was, with their reasons joined by `"; "`, the
     /// first branch's first. The branch that leaves last reports how that went. If both were
     /// dropped, the source is dropped too, without a call to its `cancel()`.
+    ///
+    /// If the source fails, both branches fail at once and drop the chunks they still hold.
     ///
     /// By default each branch has a high-water mark of 1 chunk, or of 0 for a byte stream, which is
     /// then read only while a branch is.

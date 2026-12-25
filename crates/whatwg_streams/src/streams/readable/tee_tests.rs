@@ -1,4 +1,5 @@
 use super::*;
+use crate::streams::CountQueuingStrategy;
 use std::time::Duration;
 
 #[tokio_localset_test::localset_test]
@@ -137,8 +138,10 @@ async fn propagates_source_errors_to_both_branches() {
         }
     }
 
-    let error_stream =
-        ReadableStream::builder(ErrorSource { count: 0 }).spawn(tokio::task::spawn_local);
+    // It pulls only for a read, so it does not fail while chunk 1 is still unread.
+    let error_stream = ReadableStream::builder(ErrorSource { count: 0 })
+        .strategy(CountQueuingStrategy::new(0))
+        .spawn(tokio::task::spawn_local);
     let (stream1, stream2) = error_stream.tee().spawn(tokio::task::spawn_local).unwrap();
     let (_, reader1) = stream1.get_reader().unwrap();
     let (_, reader2) = stream2.get_reader().unwrap();
