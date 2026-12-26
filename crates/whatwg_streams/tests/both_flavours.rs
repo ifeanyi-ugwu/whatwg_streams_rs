@@ -321,17 +321,19 @@ fn one_backpressure_mode_and_one_stream_kind_serve_both() {
     kinds::<whatwg_streams::DefaultStream>();
 
     let mode = BackpressureMode::SlowestConsumer;
-    run(|| async move {
+    run(move || async move {
         let shared = ReadableStream::from_vec(vec![1])
             .spawn(tokio::spawn)
             .tee()
-            .backpressure_mode(mode.clone())
+            .backpressure_mode(mode)
             .spawn(tokio::spawn);
         let local = local::ReadableStream::from_vec(vec![1])
             .spawn(spawn_local)
             .tee()
             .backpressure_mode(mode)
             .spawn(spawn_local);
+        assert_eq!(mode, BackpressureMode::SlowestConsumer);
+        assert_ne!(mode, BackpressureMode::Aggregate);
 
         let (one, two) = (shared.0.get_reader(), shared.1.get_reader());
         let reads = futures::future::join(one.read(), two.read());

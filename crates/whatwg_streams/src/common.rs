@@ -115,7 +115,7 @@ impl<T: AsRef<[u8]>> QueuingStrategy<T> for ByteLengthQueuingStrategy {
 /// The end of the stream needs no space. Once the source has closed, a branch that has taken every
 /// chunk ends even if the other one is full. A source that closes only when it is pulled again
 /// after its last chunk has not closed yet, and that pull waits for space like any other.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.
