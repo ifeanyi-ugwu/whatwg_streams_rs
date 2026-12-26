@@ -25,14 +25,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! whatwg_streams = "0.1.0-alpha.11"
+//! whatwg_streams = "0.1.0-alpha.12"
 //! ```
 //!
 //! For streams that stay on one thread, as in WebAssembly or a `LocalSet`:
 //!
 //! ```toml
 //! [dependencies]
-//! whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
+//! whatwg_streams = { version = "0.1.0-alpha.12", default-features = false, features = ["local"] }
 //! ```
 
 #![warn(missing_debug_implementations)]
