@@ -9,6 +9,9 @@ use std::{rc::Rc, sync::Arc};
 /// A stream that is `Send` takes only strategies that are `Send + Sync`. Whoever enqueues a chunk measures
 /// it, and two threads can do that at the same time. State of its own goes in an atomic or a `Mutex`.
 /// The streams of `whatwg_streams::local` take any strategy.
+///
+/// A strategy that is chosen at run time goes in a `Box<dyn QueuingStrategy<T> + Send + Sync>`. An `Arc` or
+/// an `Rc` gives one strategy, with its state, to several streams.
 pub trait QueuingStrategy<T> {
     /// The size of a chunk. Called when the chunk is enqueued, and again if a read or a pipe that was
     /// given up puts it back.
@@ -17,6 +20,36 @@ pub trait QueuingStrategy<T> {
     fn size(&self, chunk: &T) -> usize;
     /// The queued size at which the stream asks for no more. Read once, when the stream is built.
     fn high_water_mark(&self) -> usize;
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Box<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Arc<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Rc<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
 }
 
 /// Counts chunks: the size of each is 1.

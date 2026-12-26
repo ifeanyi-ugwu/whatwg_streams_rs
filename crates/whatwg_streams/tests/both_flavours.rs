@@ -2,17 +2,26 @@
 
 mod support;
 
-use std::{error::Error, fmt, io, rc::Rc};
+use std::{
+    error::Error,
+    fmt, io,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 use support::{run, timeout};
 use tokio::task::spawn_local;
 use whatwg_streams::{
     AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteLengthQueuingStrategy,
-    ByteStream, Bytes, BytesMut, FromByteSlice, IdentityTransformer, OtherError, PipeBuilder,
-    QueuingStrategy, ReadableByteStreamController, ReadableStream, ReadableStreamBYOBReader,
-    ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
-    StreamError, StreamPipeOptions, TeeBuilder, TransformStream, TransformStreamBuilder,
-    TransformStreamDefaultController, WritableSink, WritableStream, WritableStreamBuilder,
-    WritableStreamDefaultController, WritableStreamDefaultWriter, impl_stream_error_from, local,
+    ByteStream, Bytes, BytesMut, CountQueuingStrategy, FromByteSlice, IdentityTransformer,
+    OtherError, PipeBuilder, QueuingStrategy, ReadableByteStreamController, ReadableStream,
+    ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
+    ReadableStreamDefaultReader, StreamError, StreamPipeOptions, TeeBuilder, TransformStream,
+    TransformStreamBuilder, TransformStreamDefaultController, WritableSink, WritableStream,
+    WritableStreamBuilder, WritableStreamDefaultController, WritableStreamDefaultWriter,
+    impl_stream_error_from, local,
 };
 
 #[derive(Debug, PartialEq)]
@@ -234,6 +243,75 @@ fn byte_length_measures_every_chunk_that_is_bytes() {
     assert_eq!(size("\u{e9}t\u{e9}"), 5);
     assert_eq!(size(Box::<[u8]>::from([0; 3])), 3);
     assert_eq!(size([0; 4]), 4);
+}
+
+#[test]
+fn a_strategy_is_chosen_at_run_time() {
+    type Boxed = Box<dyn QueuingStrategy<Frame> + Send + Sync>;
+    fn choose(pairs: bool) -> Boxed {
+        if pairs {
+            Box::new(Pairs)
+        } else {
+            Box::new(CountQueuingStrategy::new(3))
+        }
+    }
+
+    run(|| async {
+        for (pairs, left) in [(true, 1), (false, 2)] {
+            let shared = WritableStream::builder(Stuck)
+                .strategy(choose(pairs))
+                .spawn(tokio::spawn);
+            let local = local::WritableStream::builder(Stuck)
+                .strategy(choose(pairs) as Box<dyn QueuingStrategy<Frame>>)
+                .spawn(spawn_local);
+            let (shared, local) = (shared.get_writer(), local.get_writer());
+
+            shared.enqueue(Frame("abcdef".into())).unwrap();
+            local.enqueue(Frame("abcdef".into())).unwrap();
+
+            assert_eq!(shared.desired_size(), Some(left), "pairs: {pairs}");
+            assert_eq!(local.desired_size(), Some(left), "pairs: {pairs}");
+        }
+    });
+}
+
+/// Counts the chunks it has measured.
+struct Measured(AtomicUsize);
+
+impl<T> QueuingStrategy<T> for Measured {
+    fn size(&self, _chunk: &T) -> usize {
+        self.0.fetch_add(1, Relaxed);
+        1
+    }
+
+    fn high_water_mark(&self) -> usize {
+        4
+    }
+}
+
+#[test]
+fn two_branches_share_one_strategy() {
+    run(|| async {
+        let measured = Arc::new(Measured(AtomicUsize::new(0)));
+        let (one, two) = ReadableStream::from_vec(vec![1])
+            .spawn(tokio::spawn)
+            .tee()
+            .strategy(measured.clone())
+            .spawn(tokio::spawn);
+        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(measured.0.load(Relaxed), 2);
+
+        let measured = Rc::new(Measured(AtomicUsize::new(0)));
+        let (one, two) = local::ReadableStream::from_vec(vec![1])
+            .spawn(spawn_local)
+            .tee()
+            .strategy(measured.clone())
+            .spawn(spawn_local);
+        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(measured.0.load(Relaxed), 2);
+    });
 }
 
 #[test]
