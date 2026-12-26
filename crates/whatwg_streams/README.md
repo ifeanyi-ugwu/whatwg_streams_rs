@@ -12,11 +12,8 @@ any async runtime.
 
 ```toml
 [dependencies]
-whatwg_streams = "0.1.0-alpha.11"
+whatwg_streams = "0.1.0-alpha.12"
 ```
-
-This documentation describes the unreleased `main` branch, which
-`whatwg_streams = { git = "https://github.com/ifeanyi-ugwu/whatwg_streams_rs" }` depends on.
 
 The examples below also use `tokio = { version = "1", features = ["macros", "rt"] }`
 and `futures = "0.3"`.
@@ -556,7 +553,7 @@ For the `local` streams alone:
 
 ```toml
 [dependencies]
-whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
+whatwg_streams = { version = "0.1.0-alpha.12", default-features = false, features = ["local"] }
 ```
 
 The examples above work with these once their imports name `whatwg_streams::local`. The one under
