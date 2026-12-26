@@ -30,6 +30,10 @@ name = "compile_tests"
 path = "../whatwg_streams/tests/compile_tests.rs"
 
 [[test]]
+name = "eager_calls"
+path = "../whatwg_streams/tests/eager_calls.rs"
+
+[[test]]
 name = "enqueue_when_ready"
 path = "../whatwg_streams/tests/enqueue_when_ready.rs"
 

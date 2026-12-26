@@ -10,12 +10,12 @@ pub use self::{
     writer::{TryEnqueueError, WritableStreamDefaultWriter},
 };
 
-use self::controller::{ControllerMsg, Requests};
+use self::controller::Requests;
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
 use parking_lot::Mutex;
@@ -59,7 +59,9 @@ struct Shared<T> {
 }
 
 struct Status {
+    /// As the task has it. [`error`](Self::error) also knows of a failure on its way to the task.
     state: StreamState,
+    requests: Requests,
     /// `close()` has been accepted, so no more writes are.
     closing: bool,
     /// `sink.abort()` is running. New calls get the stream's error at once, as in the spec's
@@ -73,6 +75,14 @@ struct Status {
 }
 
 impl Status {
+    /// What the stream has failed with, or is about to.
+    fn error(&self) -> Option<StreamError> {
+        match &self.state {
+            StreamState::Writable => self.requests.failure(),
+            state => state.error().cloned(),
+        }
+    }
+
     /// The error that every new call gets, once the stream takes none of any kind.
     fn final_error(&self) -> Option<StreamError> {
         match &self.state {
@@ -89,8 +99,7 @@ impl Status {
         match &self.state {
             StreamState::Closed => Some(StreamError::Closed),
             _ if self.closing => Some(StreamError::Closing),
-            StreamState::Erroring(error) | StreamState::Errored(error) => Some(error.clone()),
-            StreamState::Writable => None,
+            _ => self.error(),
         }
     }
 }
@@ -102,6 +111,7 @@ impl<T> Shared<T> {
             strategy,
             status: Mutex::new(Status {
                 state: StreamState::Writable,
+                requests: requests.clone(),
                 closing: false,
                 aborting_sink: false,
                 unwritten: 0,
@@ -140,10 +150,10 @@ impl<T> Shared<T> {
 
     fn readiness(&self) -> Poll<StreamResult<()>> {
         let status = self.status.lock();
-        match &status.state {
-            StreamState::Erroring(error) | StreamState::Errored(error) => {
-                Poll::Ready(Err(error.clone()))
-            }
+        if let Some(error) = status.error() {
+            return Poll::Ready(Err(error));
+        }
+        match status.state {
             StreamState::Writable
                 if !status.closing && status.queued_size >= self.high_water_mark as u128 =>
             {
@@ -158,6 +168,7 @@ impl<T> Shared<T> {
         match status.state {
             StreamState::Erroring(_) | StreamState::Errored(_) => None,
             StreamState::Closed => Some(0),
+            StreamState::Writable if self.requests.is_failing() => None,
             StreamState::Writable => {
                 Some(remaining_capacity(self.high_water_mark, status.queued_size))
             }
@@ -243,16 +254,19 @@ impl<T> Shared<T> {
     }
 
     /// Fails the stream while the sink may still be running. The first error to get here is the
-    /// one that every waiting call, and every later one, reports. Returns whether this was it.
-    fn start_erroring(&self, error: StreamError) -> bool {
+    /// one that every waiting call, and every later one, reports. Returns the error that a stream which
+    /// had none now has.
+    fn start_erroring(&self, error: StreamError) -> Option<StreamError> {
         let mut status = self.status.lock();
         if !matches!(status.state, StreamState::Writable) {
-            return false;
+            return None;
         }
-        status.state = StreamState::Erroring(error);
+        // Another failure can be on its way here, and callers have been told of it.
+        let error = status.error().unwrap_or(error);
+        status.state = StreamState::Erroring(error.clone());
         drop(status);
         self.ready_wakers.wake_all();
-        true
+        Some(error)
     }
 
     fn start_aborting_sink(&self) {
@@ -268,6 +282,7 @@ impl<T> Shared<T> {
         status.queued_size = 0;
         drop(status);
         drop(replaced);
+        self.requests.stream_ended();
         self.ready_wakers.wake_all();
         self.closed_wakers.wake_all();
     }
@@ -306,7 +321,7 @@ struct PendingClose {
 }
 
 /// What the handles ask of the stream task. An abort travels with the controller's errors, as
-/// a [`ControllerMsg`], so that whichever came first wins.
+/// a [`ControllerMsg`](controller::ControllerMsg), so that whichever came first wins.
 enum StreamCommand<T> {
     /// Carries a chunk that [`Shared::accept`] has already counted.
     Write(PendingWrite<T>),
@@ -343,12 +358,26 @@ pub(crate) struct WritableHandle<T> {
 }
 
 impl<T> WritableHandle<T> {
-    async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.start_abort(reason)?.await
+    fn abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let aborted = self.start_abort(reason);
+        async move { aborted?.await }
     }
 
-    async fn close(&self) -> StreamResult<()> {
-        self.start_close()?.await
+    fn close(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let closed = self.start_close();
+        async move { closed?.await }
+    }
+
+    fn flush(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let (completion, result) = oneshot::channel();
+        let requested = self.send_command(StreamCommand::Flush { completion });
+        async move {
+            requested?;
+            settled(result).await
+        }
     }
 
     /// Requests the abort before it returns. The future waits for the outcome, and does not count as
@@ -472,10 +501,10 @@ impl<T> WritableHandle<T> {
         poll_fn(move |cx| {
             poll_registered(&waiter, cx, || {
                 let status = shared.status.lock();
-                match &status.state {
-                    StreamState::Erroring(error) | StreamState::Errored(error) => {
-                        Poll::Ready(Err(error.clone()))
-                    }
+                if let Some(error) = status.error() {
+                    return Poll::Ready(Err(error));
+                }
+                match status.state {
                     StreamState::Writable if !status.closing => Poll::Pending,
                     _ => Poll::Ready(Ok(())),
                 }
@@ -502,7 +531,7 @@ pub(crate) struct WritableObserver<T> {
 impl<T> WritableObserver<T> {
     /// The error that ended the stream, even if the sink is still running.
     pub(crate) fn failure(&self) -> Option<StreamError> {
-        self.shared.state().error().cloned()
+        self.shared.status.lock().error()
     }
 
     /// Tells the sink of an abort, for a stream that has failed already. The outcome is of no interest,
@@ -566,28 +595,29 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
     /// `WritableSink::abort` is not called. A sink call that may take long can watch
     /// [`WritableStreamDefaultController::signal`] to give up early, `close` included.
-    pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.handle.abort(reason).await
+    ///
+    /// The call itself makes the abort: a write after it is refused with the same error. Dropping the
+    /// future does not take it back.
+    pub fn abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.handle.abort(reason)
     }
 
-    /// Closes the stream once every accepted chunk is written. See
-    /// [`WritableStreamDefaultWriter::close`].
-    pub async fn close(&self) -> StreamResult<()> {
-        self.handle.close().await
+    /// Closes the stream once every accepted chunk is written. The close is requested by the call
+    /// itself. See [`WritableStreamDefaultWriter::close`].
+    pub fn close(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.handle.close()
     }
 
-    /// Waits until every chunk accepted so far has been written by the sink. See
+    /// Waits until every chunk accepted before the call has been written by the sink. See
     /// [`WritableStreamDefaultWriter::flush`].
     ///
     /// `stream.flush()` calls this method rather than the ones of `futures::SinkExt` and
     /// `futures::AsyncWriteExt`, which would be ambiguous where both traits are in scope.
-    pub async fn flush(&self) -> StreamResult<()> {
-        let (completion, result) = oneshot::channel();
-        self.handle
-            .send_command(StreamCommand::Flush { completion })?;
-        result
-            .await
-            .unwrap_or_else(|_| Err(StreamError::TaskDropped))
+    pub fn flush(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.handle.flush()
     }
 
     /// Turns the stream into its writer. [`release_lock`](WritableStreamDefaultWriter::release_lock)
@@ -646,12 +676,8 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
         strategy: BoxedStrategy<T>,
     ) -> (Self, impl Future<Output = ()>) {
         let (command_tx, command_rx) = unbounded();
-        let (ctrl_tx, ctrl_rx): (
-            UnboundedSender<ControllerMsg>,
-            UnboundedReceiver<ControllerMsg>,
-        ) = unbounded();
         let requests = Requests::default();
-        let controller = WritableStreamDefaultController::new(ctrl_tx, requests.clone());
+        let controller = WritableStreamDefaultController::new(requests.clone());
         let shared = SharedPtr::new(Shared::new(strategy, requests));
 
         let fut = stream_task(StreamTask::new(
@@ -659,7 +685,6 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
             SharedPtr::clone(&shared),
             controller.clone(),
             command_rx,
-            ctrl_rx,
         ));
 
         let ready_waiter = shared.ready_wakers.slot();

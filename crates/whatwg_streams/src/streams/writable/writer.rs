@@ -47,7 +47,8 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     ///
     /// This method sends the chunk to the stream's internal queue immediately and returns
     /// a future that resolves when the write has been fully processed by the sink.
-    /// Awaiting this method ensures the write completes before proceeding.
+    /// Awaiting this method ensures the write completes before proceeding. Dropping the future does not
+    /// take the chunk back.
     ///
     /// # Important
     ///
@@ -212,12 +213,29 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// If the stream fails or is aborted first, this rejects when the sink has finished the call
     /// in progress and, after an abort, [`WritableSink::abort`](super::WritableSink::abort). It
     /// rejects at once if that `abort` is already running.
-    pub async fn close(&self) -> StreamResult<()> {
-        self.stream.handle.close().await
+    ///
+    /// The close is requested by the call itself, as a [`write()`](Self::write) is. Writes made after
+    /// the call are refused, and dropping the future does not take the close back:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// # use whatwg_streams::{StreamError, WritableStreamDefaultWriter};
+    /// fn finish(writer: &WritableStreamDefaultWriter<u32>) {
+    ///     drop(writer.close());
+    ///     assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
+    /// }
+    /// ```
+    ///
+    /// `tokio::select!` makes the call of a branch whose `if` is false too, and only then leaves its future
+    /// alone. `_ = writer.close(), if done` therefore closes the stream whatever `done` is.
+    /// `async { writer.close().await }` in its place makes the call when it is first polled.
+    pub fn close(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.close()
     }
 
-    /// Wait until every chunk currently enqueued (and any chunk in-flight) has been
-    /// processed by the underlying sink.
+    /// Wait until every chunk enqueued before the call (and any chunk in-flight) has been
+    /// processed by the underlying sink. Chunks enqueued after the call are not waited for, even if
+    /// the future has not been polled yet.
     ///
     /// Unlike [`close()`], this does not tear the stream down — the writer remains
     /// usable after `flush` returns. Use this when a long-lived producer needs a
@@ -237,15 +255,19 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// [`close()`]: Self::close
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
-    pub async fn flush(&self) -> StreamResult<()> {
-        self.stream.flush().await
+    pub fn flush(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.flush()
     }
 
-    /// Abort the stream asynchronously with an optional reason.
+    /// Abort the stream with an optional reason. The stream takes no more chunks from the call on, and
+    /// dropping the future does not take the abort back.
     ///
     /// See [`WritableStream::abort`] for what this does to work in progress.
-    pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.stream.handle.abort(reason).await
+    pub fn abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.abort(reason)
     }
 
     /// How much more the stream can take before its queue is full, or a negative value if it holds

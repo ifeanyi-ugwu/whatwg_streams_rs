@@ -607,8 +607,9 @@ mod fairness {
             assert!(abort.as_mut().now_or_never().is_none());
 
             poll_once(&mut task);
+            let controller = sink.controller.lock().unwrap().clone().unwrap();
             assert!(
-                writer.desired_size().is_some(),
+                !controller.signal().aborted(),
                 "one poll went through {BACKLOG} writes"
             );
 

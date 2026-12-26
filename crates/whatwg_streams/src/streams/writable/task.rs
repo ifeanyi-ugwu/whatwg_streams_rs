@@ -54,11 +54,14 @@ struct TaskEnd<T>(SharedPtr<Shared<T>>);
 
 impl<T> Drop for TaskEnd<T> {
     fn drop(&mut self) {
-        let error = match self.0.state() {
-            StreamState::Writable => StreamError::TaskDropped,
-            StreamState::Erroring(error) => error,
+        // Dropped last, so that whoever waits for an abort finds the stream in its final state.
+        let _unhandled = self.0.requests.task_ended();
+        let status = self.0.status.lock();
+        let error = match &status.state {
             StreamState::Closed | StreamState::Errored(_) => return,
+            _ => status.error().unwrap_or(StreamError::TaskDropped),
         };
+        drop(status);
         self.0.finish(StreamState::Errored(error));
     }
 }
@@ -70,10 +73,9 @@ pub(super) struct StreamTask<T, Sink> {
     shared: SharedPtr<Shared<T>>,
     controller: WritableStreamDefaultController,
     command_rx: UnboundedReceiver<StreamCommand<T>>,
-    ctrl_rx: UnboundedReceiver<ControllerMsg>,
     /// Commands taken from `command_rx`.
     commands_received: u64,
-    /// Taken from `ctrl_rx`, and waiting for the commands sent before it.
+    /// Taken from the requests, and waiting for the commands sent before it.
     next_failure: Option<ControllerMsg>,
     failures_handled: u64,
     /// How many more commands and failures this poll may handle.
@@ -109,7 +111,6 @@ where
         shared: SharedPtr<Shared<T>>,
         controller: WritableStreamDefaultController,
         command_rx: UnboundedReceiver<StreamCommand<T>>,
-        ctrl_rx: UnboundedReceiver<ControllerMsg>,
     ) -> Self {
         let mut start_controller = controller.clone();
         let start = InFlight {
@@ -124,7 +125,6 @@ where
             shared,
             controller,
             command_rx,
-            ctrl_rx,
             commands_received: 0,
             next_failure: None,
             failures_handled: 0,
@@ -147,12 +147,14 @@ where
             cx.waker().wake_by_ref();
         }
 
-        // A failure that is still waiting came before any call that would start now.
-        if self.in_flight.is_none() && self.next_failure.is_none() {
+        // A failure that is still waiting came before any call that would start now. The task is woken
+        // for it.
+        let has_failure = self.has_failure();
+        if self.in_flight.is_none() && !has_failure {
             self.in_flight = self.next_operation();
         }
         let Some(in_flight) = &mut self.in_flight else {
-            return if self.abandoned && !has_more {
+            return if self.abandoned && !has_more && !has_failure {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -165,8 +167,16 @@ where
         self.sink = sink;
 
         // Errors the sink raised through its controller during this call came before the
-        // call's own result, so they are taken first.
-        self.handle_failures_so_far(cx);
+        // call's own result, so they are taken first. So is one that comes from elsewhere before the
+        // stream fails with that result.
+        loop {
+            self.handle_failures_so_far(cx);
+            let Err(error) = &result else { break };
+            let requests = &self.shared.requests;
+            if requests.sink_failed(error, self.failures_handled) {
+                break;
+            }
+        }
         if let Some(finished) = self.in_flight.take() {
             self.finish(finished.operation, result);
         }
@@ -249,7 +259,7 @@ where
     }
 
     fn start_erroring(&mut self, error: StreamError) {
-        if self.shared.start_erroring(error.clone()) {
+        if let Some(error) = self.shared.start_erroring(error) {
             let flushes = self.flushes.drain(..).map(|(completion, _)| completion);
             settle(flushes, Err(error));
         }
@@ -343,12 +353,13 @@ where
         }
     }
 
+    fn has_failure(&self) -> bool {
+        self.failures_handled < self.shared.requests.failures()
+    }
+
     fn receive_failure(&mut self, cx: &mut Context<'_>) {
-        if self.next_failure.is_none()
-            // The controller this task holds keeps the channel open, so it never yields `None`.
-            && let Poll::Ready(failure) = self.ctrl_rx.poll_next_unpin(cx)
-        {
-            self.next_failure = failure;
+        if self.next_failure.is_none() {
+            self.next_failure = self.shared.requests.next_failure(cx);
         }
     }
 
@@ -525,12 +536,11 @@ mod tests {
 
     fn stuck_task() -> StreamTask<u32, StuckSink> {
         let (_, command_rx) = unbounded();
-        let (ctrl_tx, ctrl_rx) = unbounded();
         let requests = Requests::default();
-        let controller = WritableStreamDefaultController::new(ctrl_tx, requests.clone());
+        let controller = WritableStreamDefaultController::new(requests.clone());
         let strategy = Box::new(CountQueuingStrategy::new(1));
         let shared = SharedPtr::new(Shared::new(strategy, requests));
-        StreamTask::new(StuckSink, shared, controller, command_rx, ctrl_rx)
+        StreamTask::new(StuckSink, shared, controller, command_rx)
     }
 
     /// Makes one call that is still waited for among many that are not, and returns its result.
