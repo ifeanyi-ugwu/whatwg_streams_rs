@@ -84,46 +84,47 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
         async move { accepted?.await }
     }
 
-    /// Waits for the stream to be ready (i.e., no backpressure) before performing a write.
+    /// Waits until the queue has room, then enqueues the chunk as [`enqueue()`](Self::enqueue) does,
+    /// without waiting for the sink to write it.
     ///
-    /// This method asynchronously waits until the stream signals it can accept more data,
-    /// via the `ready()` future, before enqueuing the write operation. This helps avoid
-    /// excessive queue buildup and memory usage, resulting in better throughput when
-    /// producing data at a high rate.
-    ///
-    /// **Note:** This method is *not* part of the WHATWG Streams specification, but is
-    /// provided as a convenient helper to implement efficient backpressure-aware writing.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Write data only when the stream is ready to accept it
-    /// writer.enqueue_when_ready(chunk).await?;
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// # use whatwg_streams::{StreamResult, WritableStreamDefaultWriter};
+    /// async fn send_all(writer: &WritableStreamDefaultWriter<u32>) -> StreamResult<()> {
+    ///     for chunk in 0..1000 {
+    ///         writer.enqueue_when_ready(chunk).await?;
+    ///     }
+    ///     writer.close().await
+    /// }
     /// ```
     ///
-    /// # Behavior
+    /// Any room will do, as with [`ready()`](Self::ready): a chunk larger than what is left, or than the
+    /// whole high-water mark, is still taken. With a mark of 0 there is never room, and the call waits
+    /// until the stream ends.
     ///
-    /// - Awaits the stream becoming ready (no backpressure).
-    /// - Then enqueues the write but doesn't await its completion (like `write()`).
+    /// The future holds the chunk until it finds room. Dropping it before then, in a timeout for
+    /// instance, drops the chunk, and nothing is written.
     ///
-    /// This approach balances throughput and memory by respecting the stream’s backpressure
-    /// signals before each write.
+    /// # Several producers
     ///
-    /// # Caveats
+    /// The room is taken in the same step as it is found, so producers that share the writer keep to the
+    /// mark between them, on one thread or on several. The queue passes it by less than the size of one
+    /// chunk, and never if every chunk has a size of 1. [`try_enqueue()`](Self::try_enqueue) keeps to it as
+    /// well. [`write()`](Self::write) and `enqueue()` do not, even after `ready()`: another producer can
+    /// take the room between the two calls.
     ///
-    /// Users who want maximum throughput without waiting should call `write()` directly,
-    /// and optionally use `ready()` separately to monitor backpressure.
+    /// Producers that wait at the same time are served in no particular order, and one can get many more
+    /// turns than another.
     ///
-    /// This helper simplifies the common pattern of waiting on `ready()` before writing,
-    /// but callers should choose based on desired flow control characteristics.
+    /// # Errors
     ///
-    /// Callers on several threads can all find room before any of them has enqueued. The queue then
-    /// passes its high-water mark by up to one chunk for each of them.
-    /// [`try_enqueue()`](Self::try_enqueue) never passes it.
+    /// Fails as `enqueue()` does if the stream is closing, closed or errored, or its task was dropped,
+    /// also when that happens during the wait.
+    ///
+    /// **Not part of the WHATWG Streams specification**, where a producer awaits `ready` and then calls
+    /// `write()`.
     pub async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
-        self.ready().await?;
-
-        self.enqueue(chunk)
+        self.stream.handle.enqueue_when_ready(chunk).await
     }
 
     /// Immediately enqueue a chunk for writing without waiting for completion.
@@ -174,8 +175,8 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// hands it back otherwise. For code that cannot wait, such as a callback, and that would rather
     /// drop or keep a chunk than let the queue grow.
     ///
-    /// The room is taken in the same step as it is checked. Several producers that share the
-    /// writer never exceed the high-water mark between them, as long as all of them use this method.
+    /// The room is taken in the same step as it is checked, so this never takes the queue past its
+    /// high-water mark, however many producers share the writer.
     ///
     /// ```
     /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
@@ -192,9 +193,13 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// ```
     ///
     /// A chunk larger than the high-water mark never fits, however empty the queue is. With a mark of 0
-    /// that is every chunk that has a size. [`ready()`](Self::ready) waits for some room, which may
-    /// be less than a chunk needs. To wait until a chunk is taken, use
+    /// that is every chunk that has a size. To wait until a chunk is taken, use
     /// [`enqueue_when_ready()`](Self::enqueue_when_ready).
+    ///
+    /// Do not retry in a loop with [`ready()`](Self::ready) unless every chunk has a size of 1. `ready()`
+    /// resolves at once when there is any room, even if that is less than the chunk needs. The loop then
+    /// never waits, and on a current-thread runtime it keeps the stream's task from making room, so it
+    /// hangs.
     ///
     /// **Not part of the WHATWG Streams specification**, where one thread can check `desiredSize` and
     /// then write without another write coming between.

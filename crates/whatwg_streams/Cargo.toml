@@ -52,6 +52,10 @@ name = "compile_tests"
 required-features = ["send"]
 
 [[test]]
+name = "enqueue_when_ready"
+required-features = ["send"]
+
+[[test]]
 name = "error_macro"
 required-features = ["send"]
 
