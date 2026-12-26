@@ -71,6 +71,9 @@ builder. A byte tee has `high_water_mark`, `branch1_high_water_mark` and `branch
 `TypeError` for both, and checks the argument before the state of the stream, as here.
 `read(&mut [])` keeps returning `Ok(0)`, which is what `std::io::Read` does.
 
+**`read_owned()` returns the buffer cut to the bytes it read.** It is empty at the end of the stream. A count
+beside a buffer of its first length let `buffer.freeze()` pass on the zeros after the bytes.
+
 **`FromByteSlice` says which chunks `AsyncWrite` can make.** It is implemented for `Bytes`, `BytesMut`,
 `Vec<u8>`, `Box<[u8]>`, `Arc<[u8]>` and `Rc<[u8]>`. Other crates implement it for their own chunks.
 
@@ -166,6 +169,8 @@ Costs:
 | `ReadableStream::builder_bytes(source).strategy(ByteLengthQueuingStrategy::new(4096))` | `ReadableStream::builder_bytes(source).high_water_mark(4096)` |
 | `byte_stream.tee().branch1_strategy(CountQueuingStrategy::new(4096))` | `byte_stream.tee().branch1_high_water_mark(4096)` |
 | `reader.read_owned(BytesMut::with_capacity(4096)).await?` | `reader.read_owned(BytesMut::zeroed(4096)).await?` |
+| `let (buffer, n) = reader.read_owned(buffer).await?;` | `let buffer = reader.read_owned(buffer).await?;` and `buffer.len()` |
+| `reader.read_owned(buffer)` with the buffer of the read before | `buffer.resize(4096, 0);` first |
 | `controller.enqueue(bytes)?;` with bytes that may be empty at the end | `if bytes.is_empty() { controller.close()?; } else { controller.enqueue(bytes)?; }` |
 | `impl From<&[u8]> for Frame`, for `AsyncWrite` | `impl FromByteSlice for Frame` |
 
@@ -184,7 +189,7 @@ A source that has nothing to pass on for now, and is not at its end, waits for t
 - `a_sink_passes_its_signal_to_a_pipe` and `with_abort_returns_the_reason_or_the_result`
 - `byte_hwm_is_bytes`, `a_byte_tee_takes_a_mark_for_each_branch` and
   `a_byte_tee_gives_each_branch_its_own_mark`
-- `empty_enqueue_is_an_error` and `empty_read_owned_is_an_error`
+- `empty_enqueue_is_an_error`, `empty_read_owned_is_an_error` and `read_owned_returns_only_the_bytes_read`
 - `bytes_stream_is_async_write` and `a_stream_flushes_with_both_extension_traits_in_scope`
 - `error_and_terminate_return_nothing` and `a_builder_dropped_unused_is_a_warning`
 

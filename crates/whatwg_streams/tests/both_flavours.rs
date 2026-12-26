@@ -2,17 +2,26 @@
 
 mod support;
 
-use std::{error::Error, fmt, io, rc::Rc};
+use std::{
+    error::Error,
+    fmt, io,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 use support::{run, timeout};
 use tokio::task::spawn_local;
 use whatwg_streams::{
-    AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteStream, Bytes, FromByteSlice,
-    IdentityTransformer, OtherError, PipeBuilder, QueuingStrategy, ReadableByteStreamController,
-    ReadableStream, ReadableStreamBYOBReader, ReadableStreamBuilder,
-    ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError, StreamPipeOptions,
-    TeeBuilder, TransformStream, TransformStreamBuilder, TransformStreamDefaultController,
-    WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-    WritableStreamDefaultWriter, impl_stream_error_from, local,
+    AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteLengthQueuingStrategy,
+    ByteStream, Bytes, BytesMut, CountQueuingStrategy, FromByteSlice, IdentityTransformer,
+    OtherError, PipeBuilder, QueuingStrategy, ReadableByteStreamController, ReadableStream,
+    ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
+    ReadableStreamDefaultReader, StreamError, StreamPipeOptions, TeeBuilder, TransformStream,
+    TransformStreamBuilder, TransformStreamDefaultController, WritableSink, WritableStream,
+    WritableStreamBuilder, WritableStreamDefaultController, WritableStreamDefaultWriter,
+    impl_stream_error_from, local,
 };
 
 #[derive(Debug, PartialEq)]
@@ -89,6 +98,8 @@ fn a_state_converts_to_the_state_of_the_same_name() {
         (StreamError::Errored, Local::Errored),
         (StreamError::Terminated, Local::Terminated),
         (StreamError::WritableDropped, Local::WritableDropped),
+        (StreamError::ReaderReleased, Local::ReaderReleased),
+        (StreamError::WriterReleased, Local::WriterReleased),
         (
             StreamError::InvalidArgument("empty"),
             Local::InvalidArgument("empty"),
@@ -210,23 +221,120 @@ fn one_strategy_and_one_chunk_type_serve_both() {
 }
 
 #[test]
+fn byte_length_measures_every_chunk_that_is_bytes() {
+    fn size<T: AsRef<[u8]>>(chunk: T) -> usize {
+        ByteLengthQueuingStrategy::new(8).size(&chunk)
+    }
+
+    run(|| async {
+        let shared = ReadableStream::from_vec(vec![BytesMut::from("abc")])
+            .strategy(ByteLengthQueuingStrategy::new(8))
+            .spawn(tokio::spawn);
+        let local = local::ReadableStream::from_vec(vec![Rc::<[u8]>::from(*b"abc")])
+            .strategy(ByteLengthQueuingStrategy::new(8))
+            .spawn(spawn_local);
+        assert_eq!(
+            timeout(shared.get_reader().read()).await.unwrap().unwrap(),
+            "abc"
+        );
+        let chunk = timeout(local.get_reader().read()).await.unwrap();
+        assert_eq!(chunk.as_deref(), Some(&b"abc"[..]));
+    });
+
+    assert_eq!(size("\u{e9}t\u{e9}"), 5);
+    assert_eq!(size(Box::<[u8]>::from([0; 3])), 3);
+    assert_eq!(size([0; 4]), 4);
+}
+
+#[test]
+fn a_strategy_is_chosen_at_run_time() {
+    type Boxed = Box<dyn QueuingStrategy<Frame> + Send + Sync>;
+    fn choose(pairs: bool) -> Boxed {
+        if pairs {
+            Box::new(Pairs)
+        } else {
+            Box::new(CountQueuingStrategy::new(3))
+        }
+    }
+
+    run(|| async {
+        for (pairs, left) in [(true, 1), (false, 2)] {
+            let shared = WritableStream::builder(Stuck)
+                .strategy(choose(pairs))
+                .spawn(tokio::spawn);
+            let local = local::WritableStream::builder(Stuck)
+                .strategy(choose(pairs) as Box<dyn QueuingStrategy<Frame>>)
+                .spawn(spawn_local);
+            let (shared, local) = (shared.get_writer(), local.get_writer());
+
+            shared.enqueue(Frame("abcdef".into())).unwrap();
+            local.enqueue(Frame("abcdef".into())).unwrap();
+
+            assert_eq!(shared.desired_size(), Some(left), "pairs: {pairs}");
+            assert_eq!(local.desired_size(), Some(left), "pairs: {pairs}");
+        }
+    });
+}
+
+/// Counts the chunks it has measured.
+struct Measured(AtomicUsize);
+
+impl<T> QueuingStrategy<T> for Measured {
+    fn size(&self, _chunk: &T) -> usize {
+        self.0.fetch_add(1, Relaxed);
+        1
+    }
+
+    fn high_water_mark(&self) -> usize {
+        4
+    }
+}
+
+#[test]
+fn two_branches_share_one_strategy() {
+    run(|| async {
+        let measured = Arc::new(Measured(AtomicUsize::new(0)));
+        let (one, two) = ReadableStream::from_vec(vec![1])
+            .spawn(tokio::spawn)
+            .tee()
+            .strategy(measured.clone())
+            .spawn(tokio::spawn);
+        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(measured.0.load(Relaxed), 2);
+
+        let measured = Rc::new(Measured(AtomicUsize::new(0)));
+        let (one, two) = local::ReadableStream::from_vec(vec![1])
+            .spawn(spawn_local)
+            .tee()
+            .strategy(measured.clone())
+            .spawn(spawn_local);
+        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
+        assert_eq!(measured.0.load(Relaxed), 2);
+    });
+}
+
+#[test]
 fn one_backpressure_mode_and_one_stream_kind_serve_both() {
     fn kinds<K: whatwg_streams::StreamTypeMarker + local::StreamTypeMarker>() {}
     kinds::<ByteStream>();
     kinds::<whatwg_streams::DefaultStream>();
 
     let mode = BackpressureMode::SlowestConsumer;
-    run(|| async move {
+    run(move || async move {
         let shared = ReadableStream::from_vec(vec![1])
             .spawn(tokio::spawn)
             .tee()
-            .backpressure_mode(mode.clone())
+            .backpressure_mode(mode)
             .spawn(tokio::spawn);
         let local = local::ReadableStream::from_vec(vec![1])
             .spawn(spawn_local)
             .tee()
             .backpressure_mode(mode)
             .spawn(spawn_local);
+        assert_eq!(mode, BackpressureMode::SlowestConsumer);
+        assert_ne!(mode, BackpressureMode::Aggregate);
 
         let (one, two) = (shared.0.get_reader(), shared.1.get_reader());
         let reads = futures::future::join(one.read(), two.read());

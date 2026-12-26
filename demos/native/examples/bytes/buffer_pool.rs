@@ -48,8 +48,8 @@ impl BufferPool {
     }
 
     /// Return a buffer for reuse (dropped if the pool is already full). `read_owned`
-    /// fills `[..n]` and hands the whole buffer back, so it is reset to full length
-    /// for the next read.
+    /// cuts the buffer to the bytes it read, so it gets its full length back for the
+    /// next read.
     pub fn release(&self, mut buf: BytesMut) {
         let mut free = self.free.lock().unwrap();
         if free.len() < self.capacity {
@@ -110,13 +110,13 @@ async fn main() {
     loop {
         println!("buffers available for reuse: {}", pool.available()); // 0 first, 1+ once reused
         let buf = pool.acquire();
-        let (buf, n) = reader.read_owned(buf).await.expect("read should not error");
-        if n == 0 {
+        let buf = reader.read_owned(buf).await.expect("read should not error");
+        if buf.is_empty() {
             pool.release(buf);
             break;
         }
-        total += n;
-        // Process &buf[..n] here — it is done before the next read, so the buffer
+        total += buf.len();
+        // Process `buf` here — it is done before the next read, so the buffer
         // goes straight back to the pool.
         pool.release(buf);
     }

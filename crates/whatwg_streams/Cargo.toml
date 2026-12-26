@@ -48,7 +48,15 @@ required-features = ["send"]
 # The tests import from the root of the crate, which has streams only with `send`.
 # `crates/local_tests` runs the same files on the types of `whatwg_streams::local`.
 [[test]]
+name = "calls_across_threads"
+required-features = ["send"]
+
+[[test]]
 name = "compile_tests"
+required-features = ["send"]
+
+[[test]]
+name = "eager_calls"
 required-features = ["send"]
 
 [[test]]

@@ -23,22 +23,25 @@ A byte stream has one shared state behind one lock, and one task that owns the s
 ```
 
 Reads, a reader's `cancel()` and controller calls act on the state directly, in the order they are
-made. The task only calls the source's `start()`, `pull()` and `cancel()`, so a pull that takes a long time does not hold up a read whose
+made. A read is made by the call to `read()`, not by the first poll of its future. The task only calls the source's `start()`, `pull()` and `cancel()`, so a pull that takes a long time does not hold up a read whose
 bytes are already there. It also does not matter whether the source enqueues inside `pull()`
 or from another task through a captured controller.
 
 ## One line for every kind of read
 
-A default `read()`, a BYOB `read(&mut [u8])`, a `read_owned` and an `AsyncRead` poll all
-do the same thing:
+A default `read()`, a BYOB `read(&mut [u8])`, a `read_owned` and a new `AsyncRead` poll all do the same
+thing, before they return a future or poll one:
 
-1. If bytes are queued and nobody is ahead, take them and return.
-2. If the stream has closed or errored, return that.
-3. Otherwise join the line and wait.
+1. If bytes are queued and nobody is ahead, take them.
+2. If the stream has closed or errored, take that as the result.
+3. Otherwise join the line.
 
-After 128 reads in a row that found bytes at once, the next one goes through the line as well. Its bytes
-are set aside for it straight away, and it is woken to pick them up. A loop of reads therefore lets the
-other tasks of its thread run, even while another thread enqueues as fast as the loop reads.
+The first poll of the future returns the result if there is one by then. After 128 reads in a row that had
+their bytes that soon, the next one has to be polled twice, and wakes itself for the second. A loop of reads therefore
+lets the other tasks of its thread run, even while another thread enqueues as fast as the loop reads.
+
+A read into a `&mut [u8]` keeps the chunks that it has taken, and copies them into the buffer when it is
+polled. Until then they can go back.
 
 `enqueue` puts its chunk in the queue and serves the line from the front, under the same
 lock. The bytes of a read that was waiting move to `delivered`, and the read picks them up
@@ -54,7 +57,7 @@ The kinds differ in how much they take:
 
 ## Dropping a read loses nothing
 
-A dropped read leaves the line. If bytes had already been set aside for it, they go back into
+A dropped read leaves the line. If it had taken bytes, or some had been set aside for it, they go back into
 the queue, or straight to the next read in line. This is one step under the lock, so a read that
 starts afterwards cannot see later bytes first.
 
@@ -65,6 +68,10 @@ that come back from the first can arrive after bytes the second already has.
 
 `cancel()` and `error()` discard the queue, and bytes that come back after either are
 discarded with it.
+
+Releasing or dropping the reader takes every read that still waits out of the line, and each fails with
+`ReaderReleased`. A read whose bytes had come keeps them. A read does not count as a handle, so the
+source goes with the reader.
 
 ## A buffer lent to the source
 

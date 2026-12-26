@@ -154,7 +154,7 @@ fn aggregate_serves_a_waiting_read_when_the_other_branch_takes_a_chunk() {
         for high_water_mark in [1, 2, 3] {
             let limit = 2 * high_water_mark as u32;
             let mode = BackpressureMode::Aggregate;
-            let tee = tee_numbers(mode.clone(), high_water_mark, 100);
+            let tee = tee_numbers(mode, high_water_mark, 100);
             check_that_room_in_one_branch_serves_the_other(tee, limit).await;
             let tee = tee_bytes(mode, high_water_mark, 100);
             check_that_room_in_one_branch_serves_the_other(tee, limit).await;
@@ -167,7 +167,7 @@ fn aggregate_serves_a_waiting_read_when_the_other_branch_takes_a_chunk() {
 fn aggregate_without_queues_needs_only_the_unread_chunk_taken() {
     run(|| async {
         let mode = BackpressureMode::Aggregate;
-        check_that_room_in_one_branch_serves_the_other(tee_numbers(mode.clone(), 0, 100), 1).await;
+        check_that_room_in_one_branch_serves_the_other(tee_numbers(mode, 0, 100), 1).await;
         check_that_room_in_one_branch_serves_the_other(tee_bytes(mode, 0, 100), 1).await;
     });
 }
@@ -189,7 +189,7 @@ where
 fn aggregate_adds_up_unlimited_high_water_marks() {
     run(|| async {
         let mode = BackpressureMode::Aggregate;
-        check_that_every_chunk_arrives(tee_numbers(mode.clone(), usize::MAX, 3), 3).await;
+        check_that_every_chunk_arrives(tee_numbers(mode, usize::MAX, 3), 3).await;
         check_that_every_chunk_arrives(tee_bytes(mode, usize::MAX, 3), 3).await;
     });
 }
@@ -219,7 +219,7 @@ fn slowest_consumer_ends_a_branch_that_has_every_chunk() {
         for high_water_mark in [1, 3] {
             let last = high_water_mark as u32;
             let mode = BackpressureMode::SlowestConsumer;
-            let tee = tee_numbers(mode.clone(), high_water_mark, last);
+            let tee = tee_numbers(mode, high_water_mark, last);
             check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
             let tee = tee_bytes(mode, high_water_mark, last);
             check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
@@ -234,7 +234,7 @@ fn aggregate_ends_a_branch_that_has_every_chunk() {
         for high_water_mark in [0, 1, 3] {
             let last = (2 * high_water_mark as u32).max(1);
             let mode = BackpressureMode::Aggregate;
-            let tee = tee_numbers(mode.clone(), high_water_mark, last);
+            let tee = tee_numbers(mode, high_water_mark, last);
             check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
             let tee = tee_bytes(mode, high_water_mark, last);
             check_that_a_full_branch_does_not_withhold_the_end(tee, last).await;
@@ -312,7 +312,7 @@ fn ready_on_a_branch_without_a_queue_is_demand_in_every_mode() {
             (BackpressureMode::Aggregate, false),
             (BackpressureMode::SlowestConsumer, true),
         ] {
-            let tee = tee_numbers(mode.clone(), 0, 100);
+            let tee = tee_numbers(mode, 0, 100);
             check_that_ready_fetches_one_chunk(tee, needs_both).await;
             check_that_ready_fetches_one_chunk(tee_bytes(mode, 0, 100), needs_both).await;
         }
@@ -348,7 +348,7 @@ where
 fn ready_on_an_aggregate_branch_hears_of_room_and_of_the_end() {
     run(|| async {
         let mode = BackpressureMode::Aggregate;
-        check_that_ready_hears_of_room_and_of_the_end(tee_numbers(mode.clone(), 1, 3)).await;
+        check_that_ready_hears_of_room_and_of_the_end(tee_numbers(mode, 1, 3)).await;
         check_that_ready_hears_of_room_and_of_the_end(tee_bytes(mode, 1, 3)).await;
     });
 }

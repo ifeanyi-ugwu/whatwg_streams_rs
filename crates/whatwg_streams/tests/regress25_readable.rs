@@ -727,10 +727,10 @@ mod byte_tee {
                 .tee()
                 .spawn(spawn);
             let reader = branch.get_byob_reader();
-            let (_, len) = timeout(reader.read_owned(BytesMut::zeroed(4)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(4)))
                 .await
                 .unwrap();
-            assert_eq!(len, 2);
+            assert_eq!(buf.len(), 2);
             let lent = lent.lock().unwrap();
             assert!(!lent.is_empty() && !lent.contains(&true));
         });

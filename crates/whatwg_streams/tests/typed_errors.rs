@@ -70,6 +70,12 @@ fn downcast_finds_the_wrapped_error_only() {
     assert_eq!(boxed.downcast_ref(), Some(&BadRecord(2)));
     assert!(boxed.downcast_ref::<Timeout>().is_none());
     assert!(StreamError::Closed.downcast_ref::<BadRecord>().is_none());
+
+    let StreamError::Other(wrapped) = boxed else {
+        panic!("{boxed:?}");
+    };
+    assert_eq!(wrapped.downcast_ref(), Some(&BadRecord(2)));
+    assert!(wrapped.downcast_ref::<Timeout>().is_none());
 }
 
 #[test]
@@ -234,10 +240,10 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
         let reader = stream.get_byob_reader();
         // Takes the chunk that `start()` queued.
         let first = timeout(reader.read_owned(BytesMut::zeroed(4))).await;
-        assert_eq!(first.unwrap().1, 1);
+        assert_eq!(first.unwrap().len(), 1);
         let mut read = Box::pin(reader.read_owned(BytesMut::zeroed(4)));
         assert!(futures::poll!(&mut read).is_pending());
-        let mut controller = source.controller();
+        let controller = source.controller();
 
         for count in [0, 5] {
             let request = controller.byob_request().expect("the read still waits");
@@ -251,8 +257,8 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
         let mut request = controller.byob_request().expect("the read still waits");
         request[..2].copy_from_slice(b"ok");
         request.respond(2).unwrap();
-        let (buf, count) = timeout(read).await.unwrap();
-        assert_eq!(&buf[..count], b"ok");
+        let buf = timeout(read).await.unwrap();
+        assert_eq!(&buf[..], b"ok");
     });
 }
 

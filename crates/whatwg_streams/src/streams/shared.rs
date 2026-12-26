@@ -1,12 +1,15 @@
 use super::error::StreamError;
 use super::platform::SharedPtr;
-use futures::future::{Either, poll_fn, select};
+use futures::future::{Either, FutureExt, poll_fn, select};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Context, Poll, Waker, ready};
 
 /// What a call on a stream, or a hook of a source, sink or transformer, returns.
 pub type StreamResult<T> = Result<T, StreamError>;
@@ -97,6 +100,40 @@ impl WakerSlot {
 impl Drop for WakerSlot {
     fn drop(&mut self) {
         let _removed = self.set.0.lock().by_key.remove(&self.key);
+    }
+}
+
+/// Settles the futures that wait on behalf of a reader or a writer when it goes.
+#[derive(Clone, Default)]
+pub(crate) struct Release(SharedPtr<(OnceLock<StreamResult<()>>, WakerSet)>);
+
+impl Release {
+    /// The waits report this, whatever becomes of the stream. The caller holds the state that it depends
+    /// on still until this returns, and calls [`wake`](Self::wake) afterwards.
+    pub(crate) fn settle(&self, outcome: StreamResult<()>) {
+        let _settled_before = self.0.0.set(outcome);
+    }
+
+    pub(crate) fn wake(&self) {
+        self.0.1.wake_all();
+    }
+
+    /// Resolves with what the release [settled](Self::settle), or else with `wait`.
+    pub(crate) fn or_else<F>(&self, mut wait: F) -> impl Future<Output = StreamResult<()>> + use<F>
+    where
+        F: Future<Output = StreamResult<()>> + Unpin,
+    {
+        let state = self.0.clone();
+        let waiter = state.1.slot();
+        poll_fn(move |cx| {
+            let settled = || state.0.get().cloned();
+            if let Poll::Ready(released) = waiter.poll_until(cx, settled) {
+                return Poll::Ready(released);
+            }
+            let result = ready!(wait.poll_unpin(cx));
+            // What the wait has found can have come after the release, or because of it.
+            Poll::Ready(settled().unwrap_or(result))
+        })
     }
 }
 

@@ -1,12 +1,12 @@
 use super::super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use super::super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
-use super::StreamError;
+use super::{CancelRequest, StreamError};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::VecDeque,
     mem,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -18,6 +18,15 @@ pub(super) enum ControllerMsg<T> {
     Close,
     Error(StreamError),
     ErrorOnceDrained(StreamError),
+    /// From a reader. It travels with the controller calls, since a controller that finds the stream
+    /// cancelled can ask at once how it ended.
+    Cancel(CancelRequest),
+    /// From a read that was dropped with its chunk, or from a pipe that could not write the chunk it read
+    /// last, which does not know its place.
+    Unread {
+        chunk: T,
+        place: Option<u64>,
+    },
     ReportEnd(oneshot::Sender<Option<StreamEnd>>),
     /// From a reader: a `ready()` has started to wait.
     ReadyWaiting,
@@ -41,6 +50,10 @@ struct Inbox<T> {
     /// How many chunks `queued_size` covers. A strategy may give a chunk the size 0, so only this
     /// tells whether anything is queued.
     queued_chunks: usize,
+    /// How many of `messages` bring a chunk back.
+    returning: usize,
+    /// How many messages have ever gone into `messages`.
+    posted: u64,
     /// The task takes no more messages.
     task_gone: bool,
 }
@@ -72,9 +85,6 @@ pub(super) struct SharedState<T> {
     pub(super) closed: AtomicBool,
     pub(super) errored: AtomicBool,
     stored_error: RwLock<Option<StreamError>>,
-    /// How many messages have gone into the inbox. A reader's calls reach the task by another way, and
-    /// carry this number to keep their place among the messages.
-    posted: AtomicU64,
     /// Held while a call checks that the stream is open and queues its message. If a `close()`
     /// could come in between, the task would discard a chunk that `enqueue()` had accepted.
     ///
@@ -82,12 +92,14 @@ pub(super) struct SharedState<T> {
     /// code that comes back here.
     inbox: Mutex<Inbox<T>>,
     task_waker: AtomicWaker,
-    // Both flags are set under the inbox lock by close()/error(), so that enqueue(),
+    // The flags are set under the inbox lock by close()/error()/cancel(), so that enqueue(),
     // close(), and error() can gate on them immediately — before the async
     // task processes the corresponding ControllerMsg. This mirrors the spec's
     // [[closeRequested]] flag and the synchronous state transitions in JS.
     close_requested: AtomicBool,
     error_requested: AtomicBool,
+    /// `cancel()` has been called. It says nothing about a stream that had closed or errored before.
+    cancel_requested: AtomicBool,
     ready_wakers: WakerSet,
     /// How many `ready()` futures are waiting.
     ready_waiting: AtomicUsize,
@@ -105,16 +117,18 @@ impl<T> SharedState<T> {
             closed: AtomicBool::new(false),
             errored: AtomicBool::new(false),
             stored_error: RwLock::new(None),
-            posted: AtomicU64::new(0),
             inbox: Mutex::new(Inbox {
                 messages: VecDeque::new(),
                 queued_size: 0,
                 queued_chunks: 0,
+                returning: 0,
+                posted: 0,
                 task_gone: false,
             }),
             task_waker: AtomicWaker::new(),
             close_requested: AtomicBool::new(false),
             error_requested: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
             ready_wakers: WakerSet::new(),
             ready_waiting: AtomicUsize::new(0),
             closed_wakers: WakerSet::new(),
@@ -134,20 +148,55 @@ impl<T> SharedState<T> {
             return Err(msg);
         }
         inbox.messages.push_back(msg);
-        self.posted.fetch_add(1, Ordering::Release);
+        inbox.posted += 1;
         drop(inbox);
         self.task_waker.wake();
         Ok(())
     }
 
+    /// How many messages have gone into the inbox. A reader's reads reach the task by another way, and
+    /// carry this number to keep their place among the messages.
     pub(super) fn posted(&self) -> u64 {
-        self.posted.load(Ordering::Acquire)
+        self.inbox.lock().posted
+    }
+
+    /// Closes the stream to its controllers before the task hears of it. Fails if the task is gone.
+    pub(super) fn request_cancel(&self, request: CancelRequest) -> StreamResult<()> {
+        self.post(ControllerMsg::Cancel(request), |_| {
+            self.cancel_requested.store(true, Ordering::Release);
+            true
+        })
+        .map_err(|_task_gone| StreamError::TaskDropped)
+    }
+
+    /// Whether `cancel()` has been called, and possibly not applied yet.
+    pub(super) fn is_cancel_requested(&self) -> bool {
+        self.cancel_requested.load(Ordering::Acquire)
+    }
+
+    /// Puts a chunk back where it was in the queue.
+    pub(super) fn unread(&self, chunk: T, place: Option<u64>) {
+        let _task_gone = self.post(ControllerMsg::Unread { chunk, place }, |inbox| {
+            inbox.returning += 1;
+            true
+        });
+    }
+
+    pub(super) fn is_chunk_returning(&self) -> bool {
+        self.inbox.lock().returning > 0
     }
 
     /// The next controller call for the task to apply. Without one, the task is woken when it
     /// comes.
     pub(super) fn next_message(&self, cx: &mut Context<'_>) -> Option<ControllerMsg<T>> {
-        let next = || self.inbox.lock().messages.pop_front();
+        let next = || {
+            let mut inbox = self.inbox.lock();
+            let message = inbox.messages.pop_front();
+            if matches!(message, Some(ControllerMsg::Unread { .. })) {
+                inbox.returning -= 1;
+            }
+            message
+        };
         next().or_else(|| {
             self.task_waker.register(cx.waker());
             // Checked again because a message may have come before the waker was in place.
@@ -241,9 +290,12 @@ impl<T> SharedState<T> {
         }
     }
 
-    pub(super) async fn closed(&self) -> StreamResult<()> {
-        let waiter = self.closed_wakers.slot();
-        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
+    pub(super) fn closed(
+        self: &SharedPtr<Self>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let state = self.clone();
+        let waiter = state.closed_wakers.slot();
+        poll_fn(move |cx| waiter.poll_until(cx, || state.outcome()))
     }
 
     pub(super) fn ready_waiter(&self) -> WakerSlot {
@@ -284,7 +336,9 @@ impl<T> SharedState<T> {
         // An error can still reach a stream that is closing, so it is looked for first.
         if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
             Some(StreamError::Errored)
-        } else if self.closed.load(Ordering::Acquire) {
+        } else if self.closed.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire)
+        {
             Some(StreamError::Closed)
         } else if self.close_requested.load(Ordering::Acquire) {
             // With nothing queued the stream is closed at once, even if its task has yet to run.
@@ -302,8 +356,9 @@ impl<T> SharedState<T> {
         // Spec ReadableStreamDefaultControllerGetDesiredSize: errored → null, closed → 0, else
         // HWM − queue size. error()/close() set error_requested/close_requested synchronously, so a
         // read in the same frame (e.g. from start()) reflects the transition before the task commits
-        // it. Closing an empty queue is "closed" at once (spec ReadableStreamClose); closing with a
-        // queue still draining stays "readable", keeping HWM − queue size until it empties.
+        // it, and cancel() closes the stream in the same way. Closing an empty queue is "closed" at
+        // once (spec ReadableStreamClose); closing with a queue still draining stays "readable",
+        // keeping HWM − queue size until it empties.
         if self.errored.load(Ordering::Acquire) || self.error_requested.load(Ordering::Acquire) {
             return None;
         }
@@ -312,6 +367,7 @@ impl<T> SharedState<T> {
             (inbox.queued_size, inbox.queued_chunks)
         };
         if self.closed.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire)
             || (self.close_requested.load(Ordering::Acquire) && queued_chunks == 0)
         {
             return Some(0);
@@ -343,10 +399,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         Self { shared }
     }
 
-    /// Returns true when the stream is in any terminal or terminal-bound state.
+    /// Whether the stream is closing, closed or errored, so that [`enqueue`](Self::enqueue) fails.
     /// Useful for breaking out of waits (e.g. backpressure loops) early.
     ///
-    /// This includes a stream that has been dropped, or whose reader has.
+    /// This includes a stream that has been cancelled. A stream that is dropped, or whose reader is, closes
+    /// when its task next runs.
     pub fn is_closed_or_errored(&self) -> bool {
         self.is_stream_unusable()
     }
@@ -364,6 +421,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     fn is_stream_unusable(&self) -> bool {
         self.shared.close_requested.load(Ordering::Acquire)
             || self.shared.closed.load(Ordering::Acquire)
+            || self.shared.cancel_requested.load(Ordering::Acquire)
             || self.shared.error_requested.load(Ordering::Acquire)
             || self.shared.errored.load(Ordering::Acquire)
     }
@@ -430,6 +488,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         // the message still sends, but the task's Error handler skips it once state is Closed.
         let _ignored = self.shared.post(ControllerMsg::Error(error), |_| {
             let applies = !self.shared.closed.load(Ordering::Acquire)
+                && !self.shared.cancel_requested.load(Ordering::Acquire)
                 && !self.shared.errored.load(Ordering::Acquire)
                 && !self.shared.error_requested.load(Ordering::Acquire);
             if applies {

@@ -602,7 +602,10 @@ mod abandoned {
             let closed = writer.closed();
             drop(writer);
 
-            assert_eq!(timeout(closed).await, Err(StreamError::TaskDropped));
+            assert_eq!(timeout(closed).await, Err(StreamError::WriterReleased));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
             assert_eq!(probe.calls(), ["dropped"]);
         });
     }
@@ -937,11 +940,10 @@ mod controller_futures {
             probe.release_write();
 
             assert_eq!(timeout(write).await.unwrap(), Ok(()));
-            assert_eq!(timeout(ready).await.unwrap(), Ok(()));
-            assert_eq!(
-                timeout(closed).await.unwrap(),
-                Err(StreamError::TaskDropped)
-            );
+            for wait in [ready, closed] {
+                let released = Err(StreamError::WriterReleased);
+                assert_eq!(timeout(wait).await.unwrap(), released);
+            }
         });
     }
 

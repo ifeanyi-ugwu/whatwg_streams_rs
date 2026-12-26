@@ -249,6 +249,31 @@ mod abort_signal {
     }
 
     #[test]
+    fn a_clone_of_the_options_shares_the_signal() {
+        run(|| async {
+            let controller = AbortController::new();
+            let options = StreamPipeOptions::new().signal(controller.signal());
+            let pipe = async |options| {
+                let mut source = ReadableStream::builder(Idle).spawn(spawn);
+                let mut destination = WritableStream::builder(Unused).spawn(spawn);
+                source.pipe_to(&mut destination, Some(options)).await
+            };
+            let stop = async {
+                settle().await;
+                controller.abort(Some(StreamError::Closed));
+            };
+
+            let pipes = futures::future::join3(pipe(options.clone()), pipe(options), stop);
+
+            let (one, two, ()) = timeout(pipes).await;
+            assert_eq!(
+                (one, two),
+                (Err(StreamError::Closed), Err(StreamError::Closed))
+            );
+        });
+    }
+
+    #[test]
     fn debug_shows_whether_it_fired_and_why() {
         let controller = AbortController::new();
         assert_eq!(
@@ -276,6 +301,233 @@ mod abort_signal {
             assert_eq!(timeout(stopped).await, Err(reason));
             // Whatever is ready wins over a signal that has fired.
             assert_eq!(timeout(signal.with_abort(async { 2 })).await, Ok(2));
+        });
+    }
+}
+
+mod transforms_from_parts {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use whatwg_streams::{TransformStream, Transformer};
+
+    type Reasons = Arc<Mutex<Vec<Option<StreamError>>>>;
+
+    struct Add {
+        amount: u32,
+        cancelled_with: Reasons,
+    }
+
+    impl Transformer<u32, u32> for Add {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(chunk + self.amount)
+        }
+
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            self.cancelled_with.lock().unwrap().push(reason);
+            Ok(())
+        }
+    }
+
+    /// Two transforms in a row, and what their `cancel()`s were given.
+    fn two_stages() -> (TransformStream<u32, u32>, Reasons) {
+        let cancelled_with = Reasons::default();
+        let stage = |amount| {
+            let cancelled_with = cancelled_with.clone();
+            TransformStream::builder(Add {
+                amount,
+                cancelled_with,
+            })
+            .spawn(spawn)
+        };
+        let (between, writable) = stage(1).split();
+        let readable = between.pipe_through(stage(10), None).spawn(spawn);
+        (
+            TransformStream::from_parts(readable, writable),
+            cancelled_with,
+        )
+    }
+
+    #[test]
+    fn two_stages_are_one_transform_in_a_pipe() {
+        run(|| async {
+            let (transform, cancelled_with) = two_stages();
+
+            let output = ReadableStream::from_vec(vec![1, 2, 3])
+                .spawn(spawn)
+                .pipe_through(transform, None)
+                .spawn(spawn);
+
+            assert_eq!(read_all(output).await, Ok(vec![12, 13, 14]));
+            assert!(cancelled_with.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_dropped_side_reaches_the_other_through_the_stages() {
+        run(|| async {
+            let (readable, writable) = two_stages().0.split();
+            let writer = writable.get_writer();
+            drop(readable);
+            assert_eq!(timeout(writer.closed()).await, Err(StreamError::Canceled));
+
+            let (readable, writable) = two_stages().0.split();
+            drop(writable);
+            assert_eq!(
+                timeout(readable.get_reader().read()).await,
+                Err(StreamError::WritableDropped)
+            );
+        });
+    }
+
+    #[test]
+    fn a_cancel_reaches_the_first_stage() {
+        run(|| async {
+            let (transform, cancelled_with) = two_stages();
+            let (readable, _writable) = transform.split();
+
+            assert_eq!(
+                timeout(readable.cancel(Some(StreamError::from("enough")))).await,
+                Ok(())
+            );
+            settle().await;
+
+            let reasons = cancelled_with.lock().unwrap();
+            let reasons: Vec<_> = reasons.iter().flatten().map(|r| r.to_string()).collect();
+            assert_eq!(reasons, ["enough", "enough"]);
+        });
+    }
+
+    #[test]
+    fn sides_that_nothing_connects_do_not_affect_each_other() {
+        run(|| async {
+            let (_, unused) = two_stages().0.split();
+            let readable = ReadableStream::from_vec(vec![1]).spawn(spawn);
+
+            let (readable, writable) = TransformStream::from_parts(readable, unused).split();
+            drop(writable);
+            settle().await;
+
+            assert_eq!(read_all(readable).await, Ok(vec![1]));
+        });
+    }
+}
+
+mod controllers_know_the_end {
+    use super::*;
+    use std::sync::mpsc;
+    use whatwg_streams::{ByteStream, Bytes, ReadableByteSource, TransformStream, Transformer};
+
+    /// Hands its controller out and gives nothing.
+    struct Bytewise(mpsc::Sender<ReadableByteStreamController>);
+
+    impl ReadableByteSource for Bytewise {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn pull(&mut self, _: &mut ReadableByteStreamController) -> StreamResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    async fn byte_stream() -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableByteStreamController,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let stream = ReadableStream::builder_bytes(Bytewise(tx)).spawn(spawn);
+        settle().await;
+        (stream, rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_byte_controller() {
+        run(|| async {
+            let (stream, controller) = byte_stream().await;
+            assert!(!controller.is_closed_or_errored());
+            controller.enqueue("ab").unwrap();
+            controller.close().unwrap();
+            assert!(controller.is_closed_or_errored(), "closing");
+            timeout(stream.cancel(None)).await.unwrap();
+            assert!(controller.is_closed_or_errored(), "closed");
+
+            let (stream, controller) = byte_stream().await;
+            let cancel = stream.cancel(None);
+            assert!(controller.is_closed_or_errored(), "cancelled");
+            timeout(cancel).await.unwrap();
+
+            let (_stream, controller) = byte_stream().await;
+            controller.error("broken".into());
+            assert!(controller.is_closed_or_errored(), "errored");
+
+            let (stream, controller) = byte_stream().await;
+            drop(stream);
+            settle().await;
+            assert!(controller.is_closed_or_errored(), "dropped");
+        });
+    }
+
+    struct Tell(mpsc::Sender<TransformStreamDefaultController<u32>>);
+
+    impl Transformer<u32, u32> for Tell {
+        async fn start(
+            &mut self,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(chunk)
+        }
+    }
+
+    async fn transform() -> (
+        TransformStream<u32, u32>,
+        TransformStreamDefaultController<u32>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let stream = TransformStream::builder(Tell(tx)).spawn(spawn);
+        settle().await;
+        (stream, rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_transform_controller() {
+        run(|| async {
+            let (_stream, controller) = transform().await;
+            assert!(!controller.is_closed_or_errored());
+            controller.terminate();
+            assert!(controller.is_closed_or_errored(), "terminated");
+
+            let (_stream, controller) = transform().await;
+            controller.error("broken".into());
+            assert!(controller.is_closed_or_errored(), "errored");
+
+            let (stream, controller) = transform().await;
+            let (readable, _writable) = stream.split();
+            let cancel = readable.cancel(None);
+            assert!(controller.is_closed_or_errored(), "cancelled");
+            timeout(cancel).await.unwrap();
+
+            let (stream, controller) = transform().await;
+            let (readable, _writable) = stream.split();
+            drop(readable);
+            settle().await;
+            assert!(controller.is_closed_or_errored(), "dropped");
         });
     }
 }
@@ -333,13 +585,60 @@ mod bytes {
                     "closed: {closed}, {empty:?}"
                 );
 
-                let (buffer, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+                let buffer = timeout(reader.read_owned(BytesMut::zeroed(8)))
                     .await
                     .unwrap();
-                assert_eq!(&buffer[..n], if closed { "" } else { "abc" }.as_bytes());
+                assert_eq!(&buffer[..], if closed { "" } else { "abc" }.as_bytes());
                 assert_eq!(timeout(reader.read(&mut [])).await, Ok(0));
             }
         });
+    }
+
+    /// A buffer longer than the read would pass on the zeros behind the bytes, from the queue or from a
+    /// source that fills the buffer.
+    #[test]
+    fn read_owned_returns_only_the_bytes_read() {
+        run(|| async {
+            for fills_buffer in [false, true] {
+                let stream = ReadableStream::builder_bytes(Once { fills_buffer }).spawn(spawn);
+                let reader = stream.get_byob_reader();
+
+                let read = timeout(reader.read_owned(BytesMut::zeroed(8))).await;
+                let buffer = read.unwrap();
+                assert_eq!(buffer, "abc", "fills_buffer: {fills_buffer}");
+                assert!(buffer.capacity() >= 8, "fills_buffer: {fills_buffer}");
+                let chunk = buffer.clone().freeze();
+                assert_eq!(chunk, "abc");
+
+                let mut again = buffer;
+                let allocation = again.as_ptr();
+                again.resize(8, 0);
+                let end = timeout(reader.read_owned(again)).await.unwrap();
+                assert!(end.is_empty(), "fills_buffer: {fills_buffer}, {end:?}");
+                assert_eq!(end.as_ptr(), allocation);
+            }
+        });
+    }
+
+    /// Gives three bytes and closes.
+    struct Once {
+        fills_buffer: bool,
+    }
+
+    impl ReadableByteSource for Once {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            if self.fills_buffer {
+                let mut request = controller.byob_request().unwrap();
+                request[..3].copy_from_slice(b"abc");
+                request.respond(3)?;
+            } else {
+                controller.enqueue("abc")?;
+            }
+            controller.close()
+        }
     }
 
     /// Passes on what a file or a socket gave it, which is nothing at the end.

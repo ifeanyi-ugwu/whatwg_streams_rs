@@ -607,8 +607,9 @@ mod fairness {
             assert!(abort.as_mut().now_or_never().is_none());
 
             poll_once(&mut task);
+            let controller = sink.controller.lock().unwrap().clone().unwrap();
             assert!(
-                writer.desired_size().is_some(),
+                !controller.signal().aborted(),
                 "one poll went through {BACKLOG} writes"
             );
 
@@ -790,8 +791,8 @@ mod fairness {
             let mut dropped = 0;
             loop {
                 match reader.read_owned(BytesMut::zeroed(3)).now_or_never() {
-                    Some(Ok((_, 0))) => break,
-                    Some(Ok((buffer, len))) => got.extend_from_slice(&buffer[..len]),
+                    Some(Ok(buffer)) if buffer.is_empty() => break,
+                    Some(Ok(buffer)) => got.extend_from_slice(&buffer),
                     Some(Err(error)) => panic!("{error}"),
                     None => dropped += 1,
                 }
@@ -863,8 +864,8 @@ mod fairness {
             let mut dropped = 0;
             loop {
                 match reader.read_owned(BytesMut::zeroed(1)).now_or_never() {
-                    Some(Ok((_, 0))) => break,
-                    Some(Ok((buffer, _))) => got.extend_from_slice(&buffer),
+                    Some(Ok(buffer)) if buffer.is_empty() => break,
+                    Some(Ok(buffer)) => got.extend_from_slice(&buffer),
                     Some(Err(error)) => panic!("{error}"),
                     None => dropped += 1,
                 }

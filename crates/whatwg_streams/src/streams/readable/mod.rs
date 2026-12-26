@@ -25,7 +25,7 @@ use self::{
     controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
 use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, SharedPtr};
-use super::shared::{StreamResult, debug_by_name};
+use super::shared::{Release, StreamResult, debug_by_name};
 use crate::common::{ByteStream, DefaultStream};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
@@ -126,23 +126,25 @@ enum StreamCommand<T> {
     Read {
         /// [`SharedState::posted`] when the read began.
         after: u64,
-        completion: oneshot::Sender<StreamResult<Option<T>>>,
+        completion: ReadCompletion<T>,
     },
-    Cancel {
-        /// [`SharedState::posted`] when the stream was cancelled.
+    /// The reader is gone, and the reads it still had waiting go with it.
+    ReleaseReads {
+        /// [`SharedState::posted`] when it was released.
         after: u64,
-        request: CancelRequest,
+        reader: Release,
     },
-    /// For a byte stream, whose state has been cancelled already.
+    /// For a byte stream, whose state has been cancelled already. That state says that the source is still
+    /// to be told, so nothing goes wrong if the task runs before this comes.
     CancelBytes {
         /// The outcome, if the stream had ended before. The source is not told then.
         ended: Option<StreamResult<()>>,
         request: CancelRequest,
     },
-    /// A chunk whose read was dropped after the chunk had reached it, or that a pipe could not
-    /// write.
-    Unread { chunk: T },
 }
+
+/// A read of a default stream gets its chunk with the place that the chunk had among all of them.
+type ReadCompletion<T> = oneshot::Sender<StreamResult<Option<(T, u64)>>>;
 
 struct CancelRequest {
     reason: Option<StreamError>,
@@ -179,7 +181,9 @@ impl<T> Default for PollRead<T> {
 /// - [`pipe_to`](Self::pipe_to) borrows the stream for as long as the pipe runs.
 /// - [`tee`](Self::tee) and [`pipe_through`](Self::pipe_through) take the stream for good.
 ///
-/// The stream also implements [`Stream`], and [`AsyncRead`] if it is a byte stream.
+/// The stream also implements [`Stream`], and [`AsyncRead`] if it is a byte stream. With both `StreamExt` and
+/// `AsyncReadExt` imported, `byte_stream.take(n)` does not compile (E0034), because both traits have a `take`.
+/// `StreamExt::take(byte_stream, n)` says which one is meant. The same goes for `chain`.
 pub struct ReadableStream<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream> {
     handle: ReadableHandle<T, K>,
     poll_read: PollRead<T>,
@@ -206,8 +210,13 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// The source is not called if the stream has already ended: a closed stream returns `Ok` and a
     /// failed one its error.
-    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.handle.cancel(reason).await
+    ///
+    /// The cancel is requested by the call itself. Dropping the future does not take it back.
+    pub fn cancel(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T, K> {
+        self.handle.cancel(reason)
     }
 
     /// Turns the stream into its reader.
@@ -299,13 +308,16 @@ impl<T: MaybeSend + 'static> AsyncRead for ReadableStream<T, ByteStream> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<IoResult<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let this = self.get_mut();
         // The read outlives a caller that gives up, as `poll_next`'s does. Whichever of the two is
         // called next carries on with it.
         let in_flight = &mut this.poll_read.in_flight;
         let read = match in_flight {
             Some(read) => read,
-            None => in_flight.insert(this.handle.begin_read()?),
+            None => in_flight.insert(this.handle.begin_poll_read(buf.len())),
         };
         let PendingRead::Byte(read, _) = read else {
             unreachable!("a byte stream is read from its state");

@@ -147,8 +147,8 @@ mod demand {
             assert_eq!(source.pulls(), 1);
 
             source.controller().enqueue(&b"late"[..]).unwrap();
-            let (buf, n) = timeout(read).await.unwrap();
-            assert_eq!(&buf[..n], b"late");
+            let buf = timeout(read).await.unwrap();
+            assert_eq!(&buf[..], b"late");
         });
     }
 
@@ -168,8 +168,8 @@ mod demand {
             assert_eq!(source.pulls(), 1);
 
             source.controller().enqueue(&b"late"[..]).unwrap();
-            let (buf, n) = timeout(read).await.unwrap();
-            assert_eq!(&buf[..n], b"late");
+            let buf = timeout(read).await.unwrap();
+            assert_eq!(&buf[..], b"late");
         });
     }
 
@@ -225,10 +225,10 @@ mod demand {
 
             let reader = stream().get_byob_reader();
             assert_eq!(timeout(reader.read(&mut [0; 8])).await, Ok(2));
-            let (_, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(n, 2);
+            assert_eq!(buf.len(), 2);
 
             let n = timeout(stream().read(&mut [0; 8])).await.unwrap();
             assert_eq!(n, 2);
@@ -446,8 +446,8 @@ mod pull_in_progress {
             settle().await;
 
             assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
-            let (buf, n) = timeout(read).await.unwrap();
-            assert_eq!((buf.len(), n), (8, 0));
+            let buf = timeout(read).await.unwrap();
+            assert!(buf.is_empty() && buf.capacity() >= 8);
         });
     }
 
@@ -461,8 +461,8 @@ mod pull_in_progress {
             let request = source.controller().byob_request().unwrap();
 
             assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
-            let (_, n) = timeout(read).await.unwrap();
-            assert_eq!(n, 0);
+            let buf = timeout(read).await.unwrap();
+            assert!(buf.is_empty());
             assert!(request.respond(1).is_err());
         });
     }
@@ -578,11 +578,11 @@ mod ending {
             let stream = ReadableStream::builder_bytes(source).spawn(spawn);
             let reader = stream.get_byob_reader();
 
-            let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(&buf[..n], b"ok");
-            assert_eq!(buf.len(), 8);
+            assert_eq!(&buf[..], b"ok");
+            assert!(buf.capacity() >= 8);
             assert_eq!(*refused.lock().unwrap(), Some(true));
         });
     }
@@ -602,10 +602,10 @@ mod ending {
                 let stream = ReadableStream::builder_bytes(source).spawn(spawn);
                 let reader = stream.get_byob_reader();
 
-                let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+                let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                     .await
                     .unwrap();
-                assert_eq!((buf.len(), n), (8, 0));
+                assert!(buf.is_empty() && buf.capacity() >= 8);
                 assert_eq!(*responses.lock().unwrap(), [accepted], "respond({written})");
             }
         });
@@ -628,10 +628,10 @@ mod abandoned_reads {
                 assert!(poll!(&mut read).is_pending());
             }
             controller.enqueue("ab").unwrap();
-            let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(&buf[..n], b"ab");
+            assert_eq!(&buf[..], b"ab");
 
             // Dropped after the bytes came.
             {
@@ -639,10 +639,10 @@ mod abandoned_reads {
                 assert!(poll!(&mut read).is_pending());
                 controller.enqueue("cdefg").unwrap();
             }
-            let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(&buf[..n], b"cdefg");
+            assert_eq!(&buf[..], b"cdefg");
 
             // Dropped after the source filled the buffer.
             {
@@ -652,10 +652,10 @@ mod abandoned_reads {
                 request[..2].copy_from_slice(b"hi");
                 request.respond(2).unwrap();
             }
-            let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(&buf[..n], b"hi");
+            assert_eq!(&buf[..], b"hi");
 
             // Dropped while the source was filling the buffer.
             let mut request = {
@@ -665,10 +665,10 @@ mod abandoned_reads {
             };
             request[..2].copy_from_slice(b"yo");
             request.respond(2).unwrap();
-            let (buf, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+            let buf = timeout(reader.read_owned(BytesMut::zeroed(8)))
                 .await
                 .unwrap();
-            assert_eq!(&buf[..n], b"yo");
+            assert_eq!(&buf[..], b"yo");
         });
     }
 
@@ -769,7 +769,7 @@ mod abandoned_reads {
             // Part of what came back is handed out and comes back again.
             let mut first = read(1);
             let mut buf = [0; 16];
-            assert_eq!(timeout(&mut first).await.unwrap().0, "a");
+            assert_eq!(timeout(&mut first).await.unwrap(), "a");
             assert_eq!(timeout(reader.read(&mut buf)).await, Ok(8));
             assert_eq!(&buf[..8], b"bcdefghi");
         });
@@ -794,7 +794,7 @@ mod abandoned_reads {
             let mut blocker = read(8);
             let mut parts = [read(1), read(1), read(8)];
             // "ef" went to nobody yet, so this read takes it at once.
-            assert_eq!(timeout(&mut blocker).await.unwrap().1, 2);
+            assert_eq!(timeout(&mut blocker).await.unwrap(), "ef");
             for part in &mut parts {
                 assert!(poll!(part).is_pending());
             }
@@ -846,8 +846,7 @@ mod abandoned_reads {
                     {
                         let mut read = Box::pin(reader.read_owned(BytesMut::zeroed(3)));
                         if let std::task::Poll::Ready(done) = poll!(&mut read) {
-                            let (buf, n) = done.unwrap();
-                            received.extend_from_slice(&buf[..n]);
+                            received.extend_from_slice(&done.unwrap());
                         }
                         for _ in 0..round % 64 {
                             std::hint::spin_loop();
@@ -892,14 +891,14 @@ mod outstanding_request {
                 if respond {
                     request[..6].copy_from_slice(b"filled");
                     request.respond(6).unwrap();
-                    let (buf, n) = timeout(first).await.unwrap();
-                    assert_eq!(&buf[..n], b"filled");
-                    let (buf, n) = timeout(second).await.unwrap();
-                    assert_eq!(&buf[..n], b"queued");
+                    let buf = timeout(first).await.unwrap();
+                    assert_eq!(&buf[..], b"filled");
+                    let buf = timeout(second).await.unwrap();
+                    assert_eq!(&buf[..], b"queued");
                 } else {
                     drop(request);
-                    let (buf, n) = timeout(first).await.unwrap();
-                    assert_eq!(&buf[..n], b"queued");
+                    let buf = timeout(first).await.unwrap();
+                    assert_eq!(&buf[..], b"queued");
                     assert!(poll!(&mut second).is_pending());
                 }
             }
@@ -919,7 +918,7 @@ mod outstanding_request {
             let pulls = source.pulls();
 
             drop(request);
-            assert_eq!(timeout(read).await.unwrap().1, 4);
+            assert_eq!(timeout(read).await.unwrap(), "full");
             settle().await;
             assert_eq!(source.pulls(), pulls + 1);
         });
@@ -942,11 +941,11 @@ mod outstanding_request {
             assert!(poll!(&mut read).is_pending());
 
             task.unwrap().abort();
-            assert_eq!(timeout(read).await.unwrap().1, 0);
+            assert_eq!(timeout(read).await.unwrap(), "");
         });
     }
 
-    type ReadOwned<'a> = LocalBoxFuture<'a, StreamResult<(BytesMut, usize)>>;
+    type ReadOwned<'a> = LocalBoxFuture<'a, StreamResult<BytesMut>>;
 
     fn read_owned<'a>(reader: &'a ReadableStreamBYOBReader, fill: &'static [u8]) -> ReadOwned<'a> {
         reader.read_owned(BytesMut::from(fill)).boxed_local()
@@ -1008,8 +1007,8 @@ mod outstanding_request {
             // The buffer comes back, so the first read takes the queued bytes and the second is
             // demand again.
             drop(lent.lock().unwrap().take());
-            let (buf, n) = timeout(first).await.unwrap();
-            assert_eq!(&buf[..n], b"ab");
+            let buf = timeout(first).await.unwrap();
+            assert_eq!(&buf[..], b"ab");
             settle().await;
             assert_eq!(pulls.load(SeqCst), 3);
         });
@@ -1037,7 +1036,7 @@ mod outstanding_request {
     fn cancel_after_close_stops_the_pull_and_ends_the_read() {
         run(|| async {
             // A buffer held by the pull comes back. One kept outside it is given up.
-            for (kept, expected) in [(None, &b"mine"[..]), (Some(Arc::default()), b"")] {
+            for (kept, capacity) in [(None, 4), (Some(Arc::default()), 0)] {
                 let controller: Arc<Mutex<Option<Controller>>> = Arc::default();
                 let alive = Arc::new(());
                 let stream = ReadableStream::builder_bytes(Stuck {
@@ -1056,7 +1055,8 @@ mod outstanding_request {
                 assert!(poll!(&mut read).is_pending());
 
                 assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
-                assert_eq!(timeout(read).await, Ok((BytesMut::from(expected), 0)));
+                let buf = timeout(read).await.unwrap();
+                assert_eq!((buf.len(), buf.capacity()), (0, capacity));
                 settle().await;
                 assert_eq!(Arc::strong_count(&alive), 1, "the source is still alive");
             }
@@ -1086,11 +1086,11 @@ mod outstanding_request {
                     assert_eq!(timeout(reader.cancel(None)).await, Ok(()));
                 } else {
                     drop(lent);
-                    assert_eq!(timeout(next).await.unwrap().1, 1);
+                    assert_eq!(timeout(next).await.unwrap().len(), 1);
                 }
                 settle().await;
                 assert_eq!(wakes.0.load(SeqCst), 1, "after cancel: {cancel}");
-                assert_eq!(timeout(last).await.unwrap().1, 0);
+                assert_eq!(timeout(last).await.unwrap(), "");
             }
         });
     }
@@ -1109,9 +1109,9 @@ mod outstanding_request {
             drop(delivered);
 
             task.unwrap().abort();
-            let (buf, n) = timeout(lent).await.unwrap();
-            assert_eq!(&buf[..n], b"a");
-            assert_eq!(timeout(read_owned(&reader, b"....")).await.unwrap().1, 0);
+            let buf = timeout(lent).await.unwrap();
+            assert_eq!(&buf[..], b"a");
+            assert_eq!(timeout(read_owned(&reader, b"....")).await.unwrap(), "");
         });
     }
 
@@ -1130,8 +1130,8 @@ mod outstanding_request {
             task.unwrap().abort();
             settle().await;
             drop(delivered);
-            let (buf, n) = timeout(lent).await.unwrap();
-            assert_eq!(&buf[..n], b"a");
+            let buf = timeout(lent).await.unwrap();
+            assert_eq!(&buf[..], b"a");
         });
     }
 }

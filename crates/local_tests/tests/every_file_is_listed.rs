@@ -3,8 +3,14 @@
 use std::{fs, path::Path};
 
 /// `helpers` holds no tests. `wpt` spawns with `tokio::spawn`, which needs `Send` futures.
-/// `both_flavours` uses the two kinds of stream together.
-const NOT_LISTED: [&str; 3] = ["both_flavours.rs", "helpers.rs", "wpt.rs"];
+/// `both_flavours` uses the two kinds of stream together. `calls_across_threads` calls a stream from
+/// several threads, which `local` ones do not allow.
+const NOT_LISTED: [&str; 4] = [
+    "both_flavours.rs",
+    "calls_across_threads.rs",
+    "helpers.rs",
+    "wpt.rs",
+];
 
 #[test]
 fn every_file_is_listed() {

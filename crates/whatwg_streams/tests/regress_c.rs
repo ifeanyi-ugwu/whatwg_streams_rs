@@ -1503,8 +1503,7 @@ mod parallel {
                 BackpressureMode::Unbounded,
                 BackpressureMode::SlowestConsumer,
                 BackpressureMode::Aggregate,
-            ][round % 4]
-                .clone();
+            ][round % 4];
             let log = Log::default();
             let source = ReadableStream::builder(Numbers {
                 next: 0,

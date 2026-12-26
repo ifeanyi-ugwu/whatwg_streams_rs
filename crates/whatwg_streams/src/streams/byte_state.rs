@@ -1,14 +1,14 @@
 use super::platform::SharedPtr;
 use super::{
     error::StreamError,
-    shared::{REQUESTS_PER_POLL, StreamResult, WakerSet, WakerSlot, remaining_capacity},
+    shared::{REQUESTS_PER_POLL, Release, StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
 use bytes::{Bytes, BytesMut};
 use futures::{future::poll_fn, task::AtomicWaker};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
-    mem,
+    iter, mem,
     task::{Context, Poll, Waker, ready},
 };
 
@@ -47,13 +47,15 @@ struct ByteInner {
     queued: u64,
 
     next_read: u64,
+    /// The place of the chunk that a read got last.
+    last_place: Option<(u64, usize)>,
     /// Reads still waiting for bytes, oldest first.
     waiting: BTreeMap<u64, WaitingRead>,
-    /// Reads whose bytes have come, until they are polled again.
+    /// Reads that were waiting and whose bytes have come, until they are polled again.
     delivered: BTreeMap<u64, Delivery>,
-    /// How many reads have taken from the queue since one last had to wait. A loop of such reads never
-    /// lets go of its thread, and a producer on another thread can keep it going.
-    taken_at_once: usize,
+    /// How many reads have had their bytes when they were first polled, since one last had to wait. A
+    /// loop of such reads never lets go of its thread, and a producer on another thread can keep it going.
+    ready_at_once: usize,
     /// How many `ready()` futures are waiting. They count as demand, as waiting reads do.
     ready_waiting: usize,
 
@@ -89,9 +91,26 @@ impl Chunk {
     }
 }
 
+/// How much a read can take.
+#[derive(Clone, Copy)]
+enum Extent {
+    /// One chunk, whole.
+    Chunk,
+    /// Up to this many bytes, across chunks if they are queued already.
+    Bytes(usize),
+}
+
+impl Extent {
+    fn max(self) -> usize {
+        match self {
+            Self::Chunk => usize::MAX,
+            Self::Bytes(max) => max,
+        }
+    }
+}
+
 struct WaitingRead {
-    /// The most bytes the read can take.
-    max: usize,
+    extent: Extent,
     buffer: ReadBuffer,
     waker: Option<Waker>,
 }
@@ -118,6 +137,8 @@ enum Delivery {
     /// Bytes out of the queue, which the read copies into its buffer if it has one.
     Queued {
         chunk: Chunk,
+        /// What a read across chunks has taken after the first one.
+        more: Vec<Chunk>,
         buffer: Option<BytesMut>,
     },
     /// The buffer of the read `id`, with the first `len` bytes filled by the source.
@@ -129,18 +150,20 @@ enum Delivery {
 }
 
 impl Delivery {
-    fn into_chunk(self) -> Chunk {
-        match self {
-            Self::Queued { chunk, .. } => chunk,
+    fn into_chunks(self) -> impl Iterator<Item = Chunk> {
+        let (chunk, more) = match self {
+            Self::Queued { chunk, more, .. } => (chunk, more),
             Self::Filled {
                 id,
                 mut buffer,
                 len,
-            } => Chunk {
-                bytes: buffer.split_to(len).freeze(),
-                place: Some((id, 0)),
-            },
-        }
+            } => {
+                let bytes = buffer.split_to(len).freeze();
+                let place = Some((id, 0));
+                (Chunk { bytes, place }, Vec::new())
+            }
+        };
+        iter::once(chunk).chain(more)
     }
 }
 
@@ -156,17 +179,25 @@ struct Effects {
 }
 
 /// How a read ended.
-enum Arrival<R> {
-    /// It took from the queue without waiting.
-    Taken(R),
+enum Arrival {
     Delivered(Delivery),
-    /// End of stream. Holds the read's buffer, if it had waited with one.
+    /// End of stream. Holds the read's buffer, if it had one.
     Eof(Option<BytesMut>),
 }
 
 impl ByteInner {
     fn is_open(&self) -> bool {
         matches!(self.state, State::Readable | State::Closing)
+    }
+
+    /// Whether the end of the stream has settled a waiting read.
+    fn has_ended_for(&self, read: &WaitingRead) -> bool {
+        match self.state {
+            State::Readable | State::Closing => false,
+            // A read whose buffer is with the source waits to get it back.
+            State::Closed => self.queue.is_empty() && !matches!(read.buffer, ReadBuffer::Lent),
+            State::Errored(_) => true,
+        }
     }
 
     /// Spec ReadableByteStreamControllerShouldCallPull.
@@ -188,30 +219,45 @@ impl ByteInner {
         }
     }
 
-    /// Takes up to `max` bytes off the first chunk.
-    fn take_chunk(&mut self, max: usize) -> Option<Chunk> {
+    /// Takes up to `max` bytes off the first chunk. `place` is for a chunk that has none yet.
+    fn take_chunk(&mut self, max: usize, place: (u64, usize)) -> Option<Chunk> {
         let first = self.queue.front_mut()?;
-        let chunk = if first.bytes.len() > max {
+        let mut chunk = if first.bytes.len() > max {
             first.split_to(max)
         } else {
             self.queue.pop_front()?
         };
         self.queued -= chunk.bytes.len() as u64;
+        self.last_place = Some(*chunk.place.get_or_insert(place));
         Some(chunk)
     }
 
-    /// Fills `buffer` from as many chunks as it takes. Returns how many bytes it wrote.
-    fn drain_into(&mut self, buffer: &mut [u8], effects: &mut Effects) -> usize {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let Some(Chunk { bytes, .. }) = self.take_chunk(buffer.len() - filled) else {
-                break;
-            };
-            buffer[filled..filled + bytes.len()].copy_from_slice(&bytes);
-            filled += bytes.len();
-            effects.discarded.push(bytes);
+    /// Counts a read whose bytes are there at its first poll. Returns whether it has to let other tasks
+    /// run before it takes them.
+    fn has_to_yield(&mut self) -> bool {
+        let yields = self.ready_at_once >= REQUESTS_PER_POLL;
+        self.ready_at_once = if yields { 0 } else { self.ready_at_once + 1 };
+        yields
+    }
+
+    /// Takes from the queue for the read `id`. Returns `None` if nothing is queued.
+    fn take(&mut self, id: u64, extent: Extent, buffer: &mut Option<BytesMut>) -> Option<Delivery> {
+        let chunk = self.take_chunk(extent.max(), (id, 0))?;
+        let mut more = Vec::new();
+        if let Extent::Bytes(max) = extent {
+            let mut taken = chunk.bytes.len();
+            while taken < max
+                && let Some(next) = self.take_chunk(max - taken, (id, taken))
+            {
+                taken += next.bytes.len();
+                more.push(next);
+            }
         }
-        filled
+        Some(Delivery::Queued {
+            chunk,
+            more,
+            buffer: buffer.take(),
+        })
     }
 
     /// Hands queued bytes to waiting reads, oldest first. Returns whether any were handed out.
@@ -227,16 +273,19 @@ impl ByteInner {
             if matches!(read.buffer, ReadBuffer::Lent) {
                 break;
             }
-            let max = read.max;
+            let max = read.extent.max();
             let (id, read) = oldest.remove_entry();
-            let Some(mut chunk) = self.take_chunk(max) else {
+            let Some(chunk) = self.take_chunk(max, (id, 0)) else {
                 break;
             };
-            chunk.place.get_or_insert((id, 0));
             effects.wakers.extend(read.waker);
             let buffer = read.buffer.held();
-            self.delivered
-                .insert(id, Delivery::Queued { chunk, buffer });
+            let delivery = Delivery::Queued {
+                chunk,
+                more: Vec::new(),
+                buffer,
+            };
+            self.delivered.insert(id, delivery);
             served = true;
         }
         self.close_if_drained(effects);
@@ -275,42 +324,26 @@ impl ByteInner {
     }
 
     /// Puts back bytes that an abandoned read had been given, where they were in the stream.
-    fn put_back(&mut self, chunk: Chunk, effects: &mut Effects) {
+    fn put_back(&mut self, chunks: impl IntoIterator<Item = Chunk>, effects: &mut Effects) {
         // cancel() and error() discard the queue, and these bytes belong to it.
         if self.cancelled || matches!(self.state, State::Errored(_)) {
-            effects.discarded.push(chunk.bytes);
+            let chunks = chunks.into_iter();
+            effects.discarded.extend(chunks.map(|chunk| chunk.bytes));
             return;
         }
-        self.queued += chunk.bytes.len() as u64;
-        debug_assert!(
-            self.queue
-                .iter()
-                .is_sorted_by_key(|queued| queued.place.is_none())
-        );
-        let earlier = |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
-        let index = self.queue.partition_point(earlier);
-        self.queue.insert(index, chunk);
+        for chunk in chunks {
+            self.queued += chunk.bytes.len() as u64;
+            debug_assert!(
+                self.queue
+                    .iter()
+                    .is_sorted_by_key(|queued| queued.place.is_none())
+            );
+            let earlier =
+                |queued: &Chunk| queued.place.is_some_and(|place| Some(place) < chunk.place);
+            let index = self.queue.partition_point(earlier);
+            self.queue.insert(index, chunk);
+        }
         self.serve(effects);
-    }
-
-    /// Puts back the bytes that were taken last. No read may be in line or have bytes delivered.
-    fn unread(&mut self, bytes: Bytes, effects: &mut Effects) {
-        if self.cancelled || matches!(self.state, State::Errored(_)) {
-            effects.discarded.push(bytes);
-            return;
-        }
-        debug_assert!(self.waiting.is_empty() && self.delivered.is_empty());
-        // This chunk has no place, and goes ahead of chunks that may have one. Places only order what
-        // reads give back, and no read has anything now. A later one gives what it takes a later
-        // place, so the queue can start again without any.
-        for queued in &mut self.queue {
-            if queued.place.take().is_none() {
-                break;
-            }
-        }
-        self.queued += bytes.len() as u64;
-        self.queue.push_front(Chunk { bytes, place: None });
-        effects.ready = true;
     }
 
     /// Gives a read back the buffer it lent to the source.
@@ -325,30 +358,30 @@ impl ByteInner {
         }
     }
 
-    /// Polls a read that is already in line. `waker` is swapped for the one it replaces, which the
+    /// Polls a read that was in line. `waker` is swapped for the one it replaces, which the
     /// caller drops.
-    fn poll_waiting<R>(
+    fn poll_waiting(
         &mut self,
         id: u64,
         waker: &mut Option<Waker>,
         effects: &mut Effects,
-    ) -> Poll<StreamResult<Arrival<R>>> {
+    ) -> Poll<StreamResult<Arrival>> {
         if let Some(delivery) = self.delivered.remove(&id) {
             return Poll::Ready(Ok(Arrival::Delivered(delivery)));
         }
+        let has_ended = self
+            .waiting
+            .get(&id)
+            .is_some_and(|read| self.has_ended_for(read));
         let Entry::Occupied(mut entry) = self.waiting.entry(id) else {
-            unreachable!("a read stays in line until it is polled to its end or dropped");
+            return Poll::Ready(Err(StreamError::ReaderReleased));
         };
         let error = match &self.state {
             State::Errored(err) => Some(err.clone()),
-            // A read whose buffer is with the source waits to get it back.
-            State::Closed
-                if self.queue.is_empty() && !matches!(entry.get().buffer, ReadBuffer::Lent) =>
-            {
-                None
-            }
+            State::Closed if has_ended => None,
             _ => {
                 mem::swap(&mut entry.get_mut().waker, waker);
+                self.ready_at_once = 0;
                 return Poll::Pending;
             }
         };
@@ -370,9 +403,10 @@ impl ByteStreamState {
                 queue: VecDeque::new(),
                 queued: 0,
                 next_read: 0,
+                last_place: None,
                 waiting: BTreeMap::new(),
                 delivered: BTreeMap::new(),
-                taken_at_once: 0,
+                ready_at_once: 0,
                 ready_waiting: 0,
                 started: false,
                 cancelled: false,
@@ -418,6 +452,10 @@ impl ByteStreamState {
                 inner.queued.into(),
             )),
         }
+    }
+
+    pub(crate) fn is_closed_or_errored(&self) -> bool {
+        !matches!(self.inner.lock().state, State::Readable)
     }
 
     /// Wakes `waker` once, the next time an update leaves fewer bytes queued.
@@ -523,7 +561,7 @@ impl ByteStreamState {
                         inner.delivered.insert(id, delivery);
                         inner.serve(effects);
                     } else {
-                        inner.put_back(delivery.into_chunk(), effects);
+                        inner.put_back(delivery.into_chunks(), effects);
                     }
                     inner.request_pull(effects);
                     return Ok(());
@@ -582,6 +620,29 @@ impl ByteStreamState {
         })
     }
 
+    /// Spec ReadableStreamBYOBReaderRelease and its counterpart: the reads that still wait fail. One that
+    /// the stream's end has settled already keeps its place, to learn of that when it is next polled.
+    pub(crate) fn release_reads(&self, reader: &Release) {
+        // Bound to a name so that their buffers drop after the lock is released.
+        let (_released, open) = self.update(|inner, effects| {
+            let (settled, mut released) = mem::take(&mut inner.waiting)
+                .into_iter()
+                .partition(|(_, read)| inner.has_ended_for(read));
+            inner.waiting = settled;
+            let released_reads: &mut BTreeMap<u64, WaitingRead> = &mut released;
+            let wakers = released_reads.values_mut().filter_map(|r| r.waker.take());
+            effects.wakers.extend(wakers);
+            let open = inner.is_open();
+            if open {
+                reader.settle(Err(StreamError::ReaderReleased));
+            }
+            (released, open)
+        });
+        if open {
+            reader.wake();
+        }
+    }
+
     /// Lets the reads whose buffers the source still has go on without them.
     pub(crate) fn give_up_lent_buffers(&self) {
         self.update(|inner, effects| {
@@ -608,8 +669,12 @@ impl ByteStreamState {
         self.ready_wakers.slot()
     }
 
+    /// Puts back the chunk that a read got last.
     pub(crate) fn unread(&self, bytes: Bytes) {
-        self.update(|inner, effects| inner.unread(bytes, effects));
+        self.update(|inner, effects| {
+            let place = inner.last_place;
+            inner.put_back([Chunk { bytes, place }], effects);
+        });
     }
 
     pub(crate) fn poll_ready(
@@ -640,93 +705,119 @@ impl ByteStreamState {
         self.inner.lock().ready_waiting -= 1;
     }
 
-    pub(crate) async fn closed(&self) -> StreamResult<()> {
-        let waiter = self.closed_wakers.slot();
-        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
-    }
-
-    pub(crate) async fn read_into(self: &SharedPtr<Self>, buf: &mut [u8]) -> StreamResult<usize> {
-        let mut read = ByteRead::new(self.clone());
-        poll_fn(|cx| read.poll_read_into(cx, buf)).await
-    }
-
-    pub(crate) async fn read_owned(
-        self: &SharedPtr<Self>,
-        buf: BytesMut,
-    ) -> StreamResult<(BytesMut, usize)> {
-        if buf.is_empty() {
-            return Err(StreamError::InvalidArgument(
-                "read_owned() fills the length of its buffer, which is 0; use BytesMut::zeroed(n)",
-            ));
-        }
-        let mut read = ByteRead::new(self.clone());
-        let mut buf = Some(buf);
-        poll_fn(|cx| read.poll_read_owned(cx, &mut buf)).await
+    pub(crate) fn closed(self: &SharedPtr<Self>) -> impl Future<Output = StreamResult<()>> + use<> {
+        let state = self.clone();
+        let waiter = state.closed_wakers.slot();
+        poll_fn(move |cx| waiter.poll_until(cx, || state.outcome()))
     }
 }
 
 /// One read of a byte stream.
 ///
-/// It takes its place in line when it first has to wait. Dropping it gives that place up, and puts
-/// any bytes that had come for it back in the queue, ahead of all that came after them.
+/// It takes what is queued, or its place in line, when it is made. Dropping it gives that place up,
+/// and puts any bytes that had come for it back in the queue, ahead of all that came after them.
 pub(crate) struct ByteRead {
     stream: SharedPtr<ByteStreamState>,
-    /// Its place in line, while it has one.
-    id: Option<u64>,
+    progress: Progress,
+    /// It has its bytes, but lets other tasks run at its first poll.
+    yields: bool,
+    polled: bool,
+}
+
+enum Progress {
+    /// Waits under this id, or has its bytes in `delivered`.
+    InLine(u64),
+    /// Was over as soon as it was made.
+    Settled(StreamResult<Arrival>),
+    Finished,
 }
 
 impl ByteRead {
-    pub(crate) fn new(stream: SharedPtr<ByteStreamState>) -> Self {
-        Self { stream, id: None }
+    /// Reads one chunk.
+    pub(crate) fn chunk(stream: SharedPtr<ByteStreamState>) -> Self {
+        Self::begin(stream, Extent::Chunk, None)
     }
 
-    /// `take` runs if the read can take from the queue at once. Otherwise it waits for up to `max`
-    /// bytes, and `buffer` waits with it.
-    fn poll<R>(
-        &mut self,
-        cx: &mut Context<'_>,
-        max: usize,
-        buffer: &mut Option<BytesMut>,
-        take: impl FnOnce(&mut ByteInner, &mut Effects, &mut Option<BytesMut>) -> R,
-    ) -> Poll<StreamResult<Arrival<R>>> {
-        let mut waker = Some(cx.waker().clone());
-        let arrival = self.stream.update(|inner, effects| {
-            if let Some(id) = self.id {
-                return inner.poll_waiting(id, &mut waker, effects);
-            }
+    /// Reads up to `max` bytes, for a buffer that is there when the read is polled.
+    pub(crate) fn bytes(stream: SharedPtr<ByteStreamState>, max: usize) -> Self {
+        Self::begin(stream, Extent::Bytes(max), None)
+    }
+
+    /// Reads into a buffer that the source may be lent.
+    pub(crate) fn owned(stream: SharedPtr<ByteStreamState>, buffer: BytesMut) -> Self {
+        Self::begin(stream, Extent::Bytes(buffer.len()), Some(buffer))
+    }
+
+    fn begin(
+        stream: SharedPtr<ByteStreamState>,
+        extent: Extent,
+        mut buffer: Option<BytesMut>,
+    ) -> Self {
+        let mut yields = false;
+        let progress = stream.update(|inner, effects| {
             if let State::Errored(err) = &inner.state {
-                return Poll::Ready(Err(err.clone()));
+                return Progress::Settled(Err(err.clone()));
             }
-            if inner.queue.is_empty() {
-                if matches!(inner.state, State::Closed) {
-                    return Poll::Ready(Ok(Arrival::Eof(buffer.take())));
-                }
-            } else if inner.waiting.is_empty() && inner.taken_at_once < REQUESTS_PER_POLL {
-                inner.taken_at_once += 1;
-                let taken = take(inner, effects, buffer);
-                inner.close_if_drained(effects);
-                inner.request_pull(effects);
-                return Poll::Ready(Ok(Arrival::Taken(taken)));
+            if inner.queue.is_empty() && matches!(inner.state, State::Closed) {
+                return Progress::Settled(Ok(Arrival::Eof(buffer.take())));
             }
             let id = inner.next_read;
             inner.next_read += 1;
-            self.id = Some(id);
-            let read = WaitingRead {
-                max,
-                buffer: buffer.take().map_or(ReadBuffer::None, ReadBuffer::Held),
-                waker: waker.take(),
+            let progress = if inner.waiting.is_empty()
+                && let Some(delivery) = inner.take(id, extent, &mut buffer)
+            {
+                inner.close_if_drained(effects);
+                yields = inner.has_to_yield();
+                Progress::Settled(Ok(Arrival::Delivered(delivery)))
+            } else {
+                let read = WaitingRead {
+                    extent,
+                    buffer: buffer.take().map_or(ReadBuffer::None, ReadBuffer::Held),
+                    waker: None,
+                };
+                inner.waiting.insert(id, read);
+                Progress::InLine(id)
             };
-            inner.waiting.insert(id, read);
-            inner.taken_at_once = 0;
-            // Gives a read that waits only to let other tasks run its bytes now, and wakes it.
-            inner.serve(effects);
             inner.request_pull(effects);
-            Poll::Pending
+            progress
         });
-        if arrival.is_ready() {
-            self.id = None;
+        Self {
+            stream,
+            progress,
+            yields,
+            polled: false,
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<Arrival>> {
+        if mem::take(&mut self.yields) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let first_poll = !mem::replace(&mut self.polled, true);
+        let id = match mem::replace(&mut self.progress, Progress::Finished) {
+            Progress::Settled(result) => return Poll::Ready(result),
+            Progress::InLine(id) => id,
+            Progress::Finished => unreachable!("a read is not polled after its end"),
+        };
+        let mut waker = Some(cx.waker().clone());
+        let arrival = self.stream.update(|inner, effects| {
+            // Another thread can have brought the bytes since the read was made.
+            if first_poll && inner.delivered.contains_key(&id) && inner.has_to_yield() {
+                effects.wakers.extend(waker.take());
+                return Poll::Pending;
+            }
+            inner.poll_waiting(id, &mut waker, effects)
+        });
+        if arrival.is_pending() {
+            self.progress = Progress::InLine(id);
         }
         arrival
+    }
+
+    fn put_back(&self, chunks: impl IntoIterator<Item = Chunk>) {
+        self.stream
+            .update(|inner, effects| inner.put_back(chunks, effects));
     }
 
     /// Reads one chunk, whole. `None` is the end of the stream.
@@ -734,86 +825,90 @@ impl ByteRead {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<StreamResult<Option<Bytes>>> {
-        let arrival = self.poll(cx, usize::MAX, &mut None, |inner, _, _| {
-            inner.take_chunk(usize::MAX)
-        });
-        Poll::Ready(Ok(match ready!(arrival)? {
-            Arrival::Taken(chunk) => chunk.map(|chunk| chunk.bytes),
-            Arrival::Delivered(delivery) => Some(delivery.into_chunk().bytes),
+        Poll::Ready(Ok(match ready!(self.poll(cx))? {
+            Arrival::Delivered(delivery) => {
+                let mut chunks = delivery.into_chunks().peekable();
+                let first = chunks.next();
+                // An AsyncRead caller can have begun the read, across chunks.
+                if chunks.peek().is_some() {
+                    self.put_back(chunks);
+                }
+                first.map(|chunk| chunk.bytes)
+            }
             Arrival::Eof(_) => None,
         }))
     }
 
-    /// Reads into the front of `buf`. 0 is the end of the stream, unless `buf` is empty.
+    /// Reads into the front of `buf`, which must not be empty. 0 is the end of the stream.
     pub(crate) fn poll_read_into(
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<StreamResult<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let arrival = self.poll(cx, buf.len(), &mut None, |inner, effects, _| {
-            inner.drain_into(buf, effects)
-        });
-        Poll::Ready(Ok(match ready!(arrival)? {
-            Arrival::Taken(len) => len,
+        Poll::Ready(Ok(match ready!(self.poll(cx))? {
             Arrival::Delivered(delivery) => {
-                let mut chunk = delivery.into_chunk();
-                // An AsyncRead caller may come back with a smaller buffer than it waited with.
-                let len = chunk.bytes.len().min(buf.len());
-                buf[..len].copy_from_slice(&chunk.split_to(len).bytes);
-                if !chunk.bytes.is_empty() {
-                    self.stream
-                        .update(|inner, effects| inner.put_back(chunk, effects));
+                let mut filled = 0;
+                let mut left_over = Vec::new();
+                for mut chunk in delivery.into_chunks() {
+                    let len = chunk.bytes.len().min(buf.len() - filled);
+                    buf[filled..filled + len].copy_from_slice(&chunk.split_to(len).bytes);
+                    filled += len;
+                    if !chunk.bytes.is_empty() {
+                        left_over.push(chunk);
+                    }
                 }
-                len
+                // An AsyncRead caller may come back with a smaller buffer than it waited with.
+                if !left_over.is_empty() {
+                    self.put_back(left_over);
+                }
+                filled
             }
             Arrival::Eof(_) => 0,
         }))
     }
 
-    /// Reads into the front of the buffer in `buf`, which is handed back with the result.
-    fn poll_read_owned(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut Option<BytesMut>,
-    ) -> Poll<StreamResult<(BytesMut, usize)>> {
-        let max = buf.as_ref().map_or(0, |buf| buf.len());
-        let arrival = self.poll(cx, max, buf, |inner, effects, buf| {
-            let mut buf = buf.take().unwrap_or_default();
-            let len = inner.drain_into(&mut buf, effects);
-            (buf, len)
-        });
-        Poll::Ready(Ok(match ready!(arrival)? {
-            Arrival::Taken(filled) => filled,
-            Arrival::Delivered(Delivery::Queued { chunk, buffer }) => {
-                let bytes = chunk.bytes;
-                let len = bytes.len();
-                let buffer = match buffer {
-                    Some(mut buffer) => {
-                        buffer[..len].copy_from_slice(&bytes);
-                        buffer
-                    }
-                    None => BytesMut::from(bytes),
-                };
+    /// Reads into the buffer that the read was made with, and hands it back cut to what was read.
+    pub(crate) fn poll_read_owned(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<BytesMut>> {
+        let (mut buffer, len) = match ready!(self.poll(cx))? {
+            Arrival::Delivered(Delivery::Queued {
+                chunk,
+                more,
+                buffer: Some(mut buffer),
+            }) => {
+                let mut len = 0;
+                for Chunk { bytes, .. } in iter::once(chunk).chain(more) {
+                    buffer[len..len + bytes.len()].copy_from_slice(&bytes);
+                    len += bytes.len();
+                }
                 (buffer, len)
+            }
+            // The source never gave the buffer back. The read had waited, so there is one chunk.
+            Arrival::Delivered(Delivery::Queued { chunk, .. }) => {
+                let len = chunk.bytes.len();
+                (BytesMut::from(chunk.bytes), len)
             }
             Arrival::Delivered(Delivery::Filled { buffer, len, .. }) => (buffer, len),
             Arrival::Eof(buffer) => (buffer.unwrap_or_default(), 0),
-        }))
+        };
+        buffer.truncate(len);
+        Poll::Ready(Ok(buffer))
     }
 }
 
 impl Drop for ByteRead {
     fn drop(&mut self) {
-        let Some(id) = self.id else {
-            return;
+        let id = match mem::replace(&mut self.progress, Progress::Finished) {
+            Progress::InLine(id) => id,
+            Progress::Settled(Ok(Arrival::Delivered(delivery))) => {
+                self.put_back(delivery.into_chunks());
+                return;
+            }
+            Progress::Settled(_) | Progress::Finished => return,
         };
         // Bound to a name so that its waker drops after the lock is released.
         let _removed = self.stream.update(|inner, effects| {
             if let Some(delivery) = inner.delivered.remove(&id) {
-                inner.put_back(delivery.into_chunk(), effects);
+                inner.put_back(delivery.into_chunks(), effects);
                 return None;
             }
             let removed = inner.waiting.remove(&id);

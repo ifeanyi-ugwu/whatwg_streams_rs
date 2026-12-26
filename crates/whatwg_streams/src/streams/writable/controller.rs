@@ -2,8 +2,12 @@ use super::super::error::StreamError;
 use super::super::platform::SharedPtr;
 use super::super::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use super::Completion;
-use futures::channel::mpsc::UnboundedSender;
+use futures::task::AtomicWaker;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Context;
 
 pub(super) struct ControllerMsg {
     /// How many writes and closes the stream had accepted by then.
@@ -21,10 +25,10 @@ pub(super) enum Failure {
     },
 }
 
-/// Counts what has been asked of the stream.
+/// Counts what has been asked of the stream, and carries its errors and aborts to the task.
 ///
-/// Writes, flushes and the close reach the task through another channel than errors and aborts do. The
-/// counts tell the task which of them came before a failure.
+/// Writes, flushes and the close reach the task through a channel. The counts tell the task which of
+/// them came before a failure.
 #[derive(Clone, Default)]
 pub(super) struct Requests(SharedPtr<Counts>);
 
@@ -34,8 +38,42 @@ struct Counts {
     accepted: AtomicU64,
     /// Those, and the flushes. Counted right before each is sent.
     commands: AtomicU64,
-    /// Errors and aborts. Counted right before each is sent.
-    failures: AtomicU64,
+    /// No waker is woken and no error is dropped under this lock. Either can run user code that calls
+    /// back into the stream.
+    failures: Mutex<Failures>,
+    task: AtomicWaker,
+}
+
+/// Errors and aborts.
+///
+/// `failing` and `messages` change together. A caller that sees the stream fail can ask for something
+/// next, and the task has to find the failure ahead of it.
+#[derive(Default)]
+struct Failures {
+    failing: Failing,
+    messages: VecDeque<ControllerMsg>,
+    /// How many have gone into `messages`.
+    sent: u64,
+    /// The task takes no more messages.
+    task_gone: bool,
+}
+
+/// What the first failure fails the stream with. New calls see it before the task does.
+#[derive(Default)]
+enum Failing {
+    #[default]
+    No,
+    With(StreamError),
+    /// The stream has ended, and its state says how.
+    Over,
+}
+
+impl Failures {
+    fn fail_with(&mut self, error: &StreamError) {
+        if let Failing::No = self.failing {
+            self.failing = Failing::With(error.clone());
+        }
+    }
 }
 
 impl Requests {
@@ -52,8 +90,77 @@ impl Requests {
         self.0.commands.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub(super) fn is_failing(&self) -> bool {
+        matches!(self.0.failures.lock().failing, Failing::With(_))
+    }
+
+    pub(super) fn failure(&self) -> Option<StreamError> {
+        match &self.0.failures.lock().failing {
+            Failing::With(error) => Some(error.clone()),
+            Failing::No | Failing::Over => None,
+        }
+    }
+
+    fn send(&self, failure: Failure) -> StreamResult<()> {
+        let mut failures = self.0.failures.lock();
+        if failures.task_gone {
+            return Err(StreamError::TaskDropped);
+        }
+        match &failure {
+            Failure::Error(error) => failures.fail_with(error),
+            Failure::Abort { reason, .. } => {
+                failures.fail_with(reason.as_ref().unwrap_or(&StreamError::Aborted));
+            }
+        }
+        failures.sent += 1;
+        failures.messages.push_back(ControllerMsg {
+            after: self.accepted(),
+            commands: self.0.commands.load(Ordering::Acquire),
+            failure,
+        });
+        drop(failures);
+        self.0.task.wake();
+        Ok(())
+    }
+
+    /// The next failure for the task to handle. Without one, the task is woken when it comes.
+    pub(super) fn next_failure(&self, cx: &mut Context<'_>) -> Option<ControllerMsg> {
+        let next = || self.0.failures.lock().messages.pop_front();
+        next().or_else(|| {
+            self.0.task.register(cx.waker());
+            // Checked again because a message may have come before the waker was in place.
+            next()
+        })
+    }
+
+    /// How many errors and aborts have been sent.
     pub(super) fn failures(&self) -> u64 {
-        self.0.failures.load(Ordering::Acquire)
+        self.0.failures.lock().sent
+    }
+
+    /// Fails the stream with the error of a sink call, for a task that has handled this many failures.
+    /// Returns false if there are more, which came first.
+    pub(super) fn sink_failed(&self, error: &StreamError, handled: u64) -> bool {
+        let mut failures = self.0.failures.lock();
+        let first = failures.sent == handled;
+        if first {
+            failures.fail_with(error);
+        }
+        first
+    }
+
+    /// Lets go of the failure, whose state the stream has by now.
+    pub(super) fn stream_ended(&self) {
+        // Bound to a name so that it drops after the lock is released, because that runs user code.
+        let _failing = mem::replace(&mut self.0.failures.lock().failing, Failing::Over);
+    }
+
+    /// Refuses failures from now on. Those that the task has not handled are dropped with the result.
+    pub(super) fn task_ended(&self) -> VecDeque<ControllerMsg> {
+        let mut failures = self.0.failures.lock();
+        failures.task_gone = true;
+        failures.fail_with(&StreamError::TaskDropped);
+        mem::take(&mut failures.messages)
     }
 }
 
@@ -62,7 +169,6 @@ impl Requests {
 /// A clone can be kept outside the sink.
 #[derive(Clone)]
 pub struct WritableStreamDefaultController {
-    tx: UnboundedSender<ControllerMsg>,
     requests: Requests,
     abort: AbortController,
 }
@@ -70,9 +176,8 @@ pub struct WritableStreamDefaultController {
 debug_by_name!(WritableStreamDefaultController);
 
 impl WritableStreamDefaultController {
-    pub(super) fn new(sender: UnboundedSender<ControllerMsg>, requests: Requests) -> Self {
+    pub(super) fn new(requests: Requests) -> Self {
         Self {
-            tx: sender,
             requests,
             abort: AbortController::new(),
         }
@@ -84,22 +189,7 @@ impl WritableStreamDefaultController {
     ///
     /// Does nothing if the stream has already closed or errored.
     pub fn error(&self, error: StreamError) {
-        // ignore send failure if receiver is dropped
-        let _ = self.send(Failure::Error(error));
-    }
-
-    fn send(&self, failure: Failure) -> StreamResult<()> {
-        let after = self.requests.accepted();
-        let counts = &self.requests.0;
-        let commands = counts.commands.load(Ordering::Acquire);
-        counts.failures.fetch_add(1, Ordering::AcqRel);
-        self.tx
-            .unbounded_send(ControllerMsg {
-                after,
-                commands,
-                failure,
-            })
-            .map_err(|_| StreamError::TaskDropped)
+        let _task_gone = self.requests.send(Failure::Error(error));
     }
 
     pub(super) fn send_abort(
@@ -107,7 +197,7 @@ impl WritableStreamDefaultController {
         reason: Option<StreamError>,
         completion: Completion,
     ) -> StreamResult<()> {
-        self.send(Failure::Abort { reason, completion })
+        self.requests.send(Failure::Abort { reason, completion })
     }
 
     /// The signal that fires when the stream is aborted, while the sink still has a call running.

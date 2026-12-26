@@ -33,6 +33,12 @@ pub enum StreamError {
     /// The readable side of a transform ends with this if the writable side was
     /// dropped without a `close()`.
     WritableDropped,
+    /// The reader was released or dropped while the call was waiting. A read that fails with this has taken
+    /// nothing: the chunk goes to whoever reads the stream next.
+    ReaderReleased,
+    /// The writer was released or dropped during a wait of its `ready()` or `closed()`. The stream goes on
+    /// with the writes it has accepted.
+    WriterReleased,
     /// A call was given a value it cannot take. The text says which and why.
     InvalidArgument(&'static str),
     /// The task that drives the stream panicked, or its runtime dropped it.
@@ -49,6 +55,11 @@ pub enum StreamError {
 pub struct OtherError(pub(crate) SharedPtr<DynError>);
 
 impl OtherError {
+    /// The wrapped error, if it is an `E`. [`StreamError::downcast_ref`] does the same without a match.
+    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
+        self.wrapped().downcast_ref()
+    }
+
     pub(crate) fn wrapped(&self) -> &(dyn Error + 'static) {
         wrapped_error(&*self.0)
     }
@@ -124,7 +135,7 @@ impl StreamError {
     /// ```
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
         match self {
-            StreamError::Other(e) => e.wrapped().downcast_ref(),
+            StreamError::Other(e) => e.downcast_ref(),
             _ => None,
         }
     }
@@ -203,6 +214,12 @@ impl fmt::Display for StreamError {
                 f,
                 "The writable side of the transform stream was dropped without being closed"
             ),
+            StreamError::ReaderReleased => {
+                write!(f, "The reader was released before the call was over")
+            }
+            StreamError::WriterReleased => {
+                write!(f, "The writer was released before the wait was over")
+            }
             StreamError::InvalidArgument(problem) => f.write_str(problem),
             StreamError::TaskDropped => write!(f, "Stream task was dropped"),
             StreamError::Other(err) => fmt::Display::fmt(err, f),

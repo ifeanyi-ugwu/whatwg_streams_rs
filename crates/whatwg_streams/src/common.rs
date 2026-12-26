@@ -9,6 +9,9 @@ use std::{rc::Rc, sync::Arc};
 /// A stream that is `Send` takes only strategies that are `Send + Sync`. Whoever enqueues a chunk measures
 /// it, and two threads can do that at the same time. State of its own goes in an atomic or a `Mutex`.
 /// The streams of `whatwg_streams::local` take any strategy.
+///
+/// A strategy that is chosen at run time goes in a `Box<dyn QueuingStrategy<T> + Send + Sync>`. An `Arc` or
+/// an `Rc` gives one strategy, with its state, to several streams.
 pub trait QueuingStrategy<T> {
     /// The size of a chunk. Called when the chunk is enqueued, and again if a read or a pipe that was
     /// given up puts it back.
@@ -17,6 +20,36 @@ pub trait QueuingStrategy<T> {
     fn size(&self, chunk: &T) -> usize;
     /// The queued size at which the stream asks for no more. Read once, when the stream is built.
     fn high_water_mark(&self) -> usize;
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Box<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Arc<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
+}
+
+impl<T, S: QueuingStrategy<T> + ?Sized> QueuingStrategy<T> for Rc<S> {
+    fn size(&self, chunk: &T) -> usize {
+        (**self).size(chunk)
+    }
+
+    fn high_water_mark(&self) -> usize {
+        (**self).high_water_mark()
+    }
 }
 
 /// Counts chunks: the size of each is 1.
@@ -42,7 +75,7 @@ impl<T> QueuingStrategy<T> for CountQueuingStrategy {
     }
 }
 
-/// Counts bytes, for chunks that know their length.
+/// Counts bytes, for any chunk that is `AsRef<[u8]>`: `Bytes`, `BytesMut`, `Vec<u8>`, `String`, and the like.
 ///
 /// A byte stream counts bytes already, and takes a mark through
 /// `ReadableStreamBuilder::high_water_mark` instead.
@@ -58,39 +91,9 @@ impl ByteLengthQueuingStrategy {
     }
 }
 
-impl QueuingStrategy<Bytes> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &Bytes) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<Vec<u8>> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &Vec<u8>) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<String> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &String) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<&[u8]> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &&[u8]) -> usize {
-        chunk.len()
+impl<T: AsRef<[u8]>> QueuingStrategy<T> for ByteLengthQueuingStrategy {
+    fn size(&self, chunk: &T) -> usize {
+        chunk.as_ref().len()
     }
 
     fn high_water_mark(&self) -> usize {
@@ -112,7 +115,7 @@ impl QueuingStrategy<&[u8]> for ByteLengthQueuingStrategy {
 /// The end of the stream needs no space. Once the source has closed, a branch that has taken every
 /// chunk ends even if the other one is full. A source that closes only when it is pulled again
 /// after its last chunk has not closed yet, and that pull waits for space like any other.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackpressureMode {
     /// Matches the behavior of `ReadableStream.prototype.tee()` in the WHATWG Streams spec.

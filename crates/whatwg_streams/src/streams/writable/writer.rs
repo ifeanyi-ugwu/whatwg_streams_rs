@@ -1,7 +1,7 @@
 use super::super::error::StreamError;
 use super::super::platform::{MaybeSend, SharedPtr};
-use super::super::shared::{StreamResult, debug_by_name};
-use super::WritableStream;
+use super::super::shared::{Release, StreamResult, debug_by_name};
+use super::{Shared, WritableStream};
 use futures::future::poll_fn;
 use std::{error::Error, fmt, future::Future};
 
@@ -33,21 +33,43 @@ use std::{error::Error, fmt, future::Future};
 /// }
 /// ```
 pub struct WritableStreamDefaultWriter<T: MaybeSend + 'static> {
+    /// Declared before `stream`, so that it drops first. The waits hear of the writer's end before the
+    /// stream can end because of it.
+    waits: WriterWaits<T>,
     stream: WritableStream<T>,
+}
+
+/// Settles the waits of a writer when it is dropped, and the writer with it.
+struct WriterWaits<T> {
+    shared: SharedPtr<Shared<T>>,
+    closed: Release,
+    ready: Release,
+}
+
+impl<T> Drop for WriterWaits<T> {
+    fn drop(&mut self) {
+        self.shared.release_writer(&self.closed, &self.ready);
+    }
 }
 
 debug_by_name!([T: MaybeSend + 'static] WritableStreamDefaultWriter<T>);
 
 impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     pub(super) fn new(stream: WritableStream<T>) -> Self {
-        Self { stream }
+        let waits = WriterWaits {
+            shared: SharedPtr::clone(&stream.handle.shared),
+            closed: Release::default(),
+            ready: Release::default(),
+        };
+        Self { waits, stream }
     }
 
     /// Write a chunk to the stream by immediately enqueueing it for writing.
     ///
     /// This method sends the chunk to the stream's internal queue immediately and returns
     /// a future that resolves when the write has been fully processed by the sink.
-    /// Awaiting this method ensures the write completes before proceeding.
+    /// Awaiting this method ensures the write completes before proceeding. Dropping the future does not
+    /// take the chunk back.
     ///
     /// # Important
     ///
@@ -212,12 +234,29 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// If the stream fails or is aborted first, this rejects when the sink has finished the call
     /// in progress and, after an abort, [`WritableSink::abort`](super::WritableSink::abort). It
     /// rejects at once if that `abort` is already running.
-    pub async fn close(&self) -> StreamResult<()> {
-        self.stream.handle.close().await
+    ///
+    /// The close is requested by the call itself, as a [`write()`](Self::write) is. Writes made after
+    /// the call are refused, and dropping the future does not take the close back:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// # use whatwg_streams::{StreamError, WritableStreamDefaultWriter};
+    /// fn finish(writer: &WritableStreamDefaultWriter<u32>) {
+    ///     drop(writer.close());
+    ///     assert_eq!(writer.enqueue(1), Err(StreamError::Closing));
+    /// }
+    /// ```
+    ///
+    /// `tokio::select!` makes the call of a branch whose `if` is false too, and only then leaves its future
+    /// alone. `_ = writer.close(), if done` therefore closes the stream whatever `done` is.
+    /// `async { writer.close().await }` in its place makes the call when it is first polled.
+    pub fn close(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.close()
     }
 
-    /// Wait until every chunk currently enqueued (and any chunk in-flight) has been
-    /// processed by the underlying sink.
+    /// Wait until every chunk enqueued before the call (and any chunk in-flight) has been
+    /// processed by the underlying sink. Chunks enqueued after the call are not waited for, even if
+    /// the future has not been polled yet.
     ///
     /// Unlike [`close()`], this does not tear the stream down — the writer remains
     /// usable after `flush` returns. Use this when a long-lived producer needs a
@@ -237,15 +276,19 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// [`close()`]: Self::close
     /// [`ready()`]: Self::ready
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
-    pub async fn flush(&self) -> StreamResult<()> {
-        self.stream.flush().await
+    pub fn flush(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.flush()
     }
 
-    /// Abort the stream asynchronously with an optional reason.
+    /// Abort the stream with an optional reason. The stream takes no more chunks from the call on, and
+    /// dropping the future does not take the abort back.
     ///
     /// See [`WritableStream::abort`] for what this does to work in progress.
-    pub async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.stream.handle.abort(reason).await
+    pub fn abort(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        self.stream.handle.abort(reason)
     }
 
     /// How much more the stream can take before its queue is full, or a negative value if it holds
@@ -260,30 +303,42 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
 
     /// Waits until the queue has room, or reports why it never will.
     ///
-    /// The future does not keep the stream alive: if the writer is dropped first, it resolves with
-    /// [`StreamError::TaskDropped`] once the stream's task ends.
+    /// The future does not borrow the writer. If the writer is released or dropped before there is room, the
+    /// future fails with [`StreamError::WriterReleased`].
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
-        self.stream.handle.ready()
+        self.waits.ready.or_else(self.stream.handle.ready())
     }
 
     /// Waits until the stream has closed, or reports the error that ended it.
     ///
     /// By then the sink has finished every call made to it. After a failure that includes the
     /// write in progress, and [`WritableSink::abort`](super::WritableSink::abort) if the stream was
-    /// aborted, so a sink that never returns keeps this pending. [`ready()`](Self::ready) reports the failure at once.
+    /// aborted, so a sink that never returns keeps this pending. [`ready()`](Self::ready) reports the failure
+    /// at once.
     ///
-    /// The future does not keep the stream alive, as with [`ready()`](Self::ready).
+    /// The future does not borrow the writer. If the writer is released or dropped before the stream has
+    /// ended, the future fails with [`StreamError::WriterReleased`], even after a `close()`. The future of
+    /// [`close()`](Self::close) itself has the outcome either way.
+    ///
+    /// A task that watches for the end can therefore hold a share of the writer, in an `Arc` or an `Rc`.
+    /// That share keeps the stream open. If the producers drop theirs without a `close()` or an
+    /// [`abort()`](Self::abort), the stream never ends and the task waits for ever.
     pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
         let shared = SharedPtr::clone(&self.stream.handle.shared);
         let waiter = shared.closed_wakers.slot();
-        poll_fn(move |cx| shared.poll_closed(&waiter, cx))
+        let wait = poll_fn(move |cx| shared.poll_closed(&waiter, cx));
+        self.waits.closed.or_else(wait)
     }
 
     /// Gives the stream back, for another writer, a pipe or a plain `close()`.
     ///
-    /// Futures that this writer has returned go on as before, and so do the writes it has queued.
+    /// The writes that this writer has queued go on as before, and so do its futures, except those of
+    /// [`ready()`](Self::ready) and [`closed()`](Self::closed). One that still waits fails with
+    /// [`StreamError::WriterReleased`].
     pub fn release_lock(self) -> WritableStream<T> {
-        self.stream
+        let Self { waits, stream } = self;
+        drop(waits);
+        stream
     }
 }
 

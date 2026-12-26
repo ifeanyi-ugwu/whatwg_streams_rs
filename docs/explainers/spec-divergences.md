@@ -331,3 +331,59 @@ allocating a chunk of its own. It adds cases that the tee does not have today:
 **Verdict:** the bytes and their order are the same. One saved copy does not pay for the new cases. It
 is worth another look if the copy shows up in a profile. No public signature stands in the way. Pinned
 by `a_byte_tee_lends_its_source_no_buffer`.
+
+## 12. Readers: dropping one releases it, and ends the stream
+
+`read()` returns a future that does not borrow the reader, so the reader can go while a read is still
+waiting. **What happens to the read, and to the stream?**
+
+| | a read that waits | the stream |
+| --- | --- | --- |
+| Spec, `releaseLock()` | rejects with a `TypeError` | open, and its next chunk goes to the next reader |
+| This impl, `release_lock()` | fails with `StreamError::ReaderReleased` | the same |
+| Spec, no reference to the reader is left | goes on, as the stream still refers to the reader | open |
+| This impl, reader dropped | fails with `StreamError::ReaderReleased` | ends, and its source is dropped |
+
+**Why dropping differs:** a reader is the only handle to its stream, so nobody can read any more once it is
+gone ([ADR 0003](../adr/0003-consuming-readers-and-writers.md)). JavaScript cannot tell that a program has let
+go of a reader. If a read kept the stream alive, a forgotten future would hold the source open.
+
+**A read that has its chunk still returns it**, as a promise that is fulfilled does in the spec. If its future
+is dropped instead, the chunk goes back to where it was in the queue, also when another reader has the
+stream by then.
+
+**`closed()` and `ready()` follow the same rule.** One that waits when its reader goes fails with
+`ReaderReleased`, as the spec rejects the closed promise. If the stream had ended before that, it reports the
+end. The spec has no `ready()` on a reader.
+
+**What it means for a caller:** keep the reader until its reads are over, or treat `ReaderReleased` as the end
+of a read that nobody waits for.
+
+**Verdict:** no chunk is lost. Pinned by `a_waiting_read_fails_and_leaves_its_chunk`,
+`a_waiting_byte_read_fails_and_leaves_its_bytes`, `a_chunk_that_a_pipe_gives_back_finds_its_place` and
+`a_wait_fails_with_its_reader`.
+
+## 13. Writers: dropping one ends the waits, and the stream takes no more
+
+The futures of a writer do not borrow it either. **What happens to them when the writer goes?**
+
+| | `ready()` and `closed()` that wait | the stream |
+| --- | --- | --- |
+| Spec, `releaseLock()` | reject with a `TypeError` | open for the next writer |
+| This impl, `release_lock()` | fail with `StreamError::WriterReleased` | the same |
+| Spec, no reference to the writer is left | go on, as the stream still refers to the writer | open |
+| This impl, writer dropped | fail with `StreamError::WriterReleased` | writes what it has accepted, and drops its sink |
+
+**A wait that was over reports that.** If the stream had ended, or if there was room, the future says so when
+it is polled, as a settled promise does. A `closed()` that waits while the sink is still closing or aborting
+fails, in the spec as well.
+
+**The other futures go on.** `write()`, `flush()`, `close()` and `abort()` report what the sink does.
+`enqueue_when_ready()` borrows the writer, which therefore cannot go before it.
+
+**What it means for a caller:** a task that watches `closed()` has to share the writer, in an `Arc` or an `Rc`.
+Its share keeps the stream open. If the producers drop theirs without a `close()` or an `abort()`, the task waits
+for ever.
+
+**Verdict:** no accepted chunk is lost. Pinned by `a_wait_fails_with_its_writer`,
+`a_wait_that_was_over_reports_that` and `a_wait_does_not_outlast_its_writer_while_the_stream_ends`.

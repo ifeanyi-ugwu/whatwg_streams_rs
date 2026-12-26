@@ -36,8 +36,8 @@ A reason is an `Option<StreamError>`, in every place that takes or returns one:
 fn cancel(&mut self, reason: Option<StreamError>) -> impl Future<Output = StreamResult<()>>;
 
 // Streams, readers and writers.
-async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()>;
-async fn abort(&self, reason: Option<StreamError>) -> StreamResult<()>;
+fn cancel(&self, reason: Option<StreamError>) -> impl Future<Output = StreamResult<()>>;
+fn abort(&self, reason: Option<StreamError>) -> impl Future<Output = StreamResult<()>>;
 
 impl AbortController { fn abort(&self, reason: Option<StreamError>); }
 impl AbortSignal { fn reason(&self) -> Option<StreamError>; }
