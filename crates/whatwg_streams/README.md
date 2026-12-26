@@ -229,7 +229,7 @@ async fn main() {
 future reports the outcome, and dropping it does not take the call back. A `read` whose
 future is dropped leaves its chunk for the next one.
 
-`try_enqueue` queues a chunk only if there is room for it, and gives it back otherwise.
+`try_enqueue` queues a chunk only if there is room, and gives it back otherwise.
 
 ## Transform streams
 

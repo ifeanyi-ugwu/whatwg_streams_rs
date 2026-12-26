@@ -193,12 +193,13 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
         Ok(self.stream.handle.submit_write(chunk, None)?)
     }
 
-    /// Enqueues a chunk as [`enqueue()`](Self::enqueue) does if the queue has room for all of it, and
-    /// hands it back otherwise. For code that cannot wait, such as a callback, and that would rather
-    /// drop or keep a chunk than let the queue grow.
+    /// Enqueues a chunk as [`enqueue()`](Self::enqueue) does if the queue has any room, and hands it back
+    /// otherwise. For code that cannot wait, such as a callback, and that would rather drop or keep a chunk
+    /// than let the queue grow.
     ///
-    /// The room is taken in the same step as it is checked, so this never takes the queue past its
-    /// high-water mark, however many producers share the writer.
+    /// The room is taken in the same step as it is found, so producers that share the writer keep to the
+    /// mark between them, on one thread or on several. The queue passes it by less than the size of one
+    /// chunk, and never if every chunk has a size of 1.
     ///
     /// ```
     /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
@@ -214,14 +215,36 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// }
     /// ```
     ///
-    /// A chunk larger than the high-water mark never fits, however empty the queue is. With a mark of 0
-    /// that is every chunk that has a size. To wait until a chunk is taken, use
-    /// [`enqueue_when_ready()`](Self::enqueue_when_ready).
+    /// Any room will do, as with [`ready()`](Self::ready) and
+    /// [`enqueue_when_ready()`](Self::enqueue_when_ready): a chunk larger than what is left, or than the whole
+    /// high-water mark, is still taken. With a mark of 0 there is never room.
     ///
-    /// Do not retry in a loop with [`ready()`](Self::ready) unless every chunk has a size of 1. `ready()`
-    /// resolves at once when there is any room, even if that is less than the chunk needs. The loop then
-    /// never waits, and on a current-thread runtime it keeps the stream's task from making room, so it
-    /// hangs.
+    /// To keep the chunk while waiting for room, retry after `ready()`. Another producer can take the room
+    /// first, so it takes a loop. Retry only on `Full`: a stream that is closing or closed rejects every
+    /// chunk while `ready()` returns `Ok` at once.
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// use whatwg_streams::{StreamResult, TryEnqueueError, WritableStreamDefaultWriter};
+    ///
+    /// /// Dropping this future, or an error, leaves the chunk in `slot`.
+    /// async fn send(writer: &WritableStreamDefaultWriter<String>, slot: &mut Option<String>) -> StreamResult<()> {
+    ///     while slot.is_some() {
+    ///         writer.ready().await?;
+    ///         if let Some(chunk) = slot.take() {
+    ///             match writer.try_enqueue(chunk) {
+    ///                 Ok(()) => {}
+    ///                 Err(TryEnqueueError::Full(chunk)) => *slot = Some(chunk),
+    ///                 Err(TryEnqueueError::Rejected { chunk, error }) => {
+    ///                     *slot = Some(chunk);
+    ///                     return Err(error);
+    ///                 }
+    ///             }
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
     ///
     /// **Not part of the WHATWG Streams specification**, where one thread can check `desiredSize` and
     /// then write without another write coming between.
@@ -352,7 +375,7 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
 /// chunk, which [`into_inner`](Self::into_inner) returns.
 #[derive(Clone, PartialEq, Eq)]
 pub enum TryEnqueueError<T> {
-    /// The queue has no room for the chunk now.
+    /// The queue has no room now.
     Full(T),
     /// The stream takes no more chunks: it is closing, closed or failed, or its task was dropped.
     Rejected {
@@ -386,7 +409,7 @@ impl<T> fmt::Debug for TryEnqueueError<T> {
 impl<T> fmt::Display for TryEnqueueError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Full(_) => f.write_str("The queue has no room for the chunk"),
+            Self::Full(_) => f.write_str("The queue has no room"),
             Self::Rejected { error, .. } => fmt::Display::fmt(error, f),
         }
     }

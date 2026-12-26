@@ -1,4 +1,4 @@
-//! `try_enqueue()` takes a chunk only if the queue has room for it, and gives it back otherwise.
+//! `try_enqueue()` takes a chunk only if the queue has room, and gives it back otherwise.
 
 mod support;
 
@@ -74,7 +74,7 @@ fn a_full_queue_hands_the_chunk_back() {
 }
 
 #[test]
-fn a_chunk_has_to_fit_by_its_size() {
+fn any_room_takes_a_chunk_of_any_size() {
     struct Discard;
 
     impl WritableSink<String> for Discard {
@@ -93,12 +93,54 @@ fn a_chunk_has_to_fit_by_its_size() {
     let writer = stream.get_writer();
     let full = |chunk: &str| Err(TryEnqueueError::Full(chunk.to_string()));
 
-    assert_eq!(writer.try_enqueue("123456".into()), full("123456"));
-    assert_eq!(writer.try_enqueue("123".into()), Ok(()));
-    assert_eq!(writer.try_enqueue("123".into()), full("123"));
-    assert_eq!(writer.try_enqueue("12".into()), Ok(()));
-    assert_eq!(writer.try_enqueue("".into()), Ok(()));
-    assert_eq!(writer.desired_size(), Some(0));
+    assert_eq!(writer.try_enqueue("1234".into()), Ok(()));
+    assert_eq!(writer.try_enqueue("123456".into()), Ok(()));
+    assert_eq!(writer.desired_size(), Some(-5));
+    assert_eq!(writer.try_enqueue("1".into()), full("1"));
+    assert_eq!(writer.try_enqueue("".into()), full(""));
+}
+
+/// The loop hangs a current-thread runtime if `ready()` and `try_enqueue()` disagree on what room is.
+#[test]
+fn a_retry_after_ready_waits_for_the_sink() {
+    run(|| async {
+        let sink = Gated::new();
+        sink.permits.add_permits(Semaphore::MAX_PERMITS);
+        let writer = WritableStream::builder(sink.clone())
+            .strategy(Weighted)
+            .spawn(spawn)
+            .get_writer();
+        timeout(async {
+            for n in 0..20 {
+                let mut chunk = Chunk(n);
+                loop {
+                    writer.ready().await.unwrap();
+                    match writer.try_enqueue(chunk) {
+                        Ok(()) => break,
+                        Err(TryEnqueueError::Full(refused)) => chunk = refused,
+                        Err(refused) => panic!("{refused}"),
+                    }
+                }
+            }
+            writer.close().await
+        })
+        .await
+        .unwrap();
+        assert!(sink.written.lock().unwrap().iter().copied().eq(0..20));
+    });
+}
+
+/// Every chunk is larger than the room that the first one leaves.
+struct Weighted;
+
+impl QueuingStrategy<Chunk> for Weighted {
+    fn size(&self, _: &Chunk) -> usize {
+        3
+    }
+
+    fn high_water_mark(&self) -> usize {
+        4
+    }
 }
 
 /// Each of these streams has a full queue as well, and the caller hears of the end that is permanent.

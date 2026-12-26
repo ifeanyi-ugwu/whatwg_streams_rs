@@ -19,7 +19,9 @@ under one lock.** If another caller took the room first, it waits again. There i
 room is reserved.
 
 **Any room is enough.** The queue has room while its size is below the mark, which is when `ready()` resolves in the
-standard. A chunk larger than the mark would otherwise never be taken.
+standard. A chunk larger than the mark would otherwise never be taken. `try_enqueue()` follows the same rule. If it
+asked for room for the whole chunk, a loop of `ready()` and `try_enqueue()` would spin without waiting whenever some
+room was left but not enough, and hang a current-thread runtime.
 
 **With a mark of 0 the call waits until the stream ends**, as `ready()` does.
 
@@ -42,8 +44,6 @@ Costs:
   debug build. On six workers they take about 1.6 times as long as `ready()` followed by `enqueue()`, which needs
   fewer rounds of waking because it passes the mark.
 - **`write()`, `enqueue()` and a caller's own `ready()` followed by `enqueue()` do not keep to the mark.**
-- **`ready()` is no use for retrying `try_enqueue()` with chunks larger than 1.** It resolves when there is any room, and
-  `try_enqueue()` needs room for the whole chunk. The loop then spins, and hangs a current-thread runtime.
 
 ## Alternatives rejected
 
@@ -54,9 +54,13 @@ Costs:
   cancelled, chunks from calls that nobody awaits pile up without limit, and one producer that makes such
   calls starves those that wait on `ready()`.
 - **A `reserve()` that returns a permit for one chunk.** The size of a chunk is not known before the chunk is, so a
-  permit cannot say how much room it holds.
+  permit cannot say how much room it holds, and a mark counted in bytes would not be kept. A permit that is held and
+  not used also keeps room from the other producers. A caller that has to keep its chunk until there is room can
+  retry `try_enqueue()` after `ready()`.
 
 ## Validation
+
+`a_retry_after_ready_waits_for_the_sink` in `tests/try_enqueue.rs` checks that the `try_enqueue()` loop waits.
 
 `tests/enqueue_when_ready.rs`:
 

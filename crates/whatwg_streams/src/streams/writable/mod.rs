@@ -230,21 +230,9 @@ impl<T> Shared<T> {
         Ok(self.count_accepted(&mut status, size))
     }
 
-    /// As [`accept`](Self::accept), but returns `None` if the chunk would take the queue past its
-    /// high-water mark. The check and the count share one lock, so callers on several threads cannot
-    /// take the same room.
-    fn try_accept(&self, size: usize) -> StreamResult<Option<u64>> {
-        let mut status = self.status.lock();
-        if let Some(rejection) = status.write_rejection() {
-            return Err(rejection);
-        }
-        if status.queued_size + size as u128 > self.high_water_mark as u128 {
-            return Ok(None);
-        }
-        Ok(Some(self.count_accepted(&mut status, size)))
-    }
-
-    /// As [`try_accept`](Self::try_accept), but any room is enough, however large the chunk.
+    /// As [`accept`](Self::accept), but returns `None` if the queue has no room. Any room is enough, however
+    /// large the chunk, as it is for `ready()`. The check and the count share one lock, so callers on several
+    /// threads cannot take the same room.
     fn accept_if_ready(&self, size: usize) -> StreamResult<Option<u64>> {
         let mut status = self.status.lock();
         if let Some(rejection) = status.write_rejection() {
@@ -474,10 +462,10 @@ impl<T> WritableHandle<T> {
         Ok(())
     }
 
-    /// Hands a chunk to the task if the queue has room for it.
+    /// Hands a chunk to the task if the queue has any room.
     fn try_enqueue(&self, chunk: T) -> Result<(), TryEnqueueError<T>> {
         let size = self.shared.strategy.size(&chunk);
-        let request = match self.shared.try_accept(size) {
+        let request = match self.shared.accept_if_ready(size) {
             Ok(Some(request)) => request,
             Ok(None) => return Err(TryEnqueueError::Full(chunk)),
             Err(error) => return Err(TryEnqueueError::Rejected { chunk, error }),
