@@ -1,6 +1,6 @@
 use super::super::byte_state::ByteRead;
 use super::super::platform::{PlatformBoxFuture, SharedPtr};
-use super::super::shared::{StreamResult, debug_by_name};
+use super::super::shared::{REQUESTS_PER_POLL, StreamResult, debug_by_name};
 use super::handle::ReadableHandle;
 use super::reader::PendingRead;
 use super::{
@@ -216,6 +216,9 @@ impl ReadableStreamBYOBReader {
     ///
     /// Dropping the future before it resolves loses nothing: the next read gets the bytes. With
     /// several reads in flight, a read that already has later bytes keeps them.
+    ///
+    /// The future can be pending at first even if bytes are queued, and polling it once is no test for
+    /// them. A loop of reads lets other tasks run that way.
     pub async fn read(&self, buf: &mut [u8]) -> StreamResult<usize> {
         self.0.byte_stream().read_into(buf).await
     }
@@ -354,7 +357,10 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
     }
 
     fn handle_commands(&mut self, cx: &mut Context<'_>) {
-        while !self.handles_dropped {
+        for _ in 0..REQUESTS_PER_POLL {
+            if self.handles_dropped {
+                return;
+            }
             match self.command_rx.poll_next_unpin(cx) {
                 Poll::Ready(Some(StreamCommand::CancelBytes { ended, request })) => {
                     match ended {
@@ -379,9 +385,10 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                     | StreamCommand::Unread { .. },
                 )) => {}
                 Poll::Ready(None) => self.handles_dropped = true,
-                Poll::Pending => break,
+                Poll::Pending => return,
             }
         }
+        cx.waker().wake_by_ref();
     }
 
     fn poll_source_call(&mut self, cx: &mut Context<'_>) {

@@ -371,6 +371,7 @@ impl<T> WritableHandle<T> {
             request,
             completion,
         });
+        self.shared.requests.count_command();
         self.command_tx
             .unbounded_send(write)
             .map_err(|unsent| match unsent.into_inner() {
@@ -383,6 +384,7 @@ impl<T> WritableHandle<T> {
     }
 
     fn send_command(&self, command: StreamCommand<T>) -> StreamResult<()> {
+        self.shared.requests.count_command();
         self.command_tx
             .unbounded_send(command)
             .map_err(|_| StreamError::TaskDropped)

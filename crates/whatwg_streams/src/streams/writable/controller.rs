@@ -6,8 +6,10 @@ use futures::channel::mpsc::UnboundedSender;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct ControllerMsg {
-    /// How many requests the stream had accepted by then. See [`Requests`].
+    /// How many writes and closes the stream had accepted by then.
     pub(super) after: u64,
+    /// How many commands had been sent by then.
+    pub(super) commands: u64,
     pub(super) failure: Failure,
 }
 
@@ -19,21 +21,39 @@ pub(super) enum Failure {
     },
 }
 
-/// Counts the writes and the close that the stream has accepted.
+/// Counts what has been asked of the stream.
 ///
-/// They reach the task through another channel than errors and aborts do. The count tells the task
-/// which of them came before a failure.
+/// Writes, flushes and the close reach the task through another channel than errors and aborts do. The
+/// counts tell the task which of them came before a failure.
 #[derive(Clone, Default)]
-pub(super) struct Requests(SharedPtr<AtomicU64>);
+pub(super) struct Requests(SharedPtr<Counts>);
+
+#[derive(Default)]
+struct Counts {
+    /// Writes, and the close.
+    accepted: AtomicU64,
+    /// Those, and the flushes. Counted right before each is sent.
+    commands: AtomicU64,
+    /// Errors and aborts. Counted right before each is sent.
+    failures: AtomicU64,
+}
 
 impl Requests {
     /// Returns the number of the request, counted from 1.
     pub(super) fn accept(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::AcqRel) + 1
+        self.0.accepted.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(super) fn accepted(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.accepted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn count_command(&self) {
+        self.0.commands.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn failures(&self) -> u64 {
+        self.0.failures.load(Ordering::Acquire)
     }
 }
 
@@ -70,8 +90,15 @@ impl WritableStreamDefaultController {
 
     fn send(&self, failure: Failure) -> StreamResult<()> {
         let after = self.requests.accepted();
+        let counts = &self.requests.0;
+        let commands = counts.commands.load(Ordering::Acquire);
+        counts.failures.fetch_add(1, Ordering::AcqRel);
         self.tx
-            .unbounded_send(ControllerMsg { after, failure })
+            .unbounded_send(ControllerMsg {
+                after,
+                commands,
+                failure,
+            })
             .map_err(|_| StreamError::TaskDropped)
     }
 

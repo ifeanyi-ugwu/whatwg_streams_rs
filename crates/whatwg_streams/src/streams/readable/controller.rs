@@ -161,6 +161,11 @@ impl<T> SharedState<T> {
         self.strategy.size(chunk)
     }
 
+    /// Whether `error()` has been called, and possibly not applied yet.
+    pub(super) fn is_error_requested(&self) -> bool {
+        self.error_requested.load(Ordering::Acquire)
+    }
+
     pub(super) fn count(&self, size: usize) {
         self.inbox.lock().count(size);
     }

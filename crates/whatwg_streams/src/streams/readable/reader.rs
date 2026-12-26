@@ -181,6 +181,9 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
     /// returned this way can arrive after a later one. If the stream has closed in the meantime, the
     /// next `read()` still gets the chunk, even when another read in flight has already returned
     /// `None`. [`cancel()`](Self::cancel) discards it.
+    ///
+    /// The future can be pending at first even if a chunk is queued, and polling it once is no test for
+    /// one. A loop of reads lets other tasks run that way.
     pub async fn read(&self) -> StreamResult<Option<T>> {
         self.0.read().await
     }

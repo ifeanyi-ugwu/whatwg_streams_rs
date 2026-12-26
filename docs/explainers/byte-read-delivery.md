@@ -36,6 +36,10 @@ do the same thing:
 2. If the stream has closed or errored, return that.
 3. Otherwise join the line and wait.
 
+After 128 reads in a row that found bytes at once, the next one goes through the line as well. Its bytes
+are set aside for it straight away, and it is woken to pick them up. A loop of reads therefore lets the
+other tasks of its thread run, even while another thread enqueues as fast as the loop reads.
+
 `enqueue` puts its chunk in the queue and serves the line from the front, under the same
 lock. The bytes of a read that was waiting move to `delivered`, and the read picks them up
 when it is next polled. They stop counting towards `desired_size` as soon as they move.
@@ -46,7 +50,7 @@ The kinds differ in how much they take:
 | --- | --- |
 | default `read()`, `next()` | one queued chunk, whole and uncopied |
 | BYOB `read`, `read_owned`, `AsyncRead`, with bytes already queued | as much as fits, across chunks |
-| the same, after waiting | as much as fits of one chunk |
+| the same, after joining the line | as much as fits of one chunk |
 
 ## Dropping a read loses nothing
 
