@@ -10,6 +10,7 @@ impl From<crate::StreamError> for StreamError {
             crate::StreamError::Aborted => Self::Aborted,
             crate::StreamError::Closing => Self::Closing,
             crate::StreamError::Closed => Self::Closed,
+            crate::StreamError::DestinationClosed => Self::DestinationClosed,
             crate::StreamError::Errored => Self::Errored,
             crate::StreamError::Terminated => Self::Terminated,
             crate::StreamError::WritableDropped => Self::WritableDropped,

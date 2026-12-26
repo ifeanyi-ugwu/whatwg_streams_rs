@@ -71,7 +71,7 @@ impl TeeState {
                 cancelled = true;
                 reasons = match (reasons, reason.clone()) {
                     (Some(first), Some(second)) if first != second => {
-                        Some(StreamError::other(BothReasons { first, second }))
+                        Some(StreamError::other(TeeCancelReasons { first, second }))
                     }
                     (first, second) => first.or(second),
                 };
@@ -81,23 +81,53 @@ impl TeeState {
     }
 }
 
-/// Why the source of a tee is cancelled if each branch gave a reason. The spec passes on an array.
-#[derive(Debug)]
-struct BothReasons {
+/// Why the source of a [`tee`](ReadableStream::tee) was cancelled, if its branches gave different
+/// reasons. The specification passes an array here.
+///
+/// The source gets it inside its [`StreamError`]:
+///
+/// ```
+/// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+/// use whatwg_streams::{StreamError, TeeCancelReasons};
+///
+/// /// Returns what each branch said, given the reason that `cancel()` was called with.
+/// fn each_reason(reason: &StreamError) -> Vec<&StreamError> {
+///     match reason.downcast_ref::<TeeCancelReasons>() {
+///         Some(reasons) => vec![reasons.first(), reasons.second()],
+///         None => vec![reason],
+///     }
+/// }
+/// ```
+///
+/// It displays both, joined by `"; "`. Its [`source`](Error::source) is that of the first reason,
+/// because an error has only one and the message already holds the reason itself.
+#[derive(Debug, Clone)]
+pub struct TeeCancelReasons {
     first: StreamError,
     second: StreamError,
 }
 
-impl fmt::Display for BothReasons {
+impl TeeCancelReasons {
+    /// The reason of the first branch that `tee()` returned, whichever was cancelled first.
+    pub fn first(&self) -> &StreamError {
+        &self.first
+    }
+
+    /// The reason of the second branch that `tee()` returned.
+    pub fn second(&self) -> &StreamError {
+        &self.second
+    }
+}
+
+impl fmt::Display for TeeCancelReasons {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}; {}", self.first, self.second)
     }
 }
 
-impl Error for BothReasons {
-    /// An error has one source, and the second reason is only in the message.
+impl Error for TeeCancelReasons {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.first)
+        self.first.source()
     }
 }
 
@@ -733,10 +763,9 @@ impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// Cancelling or dropping one branch only detaches it, and the other goes on. Once both have
     /// left, the source is cancelled if either branch was. A reason from one branch, or the same one
-    /// from both, is passed on as it is. Two different ones become one error, which displays both,
-    /// the first branch's first, joined by `"; "`, and has the first branch's as its
-    /// [`source`](std::error::Error::source). The branch that leaves last reports how the cancel
-    /// went. If both were dropped, the source is dropped too, without a call to its `cancel()`.
+    /// from both, is passed on as it is. Two different ones become one error that holds a
+    /// [`TeeCancelReasons`]. The branch that leaves last reports how the cancel went. If both were
+    /// dropped, the source is dropped too, without a call to its `cancel()`.
     ///
     /// If the source fails, both branches fail at once and drop the chunks they still hold.
     ///

@@ -1,7 +1,7 @@
 use super::platform::SharedPtr;
 use super::{
     error::StreamError,
-    shared::{StreamResult, WakerSet, WakerSlot, remaining_capacity},
+    shared::{REQUESTS_PER_POLL, StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
 use bytes::{Bytes, BytesMut};
 use futures::{future::poll_fn, task::AtomicWaker};
@@ -41,7 +41,7 @@ struct ByteInner {
     state: State,
     high_water_mark: usize,
     /// Bytes that came back from abandoned reads, by `place`, and then bytes that no read has been
-    /// given yet. A chunk from [`unread`](Self::unread) comes before them all.
+    /// given yet.
     queue: VecDeque<Chunk>,
     /// The bytes in `queue`. Chunks can share memory, so the sum can exceed a `usize`.
     queued: u64,
@@ -51,11 +51,16 @@ struct ByteInner {
     waiting: BTreeMap<u64, WaitingRead>,
     /// Reads whose bytes have come, until they are polled again.
     delivered: BTreeMap<u64, Delivery>,
+    /// How many reads have taken from the queue since one last had to wait. A loop of such reads never
+    /// lets go of its thread, and a producer on another thread can keep it going.
+    taken_at_once: usize,
     /// How many `ready()` futures are waiting. They count as demand, as waiting reads do.
     ready_waiting: usize,
 
     started: bool,
     cancelled: bool,
+    /// The cancel closed the stream, so the source is still to be told.
+    cancel_source: bool,
     /// Set wherever the spec runs CallPullIfNeeded, and cleared when the task acts on it. A pull
     /// that produces nothing leaves it unset, which is what stops an idle source from being pulled
     /// in a loop.
@@ -294,9 +299,15 @@ impl ByteInner {
             effects.discarded.push(bytes);
             return;
         }
-        // This chunk has no place, and may now be ahead of chunks that do. Places matter only to
-        // `put_back`, for reads that waited, and none will wait until the queue has been emptied.
         debug_assert!(self.waiting.is_empty() && self.delivered.is_empty());
+        // This chunk has no place, and goes ahead of chunks that may have one. Places only order what
+        // reads give back, and no read has anything now. A later one gives what it takes a later
+        // place, so the queue can start again without any.
+        for queued in &mut self.queue {
+            if queued.place.take().is_none() {
+                break;
+            }
+        }
         self.queued += bytes.len() as u64;
         self.queue.push_front(Chunk { bytes, place: None });
         effects.ready = true;
@@ -361,9 +372,11 @@ impl ByteStreamState {
                 next_read: 0,
                 waiting: BTreeMap::new(),
                 delivered: BTreeMap::new(),
+                taken_at_once: 0,
                 ready_waiting: 0,
                 started: false,
                 cancelled: false,
+                cancel_source: false,
                 needs_pull: false,
                 task: None,
             }),
@@ -542,12 +555,14 @@ impl ByteStreamState {
         pull
     }
 
-    pub(crate) fn has_ended(&self) -> bool {
-        !self.inner.lock().is_open()
+    /// Whether the stream has ended in a way that the source does not hear of.
+    pub(crate) fn is_done_with_source(&self) -> bool {
+        let inner = self.inner.lock();
+        !inner.is_open() && !inner.cancel_source
     }
 
-    /// Spec ReadableStreamCancel, up to the source's own cancel(). `None` means that is still to
-    /// run.
+    /// Spec ReadableStreamCancel, up to the source's own cancel(). `None` means that the task has that
+    /// still to run.
     pub(crate) fn cancel(&self) -> Option<StreamResult<()>> {
         self.update(|inner, effects| {
             inner.cancelled = true;
@@ -559,6 +574,7 @@ impl ByteStreamState {
                 }
                 State::Errored(err) => Some(Err(err.clone())),
                 State::Readable | State::Closing => {
+                    inner.cancel_source = true;
                     inner.end(State::Closed, effects);
                     None
                 }
@@ -685,7 +701,8 @@ impl ByteRead {
                 if matches!(inner.state, State::Closed) {
                     return Poll::Ready(Ok(Arrival::Eof(buffer.take())));
                 }
-            } else if inner.waiting.is_empty() {
+            } else if inner.waiting.is_empty() && inner.taken_at_once < REQUESTS_PER_POLL {
+                inner.taken_at_once += 1;
                 let taken = take(inner, effects, buffer);
                 inner.close_if_drained(effects);
                 inner.request_pull(effects);
@@ -700,6 +717,9 @@ impl ByteRead {
                 waker: waker.take(),
             };
             inner.waiting.insert(id, read);
+            inner.taken_at_once = 0;
+            // Gives a read that waits only to let other tasks run its bytes now, and wakes it.
+            inner.serve(effects);
             inner.request_pull(effects);
             Poll::Pending
         });

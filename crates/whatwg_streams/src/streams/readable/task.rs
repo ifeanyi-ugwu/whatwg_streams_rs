@@ -1,8 +1,9 @@
 use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
-use super::super::shared::StreamResult;
+use super::super::shared::{REQUESTS_PER_POLL, StreamResult};
 use super::controller::{ControllerMsg, SharedState, StreamEnd};
 use super::{
-    ReadableSource, ReadableStreamDefaultController, StreamCommand, StreamError, StreamState,
+    CancelRequest, ReadableSource, ReadableStreamDefaultController, StreamCommand, StreamError,
+    StreamState,
 };
 use futures::{
     channel::{mpsc::UnboundedReceiver, oneshot},
@@ -19,11 +20,6 @@ use std::{
 struct QueuedChunk<T> {
     chunk: T,
     size: usize,
-}
-
-struct CancelRequest {
-    reason: Option<StreamError>,
-    completion: oneshot::Sender<StreamResult<()>>,
 }
 
 /// Drives `start()` or `pull()` until it settles or `cancel` is dropped, whichever is first.
@@ -47,13 +43,25 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     controller: ReadableStreamDefaultController<T>,
     shared: SharedPtr<SharedState<T>>,
 
+    /// Taken from the inbox and still to be applied.
+    next_message: Option<ControllerMsg<T>>,
+    /// Taken from `command_rx` and still to be handled, once this many messages have been applied.
+    next_command: Option<(u64, StreamCommand<T>)>,
+    /// How many messages have been applied.
+    applied: u64,
+    /// How many more messages and commands this poll may handle.
+    budget: usize,
+
     state: StreamState,
     queue: VecDeque<QueuedChunk<T>>,
     pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<T>>>>,
 
-    /// Absent while a `source_call` or the `cancel_call` has it, and after `start()` or `pull()`
-    /// fails.
+    /// Absent while a `source_call` or the `cancel_call` has it, and once a failure of `start()` or
+    /// `pull()` has taken effect.
     source: Option<Source>,
+    /// `start()` or `pull()` has failed. The error has its place among the controller calls, and a
+    /// `cancel()` that came before it still calls the source.
+    source_failed: bool,
     /// The `start()` or `pull()` in flight.
     source_call: Option<PlatformBoxFutureStatic<(Source, StreamResult<()>)>>,
     /// Dropping this stops the `source_call`, which then returns the source.
@@ -75,7 +83,8 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
     pending_end: Option<StreamResult<()>>,
     /// cancel() or error() discarded the queue, and a chunk that a read gives back belongs to it.
     queue_discarded: bool,
-    handles_dropped: bool,
+    /// Set once every handle is gone, to the number of messages posted by then.
+    handles_dropped_after: Option<u64>,
 }
 
 impl<T, Source> ReadableStreamTask<T, Source>
@@ -98,10 +107,15 @@ where
             command_rx,
             shared: controller.shared.clone(),
             controller,
+            next_message: None,
+            next_command: None,
+            applied: 0,
+            budget: 0,
             state: StreamState::Readable,
             queue: VecDeque::new(),
             pending_reads: VecDeque::new(),
             source: None,
+            source_failed: false,
             source_call: Some(start),
             source_call_guard: Some(guard),
             cancel_request: None,
@@ -109,7 +123,7 @@ where
             needs_pull: true,
             pending_end: None,
             queue_discarded: false,
-            handles_dropped: false,
+            handles_dropped_after: None,
         }
     }
 
@@ -118,13 +132,16 @@ where
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.apply_controller_msgs(cx);
-        self.handle_commands(cx);
+        self.budget = REQUESTS_PER_POLL;
+        self.handle_requests(cx);
         if self.is_abandoned() {
             return self.finish();
         }
 
         self.poll_source_call(cx);
+        if self.source_failed && self.state != StreamState::Readable && !self.is_cancelling() {
+            self.source = None;
+        }
         self.poll_cancel(cx);
         if self.is_abandoned() {
             return self.finish();
@@ -138,12 +155,16 @@ where
                 cx.waker().wake_by_ref();
             }
         }
+        if self.budget == 0 {
+            cx.waker().wake_by_ref();
+        }
         Poll::Pending
     }
 
     /// Nobody can read any more. A cancel that was requested first still runs to its end.
     fn is_abandoned(&self) -> bool {
-        self.handles_dropped && !self.is_cancelling()
+        let dropped = self.handles_dropped_after;
+        dropped.is_some_and(|after| after <= self.applied) && !self.is_cancelling()
     }
 
     fn is_cancelling(&self) -> bool {
@@ -167,52 +188,101 @@ where
         Poll::Ready(())
     }
 
-    fn apply_controller_msgs(&mut self, cx: &mut Context<'_>) {
-        while let Some(msg) = self.shared.next_message(cx) {
-            match msg {
-                ControllerMsg::Enqueue { chunk, size } => {
-                    // A cancel() or an error ended the stream after enqueue() had accepted the
-                    // chunk, and discarded the queue. A close() cannot have come first, because
-                    // enqueue() refuses a chunk from then on.
-                    if self.state != StreamState::Readable {
-                        self.shared.uncount(size);
-                        continue;
+    /// Applies the controller calls and the readers' calls in the order they were made, as far as the
+    /// budget goes.
+    fn handle_requests(&mut self, cx: &mut Context<'_>) {
+        while self.budget > 0 {
+            // The message comes first: whatever a thread sent before it is then in the channel, and
+            // carries a lower number.
+            if self.next_message.is_none() {
+                self.next_message = self.shared.next_message(cx);
+            }
+            if self.next_command.is_none() && self.handles_dropped_after.is_none() {
+                match self.command_rx.poll_next_unpin(cx) {
+                    Poll::Ready(Some(command)) => {
+                        let after = match &command {
+                            StreamCommand::Read { after, .. }
+                            | StreamCommand::Cancel { after, .. } => *after,
+                            // A close() made before the read was dropped takes effect first: the
+                            // queue was empty then.
+                            StreamCommand::Unread { .. } | StreamCommand::CancelBytes { .. } => {
+                                self.shared.posted()
+                            }
+                        };
+                        self.next_command = Some((after, command));
                     }
-                    if let Some(chunk) = self.offer_to_waiting_read(chunk) {
-                        self.queue.push_back(QueuedChunk { chunk, size });
-                        self.queue_changed();
-                    } else {
-                        self.shared.uncount(size);
-                    }
-                    // Enqueue re-arms the pull (spec: enqueue calls CallPullIfNeeded). This is
-                    // what lets an autonomous source pull again after enqueueing while a pull
-                    // was in flight — the analogue of [[pullAgain]].
-                    self.needs_pull = true;
+                    Poll::Ready(None) => self.handles_dropped_after = Some(self.shared.posted()),
+                    Poll::Pending => {}
                 }
-                ControllerMsg::Close => self.end_once_drained(Ok(())),
-                ControllerMsg::ErrorOnceDrained(err) => self.end_once_drained(Err(err)),
-                ControllerMsg::Error(err) => self.error(err),
-                ControllerMsg::ReportEnd(report) => {
-                    let _ = report.send(self.ended());
-                }
-                ControllerMsg::ReadyWaiting => self.needs_pull = true,
+            }
+            let applied = self.applied;
+            let can_overtake = self.can_overtake();
+            if let Some((_, command)) = self
+                .next_command
+                .take_if(|(after, _)| *after <= applied || can_overtake)
+            {
+                self.handle_command(command);
+            } else if let Some(message) = self.next_message.take() {
+                self.applied += 1;
+                self.apply(message);
+            } else if self.next_command.is_none() {
+                break;
+            }
+            self.budget -= 1;
+        }
+    }
+
+    /// Whether the next command can go ahead of the messages posted before it.
+    ///
+    /// A read takes the first chunk of the queue, which only an error can keep from it. Without this it
+    /// would wait for every chunk that a fast producer had enqueued before it.
+    fn can_overtake(&self) -> bool {
+        let command = self.next_command.as_ref().map(|(_, command)| command);
+        matches!(
+            command,
+            Some(StreamCommand::Read { .. } | StreamCommand::Unread { .. })
+        ) && !self.queue.is_empty()
+            && !self.shared.is_error_requested()
+    }
+
+    fn handle_command(&mut self, command: StreamCommand<T>) {
+        match command {
+            StreamCommand::Read { completion, .. } => self.read(completion),
+            StreamCommand::Unread { chunk } => self.unread(chunk),
+            StreamCommand::Cancel { request, .. } | StreamCommand::CancelBytes { request, .. } => {
+                self.cancel(request);
             }
         }
     }
 
-    fn handle_commands(&mut self, cx: &mut Context<'_>) {
-        while !self.handles_dropped {
-            match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(StreamCommand::Read { completion })) => self.read(completion),
-                Poll::Ready(Some(StreamCommand::Unread { chunk })) => self.unread(chunk),
-                Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
-                    // An error() or close() made since they were last applied came before this.
-                    self.apply_controller_msgs(cx);
-                    self.cancel(CancelRequest { reason, completion });
+    fn apply(&mut self, message: ControllerMsg<T>) {
+        match message {
+            ControllerMsg::Enqueue { chunk, size } => {
+                // A cancel() or an error ended the stream after enqueue() had accepted the chunk, and
+                // discarded the queue. A close() cannot have come first, because enqueue() refuses a
+                // chunk from then on.
+                if self.state != StreamState::Readable {
+                    self.shared.uncount(size);
+                    return;
                 }
-                Poll::Ready(None) => self.handles_dropped = true,
-                Poll::Pending => break,
+                if let Some(chunk) = self.offer_to_waiting_read(chunk) {
+                    self.queue.push_back(QueuedChunk { chunk, size });
+                    self.queue_changed();
+                } else {
+                    self.shared.uncount(size);
+                }
+                // Enqueue re-arms the pull (spec: enqueue calls CallPullIfNeeded). This is what lets
+                // an autonomous source pull again after enqueueing while a pull was in flight — the
+                // analogue of [[pullAgain]].
+                self.needs_pull = true;
             }
+            ControllerMsg::Close => self.end_once_drained(Ok(())),
+            ControllerMsg::ErrorOnceDrained(err) => self.end_once_drained(Err(err)),
+            ControllerMsg::Error(err) => self.error(err),
+            ControllerMsg::ReportEnd(report) => {
+                let _ = report.send(self.ended());
+            }
+            ControllerMsg::ReadyWaiting => self.needs_pull = true,
         }
     }
 
@@ -376,12 +446,12 @@ where
         if let Poll::Ready((source, result)) = call.as_mut().poll(cx) {
             self.source_call = None;
             self.source_call_guard = None;
-            // What the source did through its controller came before its return value.
-            self.apply_controller_msgs(cx);
-            match result {
-                Ok(()) => self.source = Some(source),
-                Err(err) => self.error(err),
+            self.source = Some(source);
+            if let Err(err) = result {
+                self.source_failed = true;
+                self.controller.error(err);
             }
+            self.handle_requests(cx);
         }
     }
 
@@ -410,6 +480,10 @@ where
     /// Only an armed request leads here, never merely a desired_size that stays positive, so a
     /// source whose pull() enqueues nothing is pulled exactly once, not in a busy loop.
     fn start_pull_if_needed(&mut self) -> bool {
+        // A close(), an error or a cancel() may be among the requests that this poll has not got to.
+        if self.budget == 0 {
+            return false;
+        }
         // A closing stream stays "readable" while its queue drains, but pull() must not fire once
         // close() has been requested (spec ShouldCallPull → false when closeRequested).
         if !self.needs_pull

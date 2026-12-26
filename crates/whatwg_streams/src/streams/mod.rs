@@ -18,6 +18,7 @@ pub use self::{
         ByobRequest, PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,
         ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
         ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder,
+        TeeCancelReasons,
     },
     shared::{AbortController, AbortSignal, StreamResult},
     transform::{
@@ -25,7 +26,7 @@ pub use self::{
         TransformStreamDefaultController, Transformer,
     },
     writable::{
-        WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-        WritableStreamDefaultWriter,
+        TryEnqueueError, WritableSink, WritableStream, WritableStreamBuilder,
+        WritableStreamDefaultController, WritableStreamDefaultWriter,
     },
 };

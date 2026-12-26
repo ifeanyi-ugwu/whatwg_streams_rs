@@ -5,8 +5,9 @@ mod task;
 mod writer;
 
 pub use self::{
-    builder::WritableStreamBuilder, controller::WritableStreamDefaultController,
-    writer::WritableStreamDefaultWriter,
+    builder::WritableStreamBuilder,
+    controller::WritableStreamDefaultController,
+    writer::{TryEnqueueError, WritableStreamDefaultWriter},
 };
 
 use self::controller::{ControllerMsg, Requests};
@@ -190,9 +191,27 @@ impl<T> Shared<T> {
         if let Some(rejection) = status.write_rejection() {
             return Err(rejection);
         }
+        Ok(self.count_accepted(&mut status, size))
+    }
+
+    /// As [`accept`](Self::accept), but returns `None` if the chunk would take the queue past its
+    /// high-water mark. The check and the count share one lock, so callers on several threads cannot
+    /// take the same room.
+    fn try_accept(&self, size: usize) -> StreamResult<Option<u64>> {
+        let mut status = self.status.lock();
+        if let Some(rejection) = status.write_rejection() {
+            return Err(rejection);
+        }
+        if status.queued_size + size as u128 > self.high_water_mark as u128 {
+            return Ok(None);
+        }
+        Ok(Some(self.count_accepted(&mut status, size)))
+    }
+
+    fn count_accepted(&self, status: &mut Status, size: usize) -> u64 {
         status.unwritten += 1;
         status.queued_size += size as u128;
-        Ok(self.requests.accept())
+        self.requests.accept()
     }
 
     /// Takes a written chunk out of the count.
@@ -231,10 +250,12 @@ impl<T> Shared<T> {
     /// Moves to a final state and wakes everyone waiting on the stream.
     fn finish(&self, state: StreamState) {
         let mut status = self.status.lock();
-        status.state = state;
+        // Its error may be the last clone, and dropping that runs user code, which can use the stream.
+        let replaced = std::mem::replace(&mut status.state, state);
         status.unwritten = 0;
         status.queued_size = 0;
         drop(status);
+        drop(replaced);
         self.ready_wakers.wake_all();
         self.closed_wakers.wake_all();
     }
@@ -363,14 +384,35 @@ impl<T> WritableHandle<T> {
             Ok(request) => request,
             Err(error) => return Err(Refused { chunk, error }),
         };
-        let write = StreamCommand::Write(PendingWrite {
+        self.send_write(PendingWrite {
             chunk,
             size,
             request,
             completion,
-        });
+        })
+    }
+
+    /// Hands a chunk to the task if the queue has room for it.
+    fn try_enqueue(&self, chunk: T) -> Result<(), TryEnqueueError<T>> {
+        let size = self.shared.strategy.size(&chunk);
+        let request = match self.shared.try_accept(size) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Err(TryEnqueueError::Full(chunk)),
+            Err(error) => return Err(TryEnqueueError::Rejected { chunk, error }),
+        };
+        self.send_write(PendingWrite {
+            chunk,
+            size,
+            request,
+            completion: None,
+        })
+        .map_err(|Refused { chunk, error }| TryEnqueueError::Rejected { chunk, error })
+    }
+
+    fn send_write(&self, write: PendingWrite<T>) -> Result<(), Refused<T>> {
+        self.shared.requests.count_command();
         self.command_tx
-            .unbounded_send(write)
+            .unbounded_send(StreamCommand::Write(write))
             .map_err(|unsent| match unsent.into_inner() {
                 StreamCommand::Write(PendingWrite { chunk, .. }) => Refused {
                     chunk,
@@ -381,6 +423,7 @@ impl<T> WritableHandle<T> {
     }
 
     fn send_command(&self, command: StreamCommand<T>) -> StreamResult<()> {
+        self.shared.requests.count_command();
         self.command_tx
             .unbounded_send(command)
             .map_err(|_| StreamError::TaskDropped)

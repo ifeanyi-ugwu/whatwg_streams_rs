@@ -84,9 +84,10 @@ fn poll_completion(
 
 fn io_error(error: StreamError) -> IoError {
     match error {
-        StreamError::Closing | StreamError::Closed | StreamError::TaskDropped => {
-            platform::io_error(ErrorKind::BrokenPipe, error)
-        }
+        StreamError::Closing
+        | StreamError::Closed
+        | StreamError::DestinationClosed
+        | StreamError::TaskDropped => platform::io_error(ErrorKind::BrokenPipe, error),
         _ => error.into(),
     }
 }

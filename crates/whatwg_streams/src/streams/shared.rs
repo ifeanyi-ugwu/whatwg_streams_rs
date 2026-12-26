@@ -19,6 +19,11 @@ pub fn remaining_capacity(high_water_mark: usize, queued: u128) -> isize {
     remaining.clamp(isize::MIN as i128, isize::MAX as i128) as isize
 }
 
+/// How many requests a task handles, and how many reads in a row a byte stream serves at once, before
+/// the other tasks of the thread get their turn. Another thread can make requests as fast as they are
+/// handled, so there may be no end to wait for.
+pub const REQUESTS_PER_POLL: usize = 128;
+
 /// The wakers of everyone waiting for the same change.
 ///
 /// No waker is woken or dropped while the set is locked: either can run the waiting task, or its

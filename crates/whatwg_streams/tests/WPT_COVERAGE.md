@@ -364,7 +364,10 @@ complement to the covered cancel-side `readable_cancel_clears_backpressure_and_c
 pinned by `abort_rejects_write_parked_on_backpressure` in `regress_T.rs`; and when `writable.close()` wins a
 race with a parallel `readable.cancel()`, `flush()` runs, `transformer.cancel()` is not
 called, and both sides resolve cleanly (`flush.any.js` — `close_flush_wins_over_parallel_cancel`),
-the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`.
+the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`. A
+`close()` that arrives during `transformer.cancel()` succeeds with it
+(`concurrent_cancel_and_close_call_cancel_at_most_once` and
+`a_close_during_a_cancel_succeeds_with_it`).
 
 `strategies.any.js`: the default strategies are spec-correct — writable HWM 1, readable
 HWM 0 — verified by `default_strategy_hwms`. (The readable default was previously HWM 1;
@@ -383,7 +386,7 @@ covered (`cancel_calling_controller_error_rejects_cancel_and_parallel_close`,
 it from `cancel()` (which receives no controller). Two fixes made this work. (1) The cancel routing
 reads the controller error back: a `cancel()` that returns `Ok` but errored the
 controller now rejects with that error (spec `TransformStreamDefaultSourceCancelAlgorithm`: a
-fulfilled cancel whose readable is now errored rejects with `readable.[[storedError]]`). (2) The
+fulfilled cancel whose writable is now errored rejects with `writable.[[storedError]]`). (2) The
 writable is errored *after* the cancel algorithm runs, not pre-errored with the reason — so a
 `cancel()` that errors the controller leaves that error as the writable's stored error (the parallel
 `writable.close()` rejects with it), while a clean cancel errors the writable with the reason
@@ -493,7 +496,7 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   result (`c1 = Ok`, `c2 = Err` when the source cancel throws). Strict fidelity (one shared composite
   promise) would hang `reader.cancel().await` on one branch until the other cancels — the common tee
   usage — so it is not adopted. Pinned by `tee_failing_source_cancel_propagates_to_branch_cancel`.
-  The source gets both reasons, as in the spec, joined into one error where the spec passes an array
+  The source gets both reasons, as in the spec, in one `TeeCancelReasons` where the spec passes an array
   (`tee_forwards_both_reasons` in `regress_c.rs`, `tee_joins_two_typed_reasons` in `typed_errors.rs`).
 - **`piping` an errored source into a destination that errored in a `start()` which has returned.**
   WPT `multiple-propagation.any.js`'s "errored readable → *erroring* writable" row rejects with the

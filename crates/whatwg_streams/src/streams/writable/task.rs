@@ -1,6 +1,6 @@
 use super::super::error::StreamError;
 use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
-use super::super::shared::StreamResult;
+use super::super::shared::{REQUESTS_PER_POLL, StreamResult};
 use super::controller::{ControllerMsg, Failure};
 use super::{
     Completion, PendingClose, PendingWrite, Shared, StreamCommand, StreamState, WritableSink,
@@ -71,6 +71,13 @@ pub(super) struct StreamTask<T, Sink> {
     controller: WritableStreamDefaultController,
     command_rx: UnboundedReceiver<StreamCommand<T>>,
     ctrl_rx: UnboundedReceiver<ControllerMsg>,
+    /// Commands taken from `command_rx`.
+    commands_received: u64,
+    /// Taken from `ctrl_rx`, and waiting for the commands sent before it.
+    next_failure: Option<ControllerMsg>,
+    failures_handled: u64,
+    /// How many more commands and failures this poll may handle.
+    budget: usize,
 
     sink: Option<Sink>,
     in_flight: Option<InFlight<Sink>>,
@@ -118,6 +125,10 @@ where
             controller,
             command_rx,
             ctrl_rx,
+            commands_received: 0,
+            next_failure: None,
+            failures_handled: 0,
+            budget: 0,
             sink: None,
             in_flight: Some(start),
             queue: VecDeque::new(),
@@ -129,15 +140,19 @@ where
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        self.handle_commands(cx);
-        // After the commands, so an abort sent just before the last handle dropped is seen.
-        self.handle_controller_msgs(cx);
+        self.budget = REQUESTS_PER_POLL;
+        self.handle_requests(cx);
+        let has_more = self.budget == 0;
+        if has_more {
+            cx.waker().wake_by_ref();
+        }
 
-        if self.in_flight.is_none() {
+        // A failure that is still waiting came before any call that would start now.
+        if self.in_flight.is_none() && self.next_failure.is_none() {
             self.in_flight = self.next_operation();
         }
         let Some(in_flight) = &mut self.in_flight else {
-            return if self.abandoned {
+            return if self.abandoned && !has_more {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -151,7 +166,7 @@ where
 
         // Errors the sink raised through its controller during this call came before the
         // call's own result, so they are taken first.
-        self.handle_controller_msgs(cx);
+        self.handle_failures_so_far(cx);
         if let Some(finished) = self.in_flight.take() {
             self.finish(finished.operation, result);
         }
@@ -295,21 +310,72 @@ where
         }
     }
 
-    fn handle_commands(&mut self, cx: &mut Context<'_>) {
-        while !self.abandoned {
-            match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(command)) => self.handle_command(command),
-                Poll::Ready(None) => self.abandoned = true,
-                Poll::Pending => break,
+    /// Takes in commands and failures, as far as the budget goes. A failure comes after every command
+    /// that was sent before it.
+    fn handle_requests(&mut self, cx: &mut Context<'_>) {
+        while self.budget > 0 {
+            // The failure is looked for first, because the commands sent before it have then come.
+            self.receive_failure(cx);
+            let failure_is_next = self
+                .next_failure
+                .as_ref()
+                .is_some_and(|failure| failure.commands <= self.commands_received);
+            if failure_is_next || !self.receive_command(cx) {
+                let Some(failure) = self.next_failure.take() else {
+                    break;
+                };
+                self.handle_failure(failure, cx);
             }
+            self.budget -= 1;
         }
+    }
+
+    /// Handles every failure sent before this call, whatever the budget.
+    fn handle_failures_so_far(&mut self, cx: &mut Context<'_>) {
+        let sent = self.shared.requests.failures();
+        while self.failures_handled < sent {
+            self.receive_failure(cx);
+            let Some(failure) = self.next_failure.take() else {
+                break;
+            };
+            while self.commands_received < failure.commands && self.receive_command(cx) {}
+            self.handle_failure(failure, cx);
+        }
+    }
+
+    fn receive_failure(&mut self, cx: &mut Context<'_>) {
+        if self.next_failure.is_none()
+            // The controller this task holds keeps the channel open, so it never yields `None`.
+            && let Poll::Ready(failure) = self.ctrl_rx.poll_next_unpin(cx)
+        {
+            self.next_failure = failure;
+        }
+    }
+
+    /// Returns whether there may be more to receive. The end of the channel counts as a command,
+    /// because an abort can have been sent just before the last handle dropped.
+    fn receive_command(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.abandoned {
+            return false;
+        }
+        match self.command_rx.poll_next_unpin(cx) {
+            Poll::Ready(Some(command)) => {
+                self.commands_received += 1;
+                self.handle_command(command);
+            }
+            Poll::Ready(None) => self.abandoned = true,
+            Poll::Pending => return false,
+        }
+        true
     }
 
     fn handle_command(&mut self, command: StreamCommand<T>) {
         match command {
-            StreamCommand::Write(write) => match self.shared.state() {
-                StreamState::Errored(error) => settle(write.completion, Err(error)),
-                _ => self.queue.push_back(write),
+            // A write that comes after the failure does not wait for the sink's running call, as
+            // the ones queued before it do.
+            StreamCommand::Write(write) => match self.shared.state().error() {
+                Some(error) => settle(write.completion, Err(error.clone())),
+                None => self.queue.push_back(write),
             },
             StreamCommand::Flush { completion } => {
                 if let Some(error) = self.shared.state().error() {
@@ -339,18 +405,12 @@ where
         }
     }
 
-    fn handle_controller_msgs(&mut self, cx: &mut Context<'_>) {
-        // The controller this task holds keeps the channel open, so it never yields `None`.
-        while let Poll::Ready(Some(ControllerMsg { after, failure })) =
-            self.ctrl_rx.poll_next_unpin(cx)
-        {
-            // A request made before this failure may have come since the commands were last read.
-            self.handle_commands(cx);
-            self.start_operation_requested_by(after, cx);
-            match failure {
-                Failure::Error(error) => self.fail(error),
-                Failure::Abort { reason, completion } => self.abort(reason, completion),
-            }
+    fn handle_failure(&mut self, message: ControllerMsg, cx: &mut Context<'_>) {
+        self.failures_handled += 1;
+        self.start_operation_requested_by(message.after, cx);
+        match message.failure {
+            Failure::Error(error) => self.fail(error),
+            Failure::Abort { reason, completion } => self.abort(reason, completion),
         }
     }
 

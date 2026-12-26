@@ -182,7 +182,11 @@ mod pipe {
 
                 let options = StreamPipeOptions::new().prevent_close(prevent_close);
                 let result = timeout(source.pipe_to(&mut dest, Some(options))).await;
-                assert_eq!(result, Err(StreamError::Closed), "{prevent_close}");
+                assert_eq!(
+                    result,
+                    Err(StreamError::DestinationClosed),
+                    "{prevent_close}"
+                );
                 assert_eq!(taken.load(SeqCst), 0, "{prevent_close}");
                 sink.finish.notify_one();
                 assert_eq!(timeout(dest.get_writer().closed()).await, Ok(()));
@@ -213,8 +217,8 @@ mod pipe {
 
             assert!(poll!(Box::pin(dest.close())).is_pending());
             let pipe = source.pipe_to(&mut dest, Some(options()));
-            assert_eq!(timeout(pipe).await, Err(StreamError::Closed));
-            let reason = StreamError::Closed.to_string();
+            assert_eq!(timeout(pipe).await, Err(StreamError::DestinationClosed));
+            let reason = StreamError::DestinationClosed.to_string();
             assert_eq!(push.log.events(), [format!("cancel Some({reason:?})")]);
         });
     }

@@ -852,8 +852,8 @@ async fn abort_calling_controller_error_rejects_abort_and_later_cancel() {
 }
 
 // "readable.cancel() should not call cancel() when flush() is already executing from writable.close()"
-// WPT: cancel.any.js test 8 (structural variant) — when close triggers flush and readable.cancel()
-// arrives concurrently, cancel fires once and close completes without double-calling cancel.
+// WPT: cancel.any.js test 8 (structural variant) — when close() and readable.cancel() arrive
+// together, cancel fires once and both calls succeed.
 #[cfg(feature = "send")]
 #[tokio::test]
 async fn concurrent_cancel_and_close_call_cancel_at_most_once() {
@@ -893,8 +893,8 @@ async fn concurrent_cancel_and_close_call_cancel_at_most_once() {
     let cancel_fut = tokio::spawn(async move { reader.cancel(None).await });
     let close_fut = tokio::spawn(async move { writer.close().await });
 
-    let _ = cancel_fut.await.unwrap();
-    let _ = close_fut.await.unwrap();
+    assert_eq!(cancel_fut.await.unwrap(), Ok(()));
+    assert_eq!(close_fut.await.unwrap(), Ok(()));
 
     assert_eq!(
         *cancel_calls.lock().unwrap(),

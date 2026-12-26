@@ -347,6 +347,9 @@ pub trait Transformer<I: MaybeSend + 'static, O: MaybeSend + 'static>: MaybeSend
     /// or `abort()` call returns that error. A
     /// [`terminate`](TransformStreamDefaultController::terminate) on that controller fails a
     /// `cancel()` too, because it errors the writable side.
+    ///
+    /// A `close()` of the writable side that arrives during a `cancel()` ends as that call does, and
+    /// [`flush`](Self::flush) does not run for it.
     fn cancel(
         &mut self,
         #[allow(unused)] reason: Option<StreamError>,
@@ -815,10 +818,12 @@ async fn transform_task<I: MaybeSend + 'static, O: MaybeSend + 'static, T>(
     // The writable side can start one more sink call before it takes in how the stream ended.
     while let Some(command) = transform_rx.next().await {
         let (completion, result) = match command {
-            TransformCommand::Write { completion, .. } | TransformCommand::Close { completion } => {
+            TransformCommand::Write { completion, .. } => {
                 let error = controller.shared.writable_error();
                 (completion, Err(error.unwrap_or(StreamError::TaskDropped)))
             }
+            // A cancel() was in progress when the sink began to close, and its outcome is the close's.
+            TransformCommand::Close { completion } => (completion, finished.clone()),
             TransformCommand::Abort { reason, completion } => {
                 // A start() that failed or was abandoned ends both sides without a word to the
                 // transformer, which still has to release what it holds.
@@ -1019,11 +1024,13 @@ where
 {
     let failed_before = controller.shared.raised_error().is_some();
     let cancelled = transformer.cancel(reason.clone()).await;
-    let mut outcome = controller.outcome(cancelled).await;
-    if outcome.is_ok() && !failed_before {
-        // terminate() errors the writable side alone, which fails the cancel as error() does.
-        outcome = controller.shared.raised_error().map_or(Ok(()), Err);
-    }
+    // terminate() errors the writable side alone, which fails the cancel as error() does. The first
+    // of the two calls is the one that the writable side keeps.
+    let raised = controller.shared.raised_error().filter(|_| !failed_before);
+    let outcome = match (cancelled, raised) {
+        (Ok(()), Some(error)) => Err(error),
+        (cancelled, _) => controller.outcome(cancelled).await,
+    };
     let error = match &outcome {
         Ok(()) => reason.unwrap_or(StreamError::Canceled),
         Err(error) => error.clone(),

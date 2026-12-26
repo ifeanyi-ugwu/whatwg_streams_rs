@@ -3,7 +3,7 @@ use super::super::platform::{MaybeSend, SharedPtr};
 use super::super::shared::{StreamResult, debug_by_name};
 use super::WritableStream;
 use futures::future::poll_fn;
-use std::future::Future;
+use std::{error::Error, fmt, future::Future};
 
 /// The one writer of a [`WritableStream`], which it holds until
 /// [`release_lock`](Self::release_lock). Dropping the writer drops the stream with it, as
@@ -116,6 +116,10 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     ///
     /// This helper simplifies the common pattern of waiting on `ready()` before writing,
     /// but callers should choose based on desired flow control characteristics.
+    ///
+    /// Callers on several threads can all find room before any of them has enqueued. The queue then
+    /// passes its high-water mark by up to one chunk for each of them.
+    /// [`try_enqueue()`](Self::try_enqueue) never passes it.
     pub async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
         self.ready().await?;
 
@@ -164,6 +168,38 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// [`enqueue_when_ready()`]: Self::enqueue_when_ready
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         Ok(self.stream.handle.submit_write(chunk, None)?)
+    }
+
+    /// Enqueues a chunk as [`enqueue()`](Self::enqueue) does if the queue has room for all of it, and
+    /// hands it back otherwise. For code that cannot wait, such as a callback, and that would rather
+    /// drop or keep a chunk than let the queue grow.
+    ///
+    /// The room is taken in the same step as it is checked. Several producers that share the
+    /// writer never exceed the high-water mark between them, as long as all of them use this method.
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// use whatwg_streams::{StreamResult, TryEnqueueError, WritableStreamDefaultWriter};
+    ///
+    /// /// Returns whether the sample was kept.
+    /// fn record(writer: &WritableStreamDefaultWriter<f32>, sample: f32) -> StreamResult<bool> {
+    ///     match writer.try_enqueue(sample) {
+    ///         Ok(()) => Ok(true),
+    ///         Err(TryEnqueueError::Full(_)) => Ok(false),
+    ///         Err(TryEnqueueError::Rejected { error, .. }) => Err(error),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A chunk larger than the high-water mark never fits, however empty the queue is. With a mark of 0
+    /// that is every chunk that has a size. [`ready()`](Self::ready) waits for some room, which may
+    /// be less than a chunk needs. To wait until a chunk is taken, use
+    /// [`enqueue_when_ready()`](Self::enqueue_when_ready).
+    ///
+    /// **Not part of the WHATWG Streams specification**, where one thread can check `desiredSize` and
+    /// then write without another write coming between.
+    pub fn try_enqueue(&self, chunk: T) -> Result<(), TryEnqueueError<T>> {
+        self.stream.handle.try_enqueue(chunk)
     }
 
     /// Close the stream once every accepted chunk is written.
@@ -243,5 +279,58 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// Futures that this writer has returned go on as before, and so do the writes it has queued.
     pub fn release_lock(self) -> WritableStream<T> {
         self.stream
+    }
+}
+
+/// Why [`try_enqueue`](WritableStreamDefaultWriter::try_enqueue) did not take a chunk. It holds the
+/// chunk, which [`into_inner`](Self::into_inner) returns.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TryEnqueueError<T> {
+    /// The queue has no room for the chunk now.
+    Full(T),
+    /// The stream takes no more chunks: it is closing, closed or failed, or its task was dropped.
+    Rejected {
+        chunk: T,
+        /// What [`enqueue`](WritableStreamDefaultWriter::enqueue) would have returned.
+        error: StreamError,
+    },
+}
+
+impl<T> TryEnqueueError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(chunk) | Self::Rejected { chunk, .. } => chunk,
+        }
+    }
+}
+
+/// Leaves the chunk out, so that a chunk need not be `Debug` for `unwrap()` to work.
+impl<T> fmt::Debug for TryEnqueueError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.debug_tuple("Full").finish_non_exhaustive(),
+            Self::Rejected { error, .. } => f
+                .debug_struct("Rejected")
+                .field("error", error)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl<T> fmt::Display for TryEnqueueError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("The queue has no room for the chunk"),
+            Self::Rejected { error, .. } => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl<T> Error for TryEnqueueError<T> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Full(_) => None,
+            Self::Rejected { error, .. } => error.source(),
+        }
     }
 }

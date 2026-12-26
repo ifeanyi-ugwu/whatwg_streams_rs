@@ -60,6 +60,10 @@ name = "helpers"
 required-features = ["send"]
 
 [[test]]
+name = "order_and_fairness"
+required-features = ["send"]
+
+[[test]]
 name = "public_api"
 required-features = ["send"]
 
@@ -113,6 +117,10 @@ required-features = ["send"]
 
 [[test]]
 name = "stream_handles"
+required-features = ["send"]
+
+[[test]]
+name = "try_enqueue"
 required-features = ["send"]
 
 [[test]]
