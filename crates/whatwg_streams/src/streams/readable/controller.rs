@@ -6,7 +6,7 @@ use parking_lot::{Mutex, RwLock};
 use std::{
     collections::VecDeque,
     mem,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -72,6 +72,9 @@ pub(super) struct SharedState<T> {
     pub(super) closed: AtomicBool,
     pub(super) errored: AtomicBool,
     stored_error: RwLock<Option<StreamError>>,
+    /// How many messages have gone into the inbox. A reader's calls reach the task by another way, and
+    /// carry this number to keep their place among the messages.
+    posted: AtomicU64,
     /// Held while a call checks that the stream is open and queues its message. If a `close()`
     /// could come in between, the task would discard a chunk that `enqueue()` had accepted.
     ///
@@ -102,6 +105,7 @@ impl<T> SharedState<T> {
             closed: AtomicBool::new(false),
             errored: AtomicBool::new(false),
             stored_error: RwLock::new(None),
+            posted: AtomicU64::new(0),
             inbox: Mutex::new(Inbox {
                 messages: VecDeque::new(),
                 queued_size: 0,
@@ -130,9 +134,14 @@ impl<T> SharedState<T> {
             return Err(msg);
         }
         inbox.messages.push_back(msg);
+        self.posted.fetch_add(1, Ordering::Release);
         drop(inbox);
         self.task_waker.wake();
         Ok(())
+    }
+
+    pub(super) fn posted(&self) -> u64 {
+        self.posted.load(Ordering::Acquire)
     }
 
     /// The next controller call for the task to apply. Without one, the task is woken when it

@@ -121,17 +121,32 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     }
 }
 
+/// What the handles ask of the stream's task. Only a default stream's reads go through it.
 enum StreamCommand<T> {
     Read {
+        /// [`SharedState::posted`] when the read began.
+        after: u64,
         completion: oneshot::Sender<StreamResult<Option<T>>>,
     },
     Cancel {
-        reason: Option<StreamError>,
-        completion: oneshot::Sender<StreamResult<()>>,
+        /// [`SharedState::posted`] when the stream was cancelled.
+        after: u64,
+        request: CancelRequest,
+    },
+    /// For a byte stream, whose state has been cancelled already.
+    CancelBytes {
+        /// The outcome, if the stream had ended before. The source is not told then.
+        ended: Option<StreamResult<()>>,
+        request: CancelRequest,
     },
     /// A chunk whose read was dropped after the chunk had reached it, or that a pipe could not
     /// write.
     Unread { chunk: T },
+}
+
+struct CancelRequest {
+    reason: Option<StreamError>,
+    completion: oneshot::Sender<StreamResult<()>>,
 }
 
 /// What a stream that is polled directly, not through a reader, has under way.

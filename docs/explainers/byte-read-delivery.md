@@ -13,17 +13,17 @@ A byte stream has one shared state behind one lock, and one task that owns the s
   enqueue ───►│  waiting:    reads in line, oldest first               │◄─── read()
   close       │  delivered:  bytes set aside for reads not yet polled  │     read_owned()
   error       │  state:      Readable → Closing → Closed, or Errored   │     next()
-              │  needs_pull                                            │     AsyncRead
+              │  needs_pull                                            │     AsyncRead, cancel()
               └───────────────────────────┬────────────────────────────┘
                                           │ wakes when a pull is wanted
                                  ┌────────▼────────┐
-                                 │    BYTE TASK    │◄─── cancel()
+                                 │    BYTE TASK    │
                                  │ owns the source │
                                  └─────────────────┘
 ```
 
-Reads and controller calls act on the state directly. The task only calls `start()`,
-`pull()` and `cancel()`, so a pull that takes a long time does not hold up a read whose
+Reads, a reader's `cancel()` and controller calls act on the state directly, in the order they are
+made. The task only calls the source's `start()`, `pull()` and `cancel()`, so a pull that takes a long time does not hold up a read whose
 bytes are already there. It also does not matter whether the source enqueues inside `pull()`
 or from another task through a captured controller.
 

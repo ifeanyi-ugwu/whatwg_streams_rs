@@ -1,9 +1,10 @@
 use super::super::platform::{MaybeSend, SharedPtr};
 use super::super::shared::StreamResult;
 use super::{
-    ByteStreamState, ReadableStreamDefaultController, StreamCommand, StreamError, StreamTypeMarker,
+    ByteStreamState, CancelRequest, ReadableStreamDefaultController, StreamCommand, StreamError,
+    StreamTypeMarker,
     byte::ByteStreamHandle,
-    reader::{PendingRead, ReadyState, ReadyWait},
+    reader::{PendingRead, ReadyState, ReadyWait, TaskRead},
 };
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot},
@@ -40,8 +41,19 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
 
     pub(super) async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
         let (completion, result) = oneshot::channel();
+        let request = CancelRequest { reason, completion };
+        let command = match self.default_controller() {
+            Some(controller) => StreamCommand::Cancel {
+                after: controller.shared.posted(),
+                request,
+            },
+            None => StreamCommand::CancelBytes {
+                ended: self.byte_stream().cancel(),
+                request,
+            },
+        };
         self.command_tx
-            .unbounded_send(StreamCommand::Cancel { reason, completion })
+            .unbounded_send(command)
             .map_err(|_| StreamError::TaskDropped)?;
         result.await.unwrap_or(Err(StreamError::TaskDropped))
     }
@@ -61,7 +73,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
     }
 
     pub(super) fn begin_read(&self) -> StreamResult<PendingRead<T>> {
-        PendingRead::begin(&self.command_tx, self.byte_state.as_ref())
+        if let Some(byte_state) = &self.byte_state {
+            return Ok(byte_state.begin_read());
+        }
+        let after = self.default_controller().map_or(0, |c| c.shared.posted());
+        TaskRead::begin(&self.command_tx, after).map(PendingRead::Default)
     }
 
     pub(super) async fn read(&self) -> StreamResult<Option<T>> {

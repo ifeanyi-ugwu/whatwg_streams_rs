@@ -34,6 +34,10 @@ name = "error_macro"
 path = "../whatwg_streams/tests/error_macro.rs"
 
 [[test]]
+name = "order_and_fairness"
+path = "../whatwg_streams/tests/order_and_fairness.rs"
+
+[[test]]
 name = "public_api"
 path = "../whatwg_streams/tests/public_api.rs"
 

@@ -56,6 +56,8 @@ struct ByteInner {
 
     started: bool,
     cancelled: bool,
+    /// The cancel closed the stream, so the source is still to be told.
+    cancel_source: bool,
     /// Set wherever the spec runs CallPullIfNeeded, and cleared when the task acts on it. A pull
     /// that produces nothing leaves it unset, which is what stops an idle source from being pulled
     /// in a loop.
@@ -364,6 +366,7 @@ impl ByteStreamState {
                 ready_waiting: 0,
                 started: false,
                 cancelled: false,
+                cancel_source: false,
                 needs_pull: false,
                 task: None,
             }),
@@ -542,12 +545,14 @@ impl ByteStreamState {
         pull
     }
 
-    pub(crate) fn has_ended(&self) -> bool {
-        !self.inner.lock().is_open()
+    /// Whether the stream has ended in a way that the source does not hear of.
+    pub(crate) fn is_done_with_source(&self) -> bool {
+        let inner = self.inner.lock();
+        !inner.is_open() && !inner.cancel_source
     }
 
-    /// Spec ReadableStreamCancel, up to the source's own cancel(). `None` means that is still to
-    /// run.
+    /// Spec ReadableStreamCancel, up to the source's own cancel(). `None` means that the task has that
+    /// still to run.
     pub(crate) fn cancel(&self) -> Option<StreamResult<()>> {
         self.update(|inner, effects| {
             inner.cancelled = true;
@@ -559,6 +564,7 @@ impl ByteStreamState {
                 }
                 State::Errored(err) => Some(Err(err.clone())),
                 State::Readable | State::Closing => {
+                    inner.cancel_source = true;
                     inner.end(State::Closed, effects);
                     None
                 }

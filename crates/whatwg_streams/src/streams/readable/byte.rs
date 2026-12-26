@@ -4,7 +4,8 @@ use super::super::shared::{StreamResult, debug_by_name};
 use super::handle::ReadableHandle;
 use super::reader::PendingRead;
 use super::{
-    ByteStream, ByteStreamState, ReadableByteSource, ReadableStream, StreamCommand, StreamError,
+    ByteStream, ByteStreamState, CancelRequest, ReadableByteSource, ReadableStream, StreamCommand,
+    StreamError,
 };
 use bytes::{Bytes, BytesMut};
 use futures::{
@@ -256,11 +257,6 @@ impl ReadableStreamBYOBReader {
     }
 }
 
-struct CancelRequest {
-    reason: Option<StreamError>,
-    completion: oneshot::Sender<StreamResult<()>>,
-}
-
 /// Drives `start()` or `pull()` until it settles or `cancel` is dropped, whichever is first.
 ///
 /// Returning on cancel drops the source's future, which gives up its borrow of the source. That is
@@ -360,8 +356,8 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
     fn handle_commands(&mut self, cx: &mut Context<'_>) {
         while !self.handles_dropped {
             match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(StreamCommand::Cancel { reason, completion })) => {
-                    match self.state.cancel() {
+                Poll::Ready(Some(StreamCommand::CancelBytes { ended, request })) => {
+                    match ended {
                         Some(result) => {
                             // The stream can end while a pull is still running. Dropping the pull
                             // gives back a buffer that it holds, and only then is one kept
@@ -369,16 +365,19 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                             self.source_call_guard = None;
                             self.poll_source_call(cx);
                             self.state.give_up_lent_buffers();
-                            let _ = completion.send(result);
+                            let _ = request.completion.send(result);
                         }
                         None => {
-                            self.cancel_request = Some(CancelRequest { reason, completion });
+                            self.cancel_request = Some(request);
                             self.source_call_guard = None;
                         }
                     }
                 }
-                // Only a default stream's reads go through its task.
-                Poll::Ready(Some(StreamCommand::Read { .. } | StreamCommand::Unread { .. })) => {}
+                Poll::Ready(Some(
+                    StreamCommand::Read { .. }
+                    | StreamCommand::Cancel { .. }
+                    | StreamCommand::Unread { .. },
+                )) => {}
                 Poll::Ready(None) => self.handles_dropped = true,
                 Poll::Pending => break,
             }
@@ -392,11 +391,10 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
         if let Poll::Ready((source, result)) = call.as_mut().poll(cx) {
             self.source_call = None;
             self.source_call_guard = None;
+            // Kept even if the call failed: a cancel() on its way here can have come first.
+            self.source = Some(source);
             match result {
-                Ok(()) => {
-                    self.source = Some(source);
-                    self.state.mark_started();
-                }
+                Ok(()) => self.state.mark_started(),
                 Err(err) => self.state.error(err),
             }
         }
@@ -432,7 +430,7 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
         }
         let pull = self.state.poll_pull(cx.waker());
         // Checked after the waker is in place, so that a stream which ends later wakes this task.
-        if self.state.has_ended() {
+        if self.state.is_done_with_source() {
             self.source = None;
         }
         let Some(mut source) = self.source.take_if(|_| pull) else {

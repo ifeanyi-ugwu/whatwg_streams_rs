@@ -3,7 +3,7 @@ use super::super::platform::MaybeSend;
 use super::super::shared::{StreamResult, WakerSlot, debug_by_name};
 use super::{
     ByteStreamState, DefaultStream, ReadableStream, StreamCommand, StreamError, StreamTypeMarker,
-    byte::ByteStreamHandle, controller::SharedState, handle::ReadableHandle,
+    controller::SharedState, handle::ReadableHandle,
 };
 use bytes::Bytes;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
@@ -21,19 +21,6 @@ pub(super) enum PendingRead<T> {
     Default(TaskRead<T>),
     /// Served from the state of a byte stream, whose chunks the function converts.
     Byte(ByteRead, fn(Bytes) -> T),
-}
-
-impl<T> PendingRead<T> {
-    /// `byte_state` is `None` for a default stream.
-    pub(super) fn begin(
-        command_tx: &UnboundedSender<StreamCommand<T>>,
-        byte_state: Option<&ByteStreamHandle<T>>,
-    ) -> StreamResult<Self> {
-        match byte_state {
-            Some(byte_state) => Ok(byte_state.begin_read()),
-            None => TaskRead::begin(command_tx).map(Self::Default),
-        }
-    }
 }
 
 impl<T> Future for PendingRead<T> {
@@ -55,10 +42,13 @@ pub(super) struct TaskRead<T> {
 }
 
 impl<T> TaskRead<T> {
-    fn begin(command_tx: &UnboundedSender<StreamCommand<T>>) -> StreamResult<Self> {
+    pub(super) fn begin(
+        command_tx: &UnboundedSender<StreamCommand<T>>,
+        after: u64,
+    ) -> StreamResult<Self> {
         let (completion, rx) = oneshot::channel();
         command_tx
-            .unbounded_send(StreamCommand::Read { completion })
+            .unbounded_send(StreamCommand::Read { after, completion })
             .map_err(|_| StreamError::TaskDropped)?;
         Ok(Self {
             rx,
