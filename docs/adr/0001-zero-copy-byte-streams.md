@@ -5,9 +5,9 @@
 
 ## Context
 
-Readable byte streams (`type: "bytes"`) currently store their queue as a flat
-`VecDeque<u8>` and exchange chunks at the public boundary as `Vec<u8>`. Every
-byte is copied between two and three times on its way from a source to a
+Readable byte streams (`type: "bytes"`) stored their queue as a flat
+`VecDeque<u8>` and exchanged chunks at the public boundary as `Vec<u8>`. Every
+byte was copied between two and three times on its way from a source to a
 consumer:
 
 - A pulling source fills a controller-owned scratch buffer (`vec![0u8; 8192]`) — copy 1.
@@ -46,8 +46,8 @@ Boundary shapes:
   convert for ergonomics.
 - **Default reads** return `Bytes` — one queue entry per read (see semantics
   below).
-- **BYOB reads** keep the `poll_read_into(&mut [u8])` shape. The destination is
-  caller-owned, so this path copies by definition and is unchanged.
+- **BYOB reads** with `read(&mut [u8])` copy into the caller's buffer. The
+  destination is caller-owned, so this path copies by definition.
 - **Sources** produce through a single enqueue-driven `pull(&mut self,
   controller)`. A chunk held as `Bytes` is enqueued by transfer; a source reading
   from elsewhere (an FD, an HTTP body) owns its read buffer — fills a `BytesMut`
@@ -182,7 +182,7 @@ The WHATWG `ReadableByteStreamController` is itself a hybrid — a queue plus an
 opportunistic BYOB-direct path — and this implements both halves. The fast path's
 limits are intrinsic, not implementation choices, and hold here exactly as in the
 spec: it serves only one BYOB consumer (the same bytes cannot fill two buffers,
-which is why tee copies), and it requires an empty queue (FIFO). The single BYOB
+which is why a tee lends its source none), and it requires an empty queue (FIFO). The single BYOB
 reader is guaranteed by `get_byob_reader(self)`, which consumes the stream, so no extra gating is needed.
 
 `read_owned` supports pipelining: concurrent reads queue and are served in FIFO
@@ -195,28 +195,11 @@ fill-shape.
 The full reasoning is in
 [docs/explainers/byte-source-zero-copy.md](../explainers/byte-source-zero-copy.md).
 
-## Implementation plan
-
-1. **`byte_state.rs` internals.** Replace `VecDeque<u8>` with `VecDeque<Bytes>`;
-   rewrite `poll_read_into` to drain across front chunks; add `enqueue_bytes`
-   (zero-copy push) and `poll_read_chunk` (one-entry default read returning
-   `Bytes`). Keep existing `ByteStreamStateInterface` signatures so the rest of
-   the crate still compiles.
-2. **Controller / reader / tee.** Thread `Bytes` through the readable surface:
-   `enqueue(impl Into<Bytes>)`, default reads returning `Bytes`, tee branches
-   sharing by refcount. The byte stream's chunk type becomes `Bytes`. The
-   writable side needs no change — `pipe_to` is homogeneous in the chunk type and
-   the writable core is already chunk-generic, so pipe-through into a
-   `WritableSink<Bytes>` is zero-copy automatically. `Bytes` is re-exported at the
-   crate root so downstream code can name it.
-3. **Source contract.** Collapse `pull` to a single enqueue-driven
-   `pull(&mut self, controller)`, dropping the fill-a-buffer parameter and the
-   per-pull scratch allocation. Sources enqueue chunks and signal EOF with
-   `controller.close()`.
-
 ## Validation
 
-WPT byte-stream coverage (231 passing at the time of this decision) must stay
-green. The default-reader granularity change (coalesced → one entry per read) is
-the one observable shift; the byte default-reader tests are the place to confirm
-no regression.
+`tests/byte_stream/mod.rs` covers the two ways to read:
+
+- `default_reader_reads_all_chunks` and `byob_partial_read_serves_remainder` cover the queue.
+- `read_owned_direct_fill_uses_byob_request`, `read_owned_fallback_via_enqueue`,
+  `read_owned_queue_first_serves_remainder` and `read_owned_pipelined_reads_served_in_order` cover `read_owned`.
+- `byte_tee_both_branches_receive_all_bytes` covers the shared chunks of a tee.

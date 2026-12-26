@@ -1,6 +1,6 @@
 # whatwg_streams examples
 
-A gallery of standalone programs exercising the [`whatwg_streams`](../../whatwg_streams_rs)
+A gallery of standalone programs exercising the [`whatwg_streams`](../../../crates/whatwg_streams)
 crate, a Rust port of the WHATWG Streams API. Each file is self-contained; run one with:
 
 ```bash

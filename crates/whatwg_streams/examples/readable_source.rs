@@ -2,7 +2,7 @@
 //!
 //! A source produces data on demand: its `pull` method is called whenever the
 //! stream needs another chunk, and it either `enqueue`s a value or `close`s the
-//! stream. Because `pull` runs only as the consumer reads, the sequence is lazy.
+//! stream. The default high-water mark of 1 lets the stream pull one chunk ahead of the reads.
 //!
 //! Run with: `cargo run --example readable_source`
 
@@ -34,8 +34,8 @@ impl ReadableSource<u64> for Squares {
 
 #[tokio::main]
 async fn main() {
-    // `spawn` drives the stream's machinery on the given runtime; the source's
-    // `pull` is invoked on demand as the reader below consumes.
+    // `spawn` runs the stream's task on the given runtime. The task calls `pull`
+    // whenever fewer chunks are queued than the high-water mark allows.
     let stream = ReadableStream::builder(Squares { next: 1, count: 8 }).spawn(tokio::spawn);
 
     let reader = stream.get_reader();
