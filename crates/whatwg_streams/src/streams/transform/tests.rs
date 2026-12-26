@@ -304,6 +304,7 @@ async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
                 writable_error: std::sync::Mutex::new(None),
                 finished: std::sync::Mutex::new(None),
                 writable_task_ended: AtomicBool::new(false),
+                enqueue_refused: Default::default(),
                 writable_gone_waker: futures::task::AtomicWaker::new(),
             });
             let (cancel_tx, _) = unbounded();

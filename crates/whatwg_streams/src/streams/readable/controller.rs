@@ -498,6 +498,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         });
     }
 
+    /// Whether the stream has been cancelled.
+    pub(crate) fn is_cancel_requested(&self) -> bool {
+        self.shared.is_cancel_requested()
+    }
+
     /// The error the stream has failed with, if its task has applied one or died.
     pub(crate) fn failure(&self) -> Option<StreamError> {
         self.shared.outcome()?.err()
