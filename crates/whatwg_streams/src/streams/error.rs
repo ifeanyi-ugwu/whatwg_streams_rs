@@ -21,6 +21,9 @@ pub enum StreamError {
     Closing,
     /// The stream has closed.
     Closed,
+    /// A pipe stopped because its destination is closing or closed. The pipe returns this, and cancels
+    /// its source with it. A transform whose readable side was that source passes it on to its writer.
+    DestinationClosed,
     /// The stream failed earlier. A controller's calls return this. The error it failed with is what
     /// the reader or the writer gets.
     Errored,
@@ -191,6 +194,9 @@ impl fmt::Display for StreamError {
             StreamError::Aborted => write!(f, "Stream was aborted"),
             StreamError::Closing => write!(f, "Stream is closing"),
             StreamError::Closed => write!(f, "Stream is closed"),
+            StreamError::DestinationClosed => {
+                write!(f, "The destination of the pipe is closing or closed")
+            }
             StreamError::Errored => write!(f, "Stream has failed"),
             StreamError::Terminated => write!(f, "Transform stream was terminated"),
             StreamError::WritableDropped => write!(

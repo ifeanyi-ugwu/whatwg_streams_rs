@@ -10,11 +10,11 @@ use std::{
 };
 use support::{run, spawn, timeout};
 use whatwg_streams::{
-    AbortController, QueuingStrategy, ReadableByteSource, ReadableByteStreamController,
-    ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamError,
-    StreamPipeOptions, StreamResult, TransformStream, TransformStreamDefaultController,
-    Transformer, WritableSink, WritableStream, WritableStreamDefaultController,
-    impl_stream_error_from,
+    AbortController, IdentityTransformer, QueuingStrategy, ReadableByteSource,
+    ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
+    StreamError, StreamPipeOptions, StreamResult, TransformStream,
+    TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
+    WritableStreamDefaultController, impl_stream_error_from,
 };
 
 #[derive(Debug)]
@@ -440,8 +440,9 @@ fn a_destination_error_reaches_the_source_with_its_type() {
     });
 }
 
+/// `Closed` would tell the writer that its own stream has closed.
 #[test]
-fn a_closed_destination_shows_as_closed_upstream() {
+fn a_closed_destination_is_named_upstream() {
     run(|| async {
         let mut destination = WritableStream::builder(Discard).spawn(spawn);
         timeout(destination.close()).await.unwrap();
@@ -451,9 +452,30 @@ fn a_closed_destination_shows_as_closed_upstream() {
 
         let pipe = timeout(readable.pipe_to(&mut destination, None)).await;
 
-        assert_eq!(pipe, Err(StreamError::Closed));
+        assert_eq!(pipe, Err(StreamError::DestinationClosed));
         let writer = upstream.get_writer();
-        assert_eq!(timeout(writer.closed()).await, Err(StreamError::Closed));
+        assert_eq!(
+            timeout(writer.closed()).await,
+            Err(StreamError::DestinationClosed)
+        );
+    });
+}
+
+#[test]
+fn an_async_write_into_a_closed_destination_is_a_broken_pipe() {
+    run(|| async {
+        let transform = TransformStream::builder(IdentityTransformer::<Vec<u8>>::new());
+        let (readable, mut upstream) = transform.spawn(spawn).split();
+        let reason = StreamError::DestinationClosed;
+        timeout(readable.cancel(Some(reason.clone())))
+            .await
+            .unwrap();
+
+        let refused = timeout(futures::AsyncWriteExt::write(&mut upstream, b"late")).await;
+
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(refused.to_string(), reason.to_string());
     });
 }
 

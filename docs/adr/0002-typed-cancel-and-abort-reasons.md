@@ -68,12 +68,15 @@ wrapped error there would print the message twice in any report that walks the c
 through `AsyncRead`, or through `?` into a boxed error, therefore still answers
 `downcast_ref`, and a state is still its variant. The `io::Error` that `AsyncWrite` makes for a
 closing, closed or dead stream has the kind `BrokenPipe` for all three, and holds the
-`StreamError` that says which.
+`StreamError` that says which. A transform's writer gets the same kind if the pipe after the
+transform found its destination closed.
 
 **States are variants.** A call refused because of the stream's state returns `Closing`,
 `Closed` or `Errored`. A transform ends its sides with `Terminated` or `WritableDropped`,
-and a value that a call cannot take gives `InvalidArgument`. The enum is
-`#[non_exhaustive]`, so a later state is not a breaking change.
+and a value that a call cannot take gives `InvalidArgument`. A pipe into a closing or closed
+destination returns `DestinationClosed` and cancels its source with it. A writer upstream of a
+transform gets that error too, and `Closed` there would say that the writer's own stream had
+closed. The enum is `#[non_exhaustive]`, so a later state is not a breaking change.
 
 **A tee with two reasons joins them.** The source of a tee is cancelled once, with the
 reasons of both branches. The spec passes an array. Here one reason is passed on unchanged,
@@ -98,9 +101,7 @@ Costs and limits:
   `signal.aborted()`.
 - **A reason that names a state can be misread.** A pipe passes on whatever its other end
   failed with, `TaskDropped` and `Canceled` included. A destination can therefore report
-  `TaskDropped` although its own task is running. A pipe into a closed or closing destination
-  cancels its source with `Closed`. If the source is the readable side of a transform, a writer
-  upstream sees `Closed` on a stream that nobody closed.
+  `TaskDropped` although its own task is running.
 - **`pipe_through` with `prevent_abort` hides the source's error from the reader.** The pipe
   ends without aborting the transform and drops its writable side, and the reader gets
   `WritableDropped`. The spawned pipe drops its own result, so the source's error is lost.
@@ -149,6 +150,7 @@ Costs and limits:
 | `StreamError::Other(e.into())` with a boxed error | `StreamError::other_boxed(e)` |
 | `error.source()` to reach the wrapped error | `error.downcast_ref::<E>()` |
 | `match error { … }` naming every variant | add a `_` arm |
+| Comparing a pipe's error with `"cannot pipe to a closed writable stream"` | match `StreamError::DestinationClosed` |
 | Comparing messages such as `"Terminated"` or `"Stream is closed"` | match `StreamError::Terminated`, `StreamError::Closed` and the other states |
 
 An `AsyncWrite` close that is refused because the stream is already closing fails with
@@ -168,5 +170,6 @@ An `AsyncWrite` close that is refused because the stream is already closing fail
 - `boxing_a_stream_error_does_not_hide_it`,
   `an_io_error_gives_back_the_stream_error_it_holds` and
   `an_io_error_holds_only_the_message` cover the conversions.
-- `a_closed_destination_shows_as_closed_upstream` and
-  `prevent_abort_hides_the_source_error_from_the_reader` cover the two misleading states.
+- `a_closed_destination_is_named_upstream` and
+  `an_async_write_into_a_closed_destination_is_a_broken_pipe` cover `DestinationClosed`.
+- `prevent_abort_hides_the_source_error_from_the_reader` covers the error that is lost.

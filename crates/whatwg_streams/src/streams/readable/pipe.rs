@@ -241,9 +241,9 @@ where
         }
         End::DestinationClosed => {
             drop(destination);
-            let cancel = cancel_source(Some(StreamError::Closed));
+            let cancel = cancel_source(Some(StreamError::DestinationClosed));
             join(cancel, writes_settled).await.0?;
-            Err(StreamError::Closed)
+            Err(StreamError::DestinationClosed)
         }
         End::DestinationErrored(err) => {
             drop(destination);
@@ -291,7 +291,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// If the source fails, the destination is aborted with the source's error. If the destination
     /// fails, or has been told to close before the pipe started, the source is cancelled with that
-    /// error, which is [`StreamError::Closed`] for a destination that is closing or closed. Either way
+    /// error, which is [`StreamError::DestinationClosed`] for a destination that is closing or closed. Either way
     /// the pipe returns the error. [`StreamPipeOptions`] can turn off each of these effects on the
     /// other end.
     ///

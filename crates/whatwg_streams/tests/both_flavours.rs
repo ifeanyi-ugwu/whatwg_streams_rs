@@ -85,6 +85,7 @@ fn a_state_converts_to_the_state_of_the_same_name() {
         (StreamError::Aborted, Local::Aborted),
         (StreamError::Closing, Local::Closing),
         (StreamError::Closed, Local::Closed),
+        (StreamError::DestinationClosed, Local::DestinationClosed),
         (StreamError::Errored, Local::Errored),
         (StreamError::Terminated, Local::Terminated),
         (StreamError::WritableDropped, Local::WritableDropped),
