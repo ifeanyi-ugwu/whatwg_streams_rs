@@ -8,10 +8,10 @@ use whatwg_streams::{
     IdentityTransformer, OtherError, PipeBuilder, QueuingStrategy, ReadableByteSource,
     ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
     ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
-    StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, TeeBuilder, TransformStream,
-    TransformStreamBuilder, TransformStreamDefaultController, Transformer, TryEnqueueError,
-    WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-    WritableStreamDefaultWriter, impl_stream_error_from,
+    StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, TeeBuilder, TeeCancelReasons,
+    TransformStream, TransformStreamBuilder, TransformStreamDefaultController, Transformer,
+    TryEnqueueError, WritableSink, WritableStream, WritableStreamBuilder,
+    WritableStreamDefaultController, WritableStreamDefaultWriter, impl_stream_error_from,
 };
 
 /// Not `Debug`, as chunks, sources and sinks often are not.
@@ -54,6 +54,7 @@ fn every_type_is_exported_and_debug() {
     is_debug::<PipeBuilder<Chunk, Chunk>>();
     is_debug::<StreamPipeOptions>();
     is_debug::<TeeBuilder<Chunk>>();
+    is_debug::<TeeCancelReasons>();
     is_debug::<BackpressureMode>();
 
     is_debug::<WritableStream<Chunk>>();

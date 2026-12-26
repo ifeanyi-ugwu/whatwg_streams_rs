@@ -14,7 +14,7 @@ pub use self::{
     controller::ReadableStreamDefaultController,
     pipe::{PipeBuilder, StreamPipeOptions},
     reader::ReadableStreamDefaultReader,
-    tee::TeeBuilder,
+    tee::{TeeBuilder, TeeCancelReasons},
 };
 use super::{
     byte_source_trait::ReadableByteSource, byte_state::ByteStreamState, error::StreamError,

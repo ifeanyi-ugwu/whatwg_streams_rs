@@ -81,8 +81,9 @@ closed. The enum is `#[non_exhaustive]`, so a later state is not a breaking chan
 **A tee with two reasons joins them.** The source of a tee is cancelled once, with the
 reasons of both branches. The spec passes an array. Here one reason is passed on unchanged,
 and so is the same reason from both branches, as when one `AbortController` stops a pipe on
-each. Two different ones become one error that displays as `a; b` and has the first branch's
-reason as its `source()`.
+each. Two different ones become one error that displays as `a; b`. It holds a public
+`TeeCancelReasons`, whose `first()` and `second()` return them with their types. Its `source()`
+is the first reason's own source, because the message already holds the reason.
 
 ## Consequences
 
@@ -116,7 +117,8 @@ Costs and limits:
 - **Two reasons made from the same text are not equal.** Reasons compared by content as
   strings. An `Other` compares by identity, because different errors can have the same
   message.
-- **The second reason of a tee is text only.** An error has one `source()`.
+- **The causes of a tee's second reason are not in the chain.** An error has one `source()`. Code
+  that needs them asks for the `TeeCancelReasons`.
 - **Under `send` a reason is `Send + Sync`**, as every `StreamError` is.
 - Trait implementations that name the parameter's type have to change. See below.
 

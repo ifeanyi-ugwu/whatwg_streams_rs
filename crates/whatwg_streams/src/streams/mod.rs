@@ -18,6 +18,7 @@ pub use self::{
         ByobRequest, PipeBuilder, ReadableByteStreamController, ReadableSource, ReadableStream,
         ReadableStreamBYOBReader, ReadableStreamBuilder, ReadableStreamDefaultController,
         ReadableStreamDefaultReader, StreamPipeOptions, StreamTypeMarker, TeeBuilder,
+        TeeCancelReasons,
     },
     shared::{AbortController, AbortSignal, StreamResult},
     transform::{
