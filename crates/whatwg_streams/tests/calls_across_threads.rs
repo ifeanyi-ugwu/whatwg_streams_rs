@@ -211,7 +211,8 @@ mod readable {
     use super::*;
     use std::sync::mpsc;
     use whatwg_streams::{
-        ReadableSource, ReadableStream, ReadableStreamDefaultController, TransformStream,
+        BytesMut, ReadableByteSource, ReadableByteStreamController, ReadableSource, ReadableStream,
+        ReadableStreamBYOBReader, ReadableStreamDefaultController, TransformStream,
         TransformStreamDefaultController, Transformer,
     };
 
@@ -224,6 +225,20 @@ mod readable {
             controller: &mut ReadableStreamDefaultController<u32>,
         ) -> StreamResult<()> {
             self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    impl ReadableByteSource for Outside<ReadableByteStreamController> {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn pull(&mut self, _: &mut ReadableByteStreamController) -> StreamResult<()> {
             Ok(())
         }
     }
@@ -300,6 +315,74 @@ mod readable {
             });
             drive(&mut tasks);
             assert_eq!(poll(&mut read), Some(Ok(None)), "round {round}");
+        }
+    }
+
+    /// Releases the reader of a byte stream on another thread, and runs `next` beside that.
+    fn release_and(
+        release: impl FnOnce(ReadableStreamBYOBReader, &ReadableByteStreamController) + Send,
+        next: impl FnOnce(Waits, &ReadableByteStreamController),
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (stream, task) = ReadableStream::builder_bytes(Outside(tx)).prepare();
+        let mut tasks = [task.boxed()];
+        drive(&mut tasks);
+        let controller = rx.recv().unwrap();
+        let reader = stream.get_byob_reader();
+        let waits = Waits {
+            read: reader.read_owned(BytesMut::zeroed(1)).boxed(),
+            closed: reader.closed().boxed(),
+        };
+        thread::scope(|scope| {
+            let controller = &controller;
+            scope.spawn(move || release(reader, controller));
+            next(waits, controller);
+        });
+    }
+
+    struct Waits {
+        read: BoxFuture<'static, StreamResult<BytesMut>>,
+        closed: BoxFuture<'static, StreamResult<()>>,
+    }
+
+    fn outcome<F: Future + Unpin>(future: &mut F) -> F::Output {
+        loop {
+            if let Some(output) = poll(future) {
+                return output;
+            }
+        }
+    }
+
+    /// The wait looks for the release first and for the end after that, and both can come in between.
+    #[test]
+    fn a_wait_does_not_take_an_end_for_the_release_before_it() {
+        for round in 0..ROUNDS {
+            release_and(
+                |reader, controller| {
+                    let _stream = reader.release_lock();
+                    controller.close().unwrap();
+                },
+                |mut waits, _| {
+                    let closed = outcome(&mut waits.closed);
+                    assert_eq!(closed, Err(StreamError::ReaderReleased), "round {round}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_does_not_fail_before_the_wait_beside_it() {
+        for round in 0..ROUNDS {
+            release_and(
+                |reader, _| drop(reader.release_lock()),
+                |mut waits, controller| {
+                    let read = outcome(&mut waits.read);
+                    assert_eq!(read, Err(StreamError::ReaderReleased), "round {round}");
+                    let _ = controller.close();
+                    let closed = outcome(&mut waits.closed);
+                    assert_eq!(closed, Err(StreamError::ReaderReleased), "round {round}");
+                },
+            );
         }
     }
 }

@@ -25,7 +25,7 @@ use self::{
     controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
 };
 use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, SharedPtr};
-use super::shared::{StreamResult, debug_by_name};
+use super::shared::{Release, StreamResult, debug_by_name};
 use crate::common::{ByteStream, DefaultStream};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
@@ -132,6 +132,7 @@ enum StreamCommand<T> {
     ReleaseReads {
         /// [`SharedState::posted`] when it was released.
         after: u64,
+        reader: Release,
     },
     /// For a byte stream, whose state has been cancelled already. That state says that the source is still
     /// to be told, so nothing goes wrong if the task runs before this comes.

@@ -290,9 +290,12 @@ impl<T> SharedState<T> {
         }
     }
 
-    pub(super) async fn closed(&self) -> StreamResult<()> {
-        let waiter = self.closed_wakers.slot();
-        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
+    pub(super) fn closed(
+        self: &SharedPtr<Self>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T> {
+        let state = self.clone();
+        let waiter = state.closed_wakers.slot();
+        poll_fn(move |cx| waiter.poll_until(cx, || state.outcome()))
     }
 
     pub(super) fn ready_waiter(&self) -> WakerSlot {

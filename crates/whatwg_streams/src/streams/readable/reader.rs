@@ -81,21 +81,21 @@ impl<T> Drop for TaskRead<T> {
     }
 }
 
-pub(super) enum ReadyState<'a, T> {
-    Default(&'a SharedState<T>),
-    Byte(&'a ByteStreamState),
+pub(super) enum ReadyState<T> {
+    Default(SharedPtr<SharedState<T>>),
+    Byte(SharedPtr<ByteStreamState>),
 }
 
 /// One `ready()`. The stream counts it as demand from when it first has to wait until it resolves
 /// or is dropped.
-pub(super) struct ReadyWait<'a, T> {
-    state: ReadyState<'a, T>,
+pub(super) struct ReadyWait<T> {
+    state: ReadyState<T>,
     waiter: WakerSlot,
     counted: bool,
 }
 
-impl<'a, T> ReadyWait<'a, T> {
-    pub(super) fn new(state: ReadyState<'a, T>, waiter: WakerSlot) -> Self {
+impl<T> ReadyWait<T> {
+    pub(super) fn new(state: ReadyState<T>, waiter: WakerSlot) -> Self {
         Self {
             state,
             waiter,
@@ -104,7 +104,7 @@ impl<'a, T> ReadyWait<'a, T> {
     }
 
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<()>> {
-        let result = match self.state {
+        let result = match &self.state {
             ReadyState::Default(state) => state.poll_ready(&self.waiter, cx),
             ReadyState::Byte(state) => state.poll_ready(&self.waiter, cx),
         };
@@ -112,7 +112,7 @@ impl<'a, T> ReadyWait<'a, T> {
             self.stop();
         } else if !self.counted {
             self.counted = true;
-            match self.state {
+            match &self.state {
                 ReadyState::Default(state) => state.start_ready_wait(),
                 ReadyState::Byte(state) => state.start_ready_wait(),
             }
@@ -122,7 +122,7 @@ impl<'a, T> ReadyWait<'a, T> {
 
     fn stop(&mut self) {
         if mem::take(&mut self.counted) {
-            match self.state {
+            match &self.state {
                 ReadyState::Default(state) => state.stop_ready_wait(),
                 ReadyState::Byte(state) => state.stop_ready_wait(),
             }
@@ -130,7 +130,7 @@ impl<'a, T> ReadyWait<'a, T> {
     }
 }
 
-impl<T> Drop for ReadyWait<'_, T> {
+impl<T> Drop for ReadyWait<T> {
     fn drop(&mut self) {
         self.stop();
     }
@@ -153,8 +153,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
     }
 
     /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
-    pub async fn closed(&self) -> StreamResult<()> {
-        self.0.closed().await
+    ///
+    /// The future does not borrow the reader. If the reader is released or dropped before the stream has
+    /// ended, the future fails with [`StreamError::ReaderReleased`].
+    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
+        self.0.closed()
     }
 
     /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns `None`.
@@ -174,7 +177,10 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
     /// a high-water mark of 0. A source that has nothing to give is asked once per call. The request
     /// ends when the future resolves or is dropped, but a chunk already on its way still arrives and
     /// stays queued. The WHATWG spec has no such method.
-    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
+    ///
+    /// Like that of [`closed()`](Self::closed), the future does not borrow the reader, and fails if the
+    /// reader goes first.
+    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
         self.0.ready()
     }
 

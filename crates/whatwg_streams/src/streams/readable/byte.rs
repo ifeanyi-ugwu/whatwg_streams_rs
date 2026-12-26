@@ -210,8 +210,11 @@ debug_by_name!(ReadableStreamBYOBReader);
 
 impl ReadableStreamBYOBReader {
     /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
-    pub async fn closed(&self) -> StreamResult<()> {
-        self.0.byte_stream().closed().await
+    ///
+    /// The future does not borrow the reader. If the reader is released or dropped before the stream has
+    /// ended, the future fails with [`StreamError::ReaderReleased`].
+    pub fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<> {
+        self.0.closed()
     }
 
     /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns 0 bytes.

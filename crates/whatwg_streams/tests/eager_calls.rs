@@ -823,6 +823,93 @@ mod readable {
             });
         }
 
+        #[test]
+        fn a_wait_fails_with_its_reader() {
+            run(|| async {
+                for release in [true, false] {
+                    let (stream, controller, log) = numbers().await;
+                    let reader = stream.get_reader();
+                    let ready = support::spawn(reader.ready());
+                    let closed = support::spawn(reader.closed());
+                    let_tasks_run().await;
+                    assert_eq!(log.entries(), ["pull"]);
+                    let stream = release_or_drop(reader, release, |reader| reader.release_lock());
+                    let released = Err(StreamError::ReaderReleased);
+                    assert_eq!(
+                        timeout(ready).await.unwrap(),
+                        released,
+                        "release: {release}"
+                    );
+                    assert_eq!(
+                        timeout(closed).await.unwrap(),
+                        released,
+                        "release: {release}"
+                    );
+                    assert_eq!(controller.enqueue(1).is_ok(), release);
+                    if let Some(stream) = stream {
+                        let reader = stream.get_reader();
+                        assert_eq!(timeout(reader.ready()).await, Ok(()));
+                        assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+                        controller.close().unwrap();
+                        assert_eq!(timeout(reader.closed()).await, Ok(()));
+                    }
+
+                    let (stream, controller, _log) = bytes().await;
+                    let reader = stream.get_reader();
+                    let ready = support::spawn(reader.ready());
+                    let closed = support::spawn(reader.closed());
+                    let_tasks_run().await;
+                    let stream = release_or_drop(reader, release, |reader| reader.release_lock());
+                    let released = Err(StreamError::ReaderReleased);
+                    assert_eq!(
+                        timeout(ready).await.unwrap(),
+                        released,
+                        "release: {release}"
+                    );
+                    assert_eq!(
+                        timeout(closed).await.unwrap(),
+                        released,
+                        "release: {release}"
+                    );
+                    assert_eq!(controller.enqueue("a").is_ok(), release);
+
+                    let Some(stream) = stream else { continue };
+                    let reader = stream.get_byob_reader();
+                    let closed = reader.closed();
+                    drop(reader);
+                    let_tasks_run().await;
+                    assert_eq!(timeout(closed).await, Err(StreamError::ReaderReleased));
+                }
+            });
+        }
+
+        /// Its reader can go before the wait is polled. The end came first all the same.
+        #[test]
+        fn a_wait_for_an_end_that_came_reports_the_end() {
+            run(|| async {
+                for release in [true, false] {
+                    let (stream, controller, _log) = numbers().await;
+                    let reader = stream.get_reader();
+                    let read = reader.read();
+                    let (ready, closed) = (reader.ready(), reader.closed());
+                    controller.enqueue(1).unwrap();
+                    controller.close().unwrap();
+                    let _stream = release_or_drop(reader, release, |reader| reader.release_lock());
+                    assert_eq!(timeout(closed).await, Ok(()), "release: {release}");
+                    assert_eq!(timeout(ready).await, Ok(()), "release: {release}");
+                    assert_eq!(timeout(read).await, Ok(Some(1)));
+
+                    let (stream, controller, _log) = bytes().await;
+                    let reader = stream.get_reader();
+                    let (ready, closed) = (reader.ready(), reader.closed());
+                    controller.error(StreamError::Aborted);
+                    let _stream = release_or_drop(reader, release, |reader| reader.release_lock());
+                    assert_eq!(timeout(closed).await, Err(StreamError::Aborted));
+                    assert_eq!(timeout(ready).await, Err(StreamError::Aborted));
+                }
+            });
+        }
+
         /// Drops the reader, or gets the stream back from it.
         fn release_or_drop<R, S>(reader: R, release: bool, get: impl FnOnce(R) -> S) -> Option<S> {
             release.then(|| get(reader))

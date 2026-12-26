@@ -352,8 +352,13 @@ go of a reader. If a read kept the stream alive, a forgotten future would hold t
 is dropped instead, the chunk goes back to where it was in the queue, also when another reader has the
 stream by then.
 
+**`closed()` and `ready()` follow the same rule.** One that waits when its reader goes fails with
+`ReaderReleased`, as the spec rejects the closed promise. If the stream had ended before that, it reports the
+end. The spec has no `ready()` on a reader.
+
 **What it means for a caller:** keep the reader until its reads are over, or treat `ReaderReleased` as the end
 of a read that nobody waits for.
 
 **Verdict:** no chunk is lost. Pinned by `a_waiting_read_fails_and_leaves_its_chunk`,
-`a_waiting_byte_read_fails_and_leaves_its_bytes` and `a_chunk_that_a_pipe_gives_back_finds_its_place`.
+`a_waiting_byte_read_fails_and_leaves_its_bytes`, `a_chunk_that_a_pipe_gives_back_finds_its_place` and
+`a_wait_fails_with_its_reader`.

@@ -1,6 +1,6 @@
 use super::super::byte_state::ByteRead;
 use super::super::platform::{MaybeSend, SharedPtr};
-use super::super::shared::StreamResult;
+use super::super::shared::{Release, StreamResult};
 use super::{
     ByteStreamState, CancelRequest, ReadableStreamDefaultController, StreamCommand, StreamError,
     StreamTypeMarker,
@@ -10,7 +10,7 @@ use super::{
 };
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot},
-    future::poll_fn,
+    future::{Either, poll_fn},
 };
 use std::{future::Future, ops::Deref};
 
@@ -41,10 +41,10 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
         self.byte_handle().state()
     }
 
-    pub(super) async fn closed(&self) -> StreamResult<()> {
+    pub(super) fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
         match self.default_controller() {
-            Some(controller) => controller.shared.closed().await,
-            None => self.byte_stream().closed().await,
+            Some(controller) => Either::Left(controller.shared.closed()),
+            None => Either::Right(self.byte_stream().closed()),
         }
     }
 
@@ -70,15 +70,15 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
         }
     }
 
-    pub(super) fn ready(&self) -> impl Future<Output = StreamResult<()>> + '_ {
+    pub(super) fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
         let mut wait = match self.default_controller() {
             Some(controller) => ReadyWait::new(
-                ReadyState::Default(&controller.shared),
+                ReadyState::Default(controller.shared.clone()),
                 controller.shared.ready_waiter(),
             ),
             None => {
                 let state = self.byte_stream();
-                ReadyWait::new(ReadyState::Byte(state), state.ready_waiter())
+                ReadyWait::new(ReadyState::Byte(state.clone()), state.ready_waiter())
             }
         };
         poll_fn(move |cx| wait.poll(cx))
@@ -117,33 +117,47 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
         }
     }
 
-    /// Fails the reads that still wait, as their reader is gone.
-    fn release_reads(&self) {
+    /// Fails the reads that still wait and, unless the stream has ended, the waits of their reader.
+    fn release_reads(&self, reader: &Release) {
         match &self.byte_state {
-            Some(byte_state) => byte_state.state().release_reads(),
+            Some(byte_state) => byte_state.state().release_reads(reader),
             None => {
                 let after = self.default_shared().posted();
+                let reader = reader.clone();
                 let _task_gone = self
                     .command_tx
-                    .unbounded_send(StreamCommand::ReleaseReads { after });
+                    .unbounded_send(StreamCommand::ReleaseReads { after, reader });
             }
         }
     }
 }
 
 /// The handle of a stream that has a reader. Without the reader no read goes on, however it goes.
-pub(super) struct LockedHandle<T: MaybeSend + 'static, K: StreamTypeMarker>(
-    Option<ReadableHandle<T, K>>,
-);
+pub(super) struct LockedHandle<T: MaybeSend + 'static, K: StreamTypeMarker> {
+    handle: Option<ReadableHandle<T, K>>,
+    gone: Release,
+}
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> LockedHandle<T, K> {
     pub(super) fn new(handle: ReadableHandle<T, K>) -> Self {
-        Self(Some(handle))
+        Self {
+            handle: Some(handle),
+            gone: Release::default(),
+        }
+    }
+
+    pub(super) fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
+        self.gone.or_else(ReadableHandle::closed(self))
+    }
+
+    pub(super) fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
+        self.gone.or_else(ReadableHandle::ready(self))
     }
 
     pub(super) fn release(mut self) -> ReadableHandle<T, K> {
-        self.release_reads();
-        self.0.take().expect("taken only here, along with self")
+        self.release_reads(&self.gone);
+        let handle = self.handle.take();
+        handle.expect("taken only here, along with self")
     }
 }
 
@@ -151,14 +165,15 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> Deref for LockedHandle<T, K> {
     type Target = ReadableHandle<T, K>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("taken only along with self")
+        let handle = self.handle.as_ref();
+        handle.expect("taken only along with self")
     }
 }
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> Drop for LockedHandle<T, K> {
     fn drop(&mut self) {
-        if let Some(handle) = &self.0 {
-            handle.release_reads();
+        if let Some(handle) = &self.handle {
+            handle.release_reads(&self.gone);
         }
     }
 }

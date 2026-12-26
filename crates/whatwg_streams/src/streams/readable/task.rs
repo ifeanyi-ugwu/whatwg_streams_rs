@@ -209,7 +209,7 @@ where
                     Poll::Ready(Some(command)) => {
                         let after = match &command {
                             StreamCommand::Read { after, .. }
-                            | StreamCommand::ReleaseReads { after } => *after,
+                            | StreamCommand::ReleaseReads { after, .. } => *after,
                             StreamCommand::CancelBytes { .. } => self.shared.posted(),
                         };
                         self.next_command = Some((after, command));
@@ -251,7 +251,11 @@ where
     fn handle_command(&mut self, command: StreamCommand<T>) {
         match command {
             StreamCommand::Read { completion, .. } => self.read(completion),
-            StreamCommand::ReleaseReads { .. } => {
+            StreamCommand::ReleaseReads { reader, .. } => {
+                if self.state == StreamState::Readable {
+                    reader.settle(Err(StreamError::ReaderReleased));
+                    reader.wake();
+                }
                 for completion in self.pending_reads.drain(..) {
                     let _ = completion.send(Err(StreamError::ReaderReleased));
                 }

@@ -1,7 +1,7 @@
 use super::platform::SharedPtr;
 use super::{
     error::StreamError,
-    shared::{REQUESTS_PER_POLL, StreamResult, WakerSet, WakerSlot, remaining_capacity},
+    shared::{REQUESTS_PER_POLL, Release, StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
 use bytes::{Bytes, BytesMut};
 use futures::{future::poll_fn, task::AtomicWaker};
@@ -622,9 +622,9 @@ impl ByteStreamState {
 
     /// Spec ReadableStreamBYOBReaderRelease and its counterpart: the reads that still wait fail. One that
     /// the stream's end has settled already keeps its place, to learn of that when it is next polled.
-    pub(crate) fn release_reads(&self) {
+    pub(crate) fn release_reads(&self, reader: &Release) {
         // Bound to a name so that their buffers drop after the lock is released.
-        let _released = self.update(|inner, effects| {
+        let (_released, open) = self.update(|inner, effects| {
             let (settled, mut released) = mem::take(&mut inner.waiting)
                 .into_iter()
                 .partition(|(_, read)| inner.has_ended_for(read));
@@ -632,8 +632,15 @@ impl ByteStreamState {
             let released_reads: &mut BTreeMap<u64, WaitingRead> = &mut released;
             let wakers = released_reads.values_mut().filter_map(|r| r.waker.take());
             effects.wakers.extend(wakers);
-            released
+            let open = inner.is_open();
+            if open {
+                reader.settle(Err(StreamError::ReaderReleased));
+            }
+            (released, open)
         });
+        if open {
+            reader.wake();
+        }
     }
 
     /// Lets the reads whose buffers the source still has go on without them.
@@ -698,9 +705,10 @@ impl ByteStreamState {
         self.inner.lock().ready_waiting -= 1;
     }
 
-    pub(crate) async fn closed(&self) -> StreamResult<()> {
-        let waiter = self.closed_wakers.slot();
-        poll_fn(|cx| waiter.poll_until(cx, || self.outcome())).await
+    pub(crate) fn closed(self: &SharedPtr<Self>) -> impl Future<Output = StreamResult<()>> + use<> {
+        let state = self.clone();
+        let waiter = state.closed_wakers.slot();
+        poll_fn(move |cx| waiter.poll_until(cx, || state.outcome()))
     }
 }
 
