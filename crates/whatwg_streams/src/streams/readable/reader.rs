@@ -168,8 +168,9 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
         self.0.cancel(reason)
     }
 
-    /// Resolves when the next [`read()`](Self::read) would return immediately: a chunk is queued,
-    /// or the stream has closed. Returns the error if the stream has failed.
+    /// Resolves when a chunk is queued or the stream has closed, which means that the next
+    /// [`read()`](Self::read) does not wait for the source. That read can still be pending at its first
+    /// poll. Returns the error if the stream has failed.
     ///
     /// Takes no chunk, so it can wait for data without committing to a read.
     ///

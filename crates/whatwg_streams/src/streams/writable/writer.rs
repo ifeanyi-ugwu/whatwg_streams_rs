@@ -283,6 +283,9 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
     /// Abort the stream with an optional reason. The stream takes no more chunks from the call on, and
     /// dropping the future does not take the abort back.
     ///
+    /// If the sink is already closing, the close goes on. When it succeeds, `close()` and `abort()` both
+    /// return `Ok`, and the stream is closed.
+    ///
     /// See [`WritableStream::abort`] for what this does to work in progress.
     pub fn abort(
         &self,
@@ -301,7 +304,10 @@ impl<T: MaybeSend + 'static> WritableStreamDefaultWriter<T> {
         self.stream.handle.shared.desired_size()
     }
 
-    /// Waits until the queue has room, or reports why it never will.
+    /// Waits until the queue has room, or returns the error if the stream fails or has failed.
+    ///
+    /// On a stream that is closing or closed it returns `Ok`, as in the standard, and the next write is
+    /// refused.
     ///
     /// The future does not borrow the writer. If the writer is released or dropped before there is room, the
     /// future fails with [`StreamError::WriterReleased`].

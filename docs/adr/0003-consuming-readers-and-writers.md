@@ -96,7 +96,9 @@ Wins:
 
 - A second reader, a `close()` behind a writer's back and a read during a pipe are compile errors.
 - Getters return the reader or the writer, with no `Result` and no spare handle.
-- Streams with the same chunk type have the same type, whatever made them.
+- Streams with the same chunk type have the same type, whatever source or sink they were made from. A byte
+  stream is the exception: a `ReadableStream<Bytes>` is a default stream, and one from `builder_bytes` is a
+  `ReadableStream<Bytes, ByteStream>`.
 - A source outlives a pipe that failed, with every unwritten chunk that the pipe held.
 
 Costs:

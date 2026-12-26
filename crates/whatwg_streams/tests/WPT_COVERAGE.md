@@ -95,18 +95,15 @@ finishes prevents `pull()` from ever running (`cancel_before_start_finishes_prev
 and `desired_size` reflects HWM minus the queue depth, not just the empty-queue
 case (`controller_desired_size_reflects_queue_depth`). A surplus `controller.error()` is a
 no-op — the first error wins (`controller_surplus_error_is_noop_first_wins`), matching the
-writable side; the `ControllerMsg::Error` handler applies only while the stream is still
-`readable`, so a concurrent two-clone `error()` race is first-wins rather than last-wins.
+writable side, and so is a race between two clones of the controller.
 
-"should only call pull once upon starting the stream" (`pull_called_once_on_idle_started_stream`)
-surfaced and fixed a real busy-loop divergence: an idle started stream (default HWM 1, whose
-`pull()` enqueues nothing) must call `pull()` exactly once and then stop. The pull gate was
-level-triggered on `desired_size > 0`, so it re-fired forever (measured ~25k pulls in 50 ms —
-a pegged core). Fixed by making the gate edge-triggered via a task-local `needs_pull` flag,
-mirroring the spec's `ReadableStreamDefaultControllerCallPullIfNeeded`/`[[pullAgain]]`: armed
-after start, after each enqueue, and after each read's pull steps; consumed when serviced. The
-autonomous HWM-fill loop (`pull_loops_autonomously_until_hwm_with_no_reads`) still holds — an
-enqueueing pull re-arms the flag, which is exactly `[[pullAgain]]`.
+"should only call pull once upon starting the stream" (`pull_called_once_on_idle_started_stream`): an
+idle started stream (default HWM 1, whose `pull()` enqueues nothing) calls `pull()` once and then stops.
+The pull gate is edge-triggered, as the spec's `ReadableStreamDefaultControllerCallPullIfNeeded` is: it is
+armed after start, after each enqueue, after each read's pull steps and by a `ready()` that starts to wait,
+and disarmed when it fires. A stream still fills up to its mark with no reads
+(`pull_loops_autonomously_until_hwm_with_no_reads`), because a pull that enqueues arms the gate again. That is
+the spec's `[[pullAgain]]`.
 
 `bad-underlying-sources.any.js` "read should not error if it dequeues and pull() throws"
 (`read_succeeds_when_dequeue_triggers_throwing_pull`): a read served from the committed queue
@@ -185,9 +182,8 @@ close (`controller_error_beats_queued_close`).
 
 Count/byte-length strategy construction is exercised by every `CountQueuingStrategy::new`
 call. `floating-point-total-queue-size.any.js` is untranslatable (integer `usize` queue
-total, no f64 drift), and `reentrant-strategy.any.js` falls under the reentrancy-inside-`size()`
-skip (see transform strategies below). `QueuingStrategy::size(&self, &T) -> usize` is not given the
-stream. One that captures a controller can use it, because no lock is held during the call
+total, no f64 drift). `reentrant-strategy.any.js` is covered with the transform strategies below. Two
+strategies that use each other's streams from two threads do not wait for each other
 (`strategies_on_two_threads_do_not_deadlock` in `public_surface.rs`).
 
 ### `writable-streams/general.any.js`
@@ -209,8 +205,7 @@ failing-constructor writer tests (§6).
 The stored error is first-wins: a surplus `controller.error()` on an already-errored stream is a
 no-op (`surplus_controller_error_is_noop_first_wins`), and a `controller.error()` raised inside a
 sink `write()` that then rejects still wins over that write's own rejection as the stored error —
-its message ordering is resolved by draining controller messages before recording the write
-rejection (`controller_error_before_write_rejection_wins_stream_error`). Each write promise still
+the error and the rejection are ordered under one lock (`controller_error_before_write_rejection_wins_stream_error`). Each write promise still
 carries its own error; only the shared stored error (`closed()`/`ready()`) is pinned to the first.
 A `controller.error()` on an otherwise idle stream still settles a waiting `closed()`
 (`controller_error_while_idle_rejects_closed_promptly`).
@@ -282,13 +277,9 @@ rejects with it and `preventAbort` keeps the writable usable
 no-pending-writes variant already covered.
 
 Also covered: abort after the *writable* errored while the pipe is blocked awaiting a source read
-(`pipe_to_late_abort_no_effect_after_writable_errored`). The pipe already selects `writer.closed()`
-alongside the read, so it observes a destination error while reading — but this surfaced a
-writable-task bug: controller messages were drained with a non-waking `try_next()`, so a
-`controller.error()` arriving while the task was idle (no command, no in-flight write) sat
-unprocessed and `closed()`/`ready()` never settled. The task now polls `ctrl_rx` with a registered
-waker, fixing that whole class (also pinned directly, independent of piping, by
-`controller_error_while_idle_rejects_closed_promptly`).
+(`pipe_to_late_abort_no_effect_after_writable_errored`). The pipe watches the destination while it waits for a
+read. A `controller.error()` that arrives while the writable's task is idle wakes it, so `closed()` and `ready()`
+settle (`controller_error_while_idle_rejects_closed_promptly`).
 
 Once the pipe has begun to shut down, a signal does not change its result: one that fires while the
 destination runs its final `close()` leaves the pipe's result to that close
@@ -315,13 +306,12 @@ source and rejects — with a throwing `source.cancel()` surfacing its rejection
 closed out from under the pipe. A destination counts as closed from the moment its close is requested,
 as with the spec's `WritableStreamCloseQueuedOrInFlight`, and no chunk is taken from the source after
 that (`a_closing_destination_costs_the_source_nothing`,
-`closing_the_destination_ends_a_pipe_that_waits_for_a_chunk`).
+`closing_the_destination_between_pipes_ends_the_second`).
 
 The mirror case — the *source* is already closed when the destination errors — must NOT cancel
 the source: the last write rejects, `pipe_to` rejects with that write error, and the source's
 `cancel()` is never invoked (cancelling a closed readable is a no-op; `preventCancel` is
-irrelevant). Already correct — the readable's Cancel command short-circuits a `Closed` stream
-without running the source's cancel steps — pinned by
+irrelevant). Pinned by
 `pipe_to_last_write_error_does_not_cancel_already_closed_source`.
 
 ### `piping/multiple-propagation.any.js`
@@ -349,9 +339,8 @@ the one the spec uses by default);
 method-as-method / `.apply`-`.call` `this`-binding; the `readableType`/`writableType`
 constructor guards; synchronous constructor throwing (construction is infallible — a
 start() rejection errors the stream instead); subclassing; and properties /
-patched-global introspection — all JS object-model concerns. The reentrant-strategies
-and lipfuzz files exercise JS re-entrancy and a specific string transform that add no
-distinct Rust behaviour.
+patched-global introspection — all JS object-model concerns. The lipfuzz file exercises
+a specific string transform that adds no distinct Rust behaviour.
 
 ### `transform-streams/backpressure.any.js`, `cancel.any.js`, `flush.any.js`, `terminate.any.js`, `strategies.any.js`, `reentrant-strategies.any.js`
 
@@ -359,9 +348,9 @@ Backpressure, cancel/abort propagation, terminate, and flush behaviour are cover
 the existing transform suite. (Note: backpressure's "writer.closed should resolve after
 readable is canceled" tests assert a *rejection* in their bodies — the title is a WPT
 naming quirk — matching the covered reject-on-cancel behaviour.) Added: a write parked on
-readable backpressure rejects when the writable is aborted (`errors.any.js` — the abort-side
-complement to the covered cancel-side `readable_cancel_clears_backpressure_and_closes_writer`),
-pinned by `abort_rejects_write_parked_on_backpressure` in `regress_T.rs`; and when `writable.close()` wins a
+readable backpressure rejects when the writable is aborted. It does so at once, where the spec waits for a
+read. That is an accepted divergence, listed below
+(`abort_rejects_write_parked_on_backpressure` in `regress_T.rs`). Also added: when `writable.close()` wins a
 race with a parallel `readable.cancel()`, `flush()` runs, `transformer.cancel()` is not
 called, and both sides resolve cleanly (`flush.any.js` — `close_flush_wins_over_parallel_cancel`),
 the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`. A
@@ -369,15 +358,25 @@ the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cance
 (`concurrent_cancel_and_close_call_cancel_at_most_once` and
 `a_close_during_a_cancel_succeeds_with_it`).
 
-`strategies.any.js`: the default strategies are spec-correct — writable HWM 1, readable
-HWM 0 — verified by `default_strategy_hwms`. (The readable default was previously HWM 1;
-correcting it to 0 means a transform with no explicit readable strategy backpressures
-immediately, so tests that await a write before reading set an explicit readable HWM 1.)
+`strategies.any.js`: the default strategies are those of the spec — writable HWM 1, readable
+HWM 0 — verified by `default_strategy_hwms`. A transform with no explicit readable strategy therefore
+applies backpressure from the start, and tests that await a write before reading set an explicit readable
+HWM 1. The size-function-throws and RangeError-for-bad-HWM cases are untranslatable (`size` is an infallible
+trait method; HWM is `usize`).
 
-Skipped as untranslatable: all of `reentrant-strategies.any.js` (every test calls a
-stream method *inside* `size()`, but `QueuingStrategy::size(&self, &T) -> usize` is a
-pure function with no stream access); and the `strategies.any.js` size-function-throws /
-RangeError-for-bad-HWM cases (size is an infallible trait method; HWM is `usize`).
+`reentrant-strategies.any.js`, here and in `readable-streams/`, and the writable `reentrant-strategy.any.js` call
+the stream from inside `size()`. A strategy that holds a controller, a reader or a writer can do that, because no
+lock is held during the call.
+
+- The nested call comes first: a chunk enqueued or written inside `size()` goes ahead of the chunk being
+  measured, as in the spec (`a_strategy_can_call_the_transform_that_it_measures_for` and
+  `size_can_write_to_its_own_stream`).
+- A `size()` that ends the stream has the chunk dropped, as in the spec. The call that brought the chunk fails,
+  which is an accepted divergence, listed below. A `write()` whose `size()` closes or aborts the writable is refused
+  in the spec too.
+- A `read()` made inside `size()` gets the chunk being measured. The spec leaves that chunk behind the next one
+  ([whatwg/streams#794](https://github.com/whatwg/streams/issues/794)).
+- `releaseLock()` inside `size()` is untranslatable (§2).
 
 `cancel.any.js` tests 6/7 — where the transformer's `cancel()` calls `controller.error()` — are
 covered (`cancel_calling_controller_error_rejects_cancel_and_parallel_close`,
@@ -445,19 +444,16 @@ solely to satisfy them.
 branch and read into their own buffer — pinned by `byte_tee_branch_supports_byob_reader`.
 The branches default to a high-water mark of 0, as in the spec, so the source is read only while a branch
 is (`byte_tee_reads_nothing_before_a_branch_is_read`).
-Both branches drain the full content independently (each owns its `Vec<u8>`), cancel-one
+Both branches drain the full content independently (they share each chunk as a `Bytes`), cancel-one
 keeps the other live, and canceling both fires the source's `cancel()` exactly once —
 covered by the byte-tee tests plus the generic tee suite in `readable/tee.rs` (the
 coordinator is shared between default and byte tee; it enqueues directly into each
 branch's controller, which serves a parked read at once).
 
-This was previously a divergence (byte tee yielded *default* branches). It is now
-implemented: `tee()` stays universal, and the `TeeBuilder` terminal methods are split by
-pinning `K` to a concrete type (`DefaultStream` vs `ByteStream`), so no specialization is
-needed. The handing of an owned `Vec<u8>` to each branch is exactly the spec's
-`CloneAsUint8Array` — the spec copies for branch 2 precisely because BYOB reads detach the
-buffer, so branches cannot share one. The only genuinely untranslatable part is the
-JS-level buffer-aliasing assertions, which do not exist when each branch owns its bytes.
+The `TeeBuilder` terminal methods are split by pinning `K` to a concrete type (`DefaultStream` vs
+`ByteStream`), so no specialization is needed. The spec copies each chunk for the second branch
+(`CloneAsUint8Array`), because a BYOB read detaches its buffer. A `Bytes` is immutable, so the branches share it.
+The only untranslatable part is the JS-level buffer-aliasing assertions.
 
 ### `piping/pipe-through.any.js`
 
@@ -539,6 +535,25 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   even during a write.** The spec fulfils then, because the writable is not yet "errored". Pinned by
   `terminate_during_cancel_rejects_it_during_a_write_too`.
 
+- **`error()` on a transform's controller fails a `close()` or an `abort()` that a `readable.cancel()` has
+  overtaken, and the cancel with it.** In the spec both succeed. Pinned by
+  `an_error_after_the_cancel_still_fails_a_close_or_an_abort`.
+- **A pipe stops as soon as its destination begins to fail.** The spec's pipe goes on until the write in the sink is
+  over, so the source is cancelled later, and a signal or the end of the source in the meantime decides the result.
+  Pinned by `a_pipe_stops_as_soon_as_its_destination_fails`.
+- **Each BYOB read that starts to wait pulls an idle source.** The spec pulls for the first one only. Pinned by
+  `each_waiting_byob_read_pulls_an_idle_source`.
+- **A write that waits for readable backpressure settles when `transformer.cancel()` has returned**, also if that call
+  raised an error early or an `abort()` overlaps it. The spec rejects the write at once, with the reason of the abort.
+  Pinned by `a_write_that_waits_for_room_waits_for_the_transformers_cancel` and
+  `a_write_that_a_cancel_ended_keeps_its_reason_when_an_abort_overlaps`.
+- **`writable.abort()` of a transform rejects a write that waits for readable backpressure, and runs
+  `transformer.cancel()`, at once.** The spec waits for a read. Pinned by `abort_rejects_write_parked_on_backpressure`
+  in `regress_T.rs`.
+- **A chunk whose `size()` ends the stream is refused.** The spec drops it and lets the call succeed. Pinned by
+  `a_chunk_whose_size_call_closes_the_stream_is_refused` in `regress25_readable.rs` and
+  `a_strategy_can_call_the_transform_that_it_measures_for`.
+
 **A push-model byte source and a parked read.** A source whose `pull()` produces nothing and that
 `enqueue`s later, from another task, serves a read that was already waiting, whichever reader it came
 from. The same goes for an out-of-band `close` or `error`. Pinned by
@@ -595,8 +610,7 @@ deferred until a read empties the queue, and the controller's `error()` no longe
   controller-not-to-`close` is structural (`close(self)` takes no controller); the rest are
   §6 constructor/brand and Infinity-HWM (HWM is `usize`).
 - `error.any.js` — `controller.error()` errors the stream and surplus-error first-wins are both
-  covered (see `write.any.js` above). `error()` on an already-errored stream is a no-op (the
-  `ControllerMsg::Error` handler short-circuits); the closed-stream no-op variant is not
+  covered (see `write.any.js` above). `error()` on an already-errored stream is a no-op; the closed-stream no-op variant is not
   separately pinned.
 - `bad-underlying-sinks.any.js` — throwing `close`/`write`/`abort` → reject (covered in
   close/write/abort.rs); constructor getter-throws and non-function props are §6.

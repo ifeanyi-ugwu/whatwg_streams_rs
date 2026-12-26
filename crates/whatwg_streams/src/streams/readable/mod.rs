@@ -87,6 +87,10 @@ impl StreamTypeMarker for ByteStream {
 /// The source is dropped without a call to [`cancel`](Self::cancel) when the stream, or the reader it
 /// became, is dropped, even if `start` or `pull` is still running. Put cleanup that must always
 /// happen in `Drop`.
+///
+/// Each method can be written as an `async fn`. The `MaybeSend` in the signatures means `Send` for the
+/// streams at the root of the crate, whose futures must not hold an `Rc` across an `.await`. It asks for
+/// nothing under `local`.
 pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     /// Called once, when the stream's task first runs. The stream is not pulled until this finishes, and
     /// fails if this does. To push chunks from outside [`pull`](Self::pull), keep a clone of the
@@ -101,6 +105,10 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     /// Called when the stream wants more data. Optional (spec: a source with no `pull` gets a
     /// no-op pull algorithm) — implement it for the usual pull-driven source; omit it for a source
     /// that enqueues everything in `start()` or pushes via a captured controller.
+    ///
+    /// A call that enqueues nothing is not repeated until another `read()` or `ready()` starts to wait
+    /// or something is enqueued. A source that skips some of its input has to loop here until it has a
+    /// chunk to enqueue or can close the stream. Otherwise the read that is waiting goes on waiting.
     fn pull(
         &mut self,
         #[allow(unused)] controller: &mut ReadableStreamDefaultController<T>,

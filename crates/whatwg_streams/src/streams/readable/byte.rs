@@ -217,7 +217,7 @@ impl ReadableStreamBYOBReader {
         self.0.closed()
     }
 
-    /// Resolves when the next read would return immediately, as
+    /// Resolves when the next read does not have to wait for the source, as
     /// [`ReadableStreamDefaultReader::ready`](super::ReadableStreamDefaultReader::ready) does.
     /// Waiting here asks the source for bytes, but lends it no buffer to fill:
     /// [`byob_request`](ReadableByteStreamController::byob_request) returns `None`.

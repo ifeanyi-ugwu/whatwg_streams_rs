@@ -327,7 +327,11 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     }
 }
 
-/// Transformer trait
+/// What a [`TransformStream`] does with each chunk.
+///
+/// Each method can be written as an `async fn`. The `MaybeSend` in the signatures means `Send` for the
+/// streams at the root of the crate, whose futures must not hold an `Rc` across an `.await`. It asks for
+/// nothing under `local`.
 ///
 /// # Interrupted calls
 ///
@@ -1192,6 +1196,9 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
     }
 
     /// Hands the tasks of both sides and of the transformer to `spawn_fn` as one, and returns the stream.
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> TransformStream<I, O>
     where
         F: FnOnce(PlatformFuture<'static, ()>) -> R,
@@ -1204,7 +1211,11 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static, T: Transformer<I, O> + 'sta
         stream
     }
 
-    /// Spawn each part separately
+    /// Hands the task of the readable side to `rf`, that of the writable side to `wf` and the
+    /// transformer's to `tf`, and returns the stream.
+    ///
+    /// Each task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn_parts<F1, F2, F3, R1, R2, R3>(
         self,
         rf: F1,
