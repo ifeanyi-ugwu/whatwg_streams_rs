@@ -874,9 +874,10 @@ mod readable {
 
                     let Some(stream) = stream else { continue };
                     let reader = stream.get_byob_reader();
-                    let closed = reader.closed();
+                    let (ready, closed) = (reader.ready(), reader.closed());
                     drop(reader);
                     let_tasks_run().await;
+                    assert_eq!(timeout(ready).await, Err(StreamError::ReaderReleased));
                     assert_eq!(timeout(closed).await, Err(StreamError::ReaderReleased));
                 }
             });
@@ -906,6 +907,26 @@ mod readable {
                     assert_eq!(timeout(closed).await, Err(StreamError::Aborted));
                     assert_eq!(timeout(ready).await, Err(StreamError::Aborted));
                 }
+            });
+        }
+
+        #[test]
+        fn a_byob_reader_waits_for_bytes_without_a_buffer() {
+            run(|| async {
+                let (stream, controller, log) = bytes().await;
+                let reader = stream.get_byob_reader();
+                let ready = support::spawn(reader.ready());
+                let_tasks_run().await;
+                assert_eq!(log.entries(), ["pull"]);
+                assert!(controller.byob_request().is_none());
+
+                controller.enqueue("ab").unwrap();
+                assert_eq!(timeout(ready).await.unwrap(), Ok(()));
+                let read = reader.read_owned(BytesMut::zeroed(4)).now_or_never();
+                assert_eq!(read.unwrap().unwrap(), "ab");
+
+                controller.close().unwrap();
+                assert_eq!(timeout(reader.ready()).await, Ok(()));
             });
         }
 

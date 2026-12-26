@@ -217,6 +217,14 @@ impl ReadableStreamBYOBReader {
         self.0.closed()
     }
 
+    /// Resolves when the next read would return immediately, as
+    /// [`ReadableStreamDefaultReader::ready`](super::ReadableStreamDefaultReader::ready) does.
+    /// Waiting here asks the source for bytes, but lends it no buffer to fill:
+    /// [`byob_request`](ReadableByteStreamController::byob_request) returns `None`.
+    pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<> {
+        self.0.ready()
+    }
+
     /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns 0 bytes.
     pub fn cancel(
         &self,
