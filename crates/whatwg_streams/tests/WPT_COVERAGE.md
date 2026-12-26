@@ -526,6 +526,8 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **A byte `tee` does not lend a branch's BYOB buffer to the source.** The spec does. Here the source
   sees no `byob_request()`, and the branches share one chunk. Pinned by
   `a_byte_tee_lends_its_source_no_buffer`.
+- **Dropping a writer rejects its waiting `ready()` and `closed()`.** In the spec only `releaseLock()` does, with a
+  `TypeError` where `release_lock()` gives `StreamError::WriterReleased`. Pinned by `a_wait_fails_with_its_writer`.
 - **Dropping a reader rejects its waiting reads and ends the stream.** In the spec only `releaseLock()`
   rejects them, with a `TypeError` where `release_lock()` gives `StreamError::ReaderReleased`. Pinned by
   `a_waiting_read_fails_and_leaves_its_chunk` and `a_waiting_byte_read_fails_and_leaves_its_bytes`.

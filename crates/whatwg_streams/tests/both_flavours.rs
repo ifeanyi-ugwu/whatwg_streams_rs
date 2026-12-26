@@ -99,6 +99,7 @@ fn a_state_converts_to_the_state_of_the_same_name() {
         (StreamError::Terminated, Local::Terminated),
         (StreamError::WritableDropped, Local::WritableDropped),
         (StreamError::ReaderReleased, Local::ReaderReleased),
+        (StreamError::WriterReleased, Local::WriterReleased),
         (
             StreamError::InvalidArgument("empty"),
             Local::InvalidArgument("empty"),

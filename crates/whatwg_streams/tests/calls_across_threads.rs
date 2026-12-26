@@ -205,6 +205,31 @@ mod writable {
             assert_eq!(ended.1.unwrap_err().to_string(), "stop", "round {round}");
         }
     }
+
+    /// The wait looks for the release first and for the end after that, and both can come in between.
+    #[test]
+    fn a_wait_does_not_take_an_end_for_the_release_before_it() {
+        for round in 0..ROUNDS {
+            let (stream, task) = WritableStream::builder(Sink::default()).prepare();
+            let writer = stream.get_writer();
+            let mut tasks = [task.boxed()];
+            drive(&mut tasks);
+            let mut closed = Box::pin(writer.closed());
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let stream = writer.release_lock();
+                    drop(stream.abort(Some("stop".into())));
+                    drive(&mut tasks);
+                });
+                let closed = loop {
+                    if let Some(closed) = poll(&mut closed) {
+                        break closed;
+                    }
+                };
+                assert_eq!(closed, Err(StreamError::WriterReleased), "round {round}");
+            });
+        }
+    }
 }
 
 mod readable {

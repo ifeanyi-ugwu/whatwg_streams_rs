@@ -362,3 +362,28 @@ of a read that nobody waits for.
 **Verdict:** no chunk is lost. Pinned by `a_waiting_read_fails_and_leaves_its_chunk`,
 `a_waiting_byte_read_fails_and_leaves_its_bytes`, `a_chunk_that_a_pipe_gives_back_finds_its_place` and
 `a_wait_fails_with_its_reader`.
+
+## 13. Writers: dropping one ends the waits, and the stream takes no more
+
+The futures of a writer do not borrow it either. **What happens to them when the writer goes?**
+
+| | `ready()` and `closed()` that wait | the stream |
+| --- | --- | --- |
+| Spec, `releaseLock()` | reject with a `TypeError` | open for the next writer |
+| This impl, `release_lock()` | fail with `StreamError::WriterReleased` | the same |
+| Spec, no reference to the writer is left | go on, as the stream still refers to the writer | open |
+| This impl, writer dropped | fail with `StreamError::WriterReleased` | writes what it has accepted, and drops its sink |
+
+**A wait that was over reports that.** If the stream had ended, or if there was room, the future says so when
+it is polled, as a settled promise does. A `closed()` that waits while the sink is still closing or aborting
+fails, in the spec as well.
+
+**The other futures go on.** `write()`, `flush()`, `close()` and `abort()` report what the sink does.
+`enqueue_when_ready()` borrows the writer, which therefore cannot go before it.
+
+**What it means for a caller:** a task that watches `closed()` has to share the writer, in an `Arc` or an `Rc`.
+Its share keeps the stream open. If the producers drop theirs without a `close()` or an `abort()`, the task waits
+for ever.
+
+**Verdict:** no accepted chunk is lost. Pinned by `a_wait_fails_with_its_writer`,
+`a_wait_that_was_over_reports_that` and `a_wait_does_not_outlast_its_writer_while_the_stream_ends`.

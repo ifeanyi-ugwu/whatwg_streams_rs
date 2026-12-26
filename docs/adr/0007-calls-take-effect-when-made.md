@@ -37,6 +37,11 @@ rejects it too, and its chunk goes to the next reader. Dropping the reader does 
 [ADR 0003](0003-consuming-readers-and-writers.md) decides. Section 12 of
 [the divergences](../explainers/spec-divergences.md) compares that with the standard.
 
+**A `ready()` or a `closed()` fails when its reader or its writer goes first**, with `ReaderReleased` or
+`WriterReleased`. The standard rejects both promises. One that was over before that reports what it had waited for.
+The writes, the flushes, the close and the abort of a writer go on without it. Section 13 of the divergences is about
+the writer.
+
 **Four calls stay lazy:**
 
 - `enqueue_when_ready()` does nothing until it is polled, and dropping it before it finds room writes nothing.
@@ -64,6 +69,9 @@ Costs:
 - **`tokio::select!` makes the call of a branch that its `if` turns off.** `_ = writer.close(), if done` closes the
   stream whatever `done` is. An `async` block around the call puts it off.
 - **A read that is made and dropped can still have asked the source for a chunk.** It arrives, and stays queued.
+- **A task that only watches a stream cannot do it without a share of the reader or the writer.** The share keeps the
+  stream open. If the producers drop their shares of a writer without a `close()` or an `abort()`, the task waits for
+  ever.
 - **A read of a byte stream takes longer.** With one thread, a release build and chunks that are already queued, an
   enqueue and a `read()` took about 180 ns together instead of 130, and four enqueues with a BYOB read across them
   about 275 ns instead of 190. The bytes stay in their chunks until the future is polled, so that they can go back.
@@ -80,6 +88,8 @@ Costs:
   their place among its own.
 - **Let a read keep its stream alive until it is over.** The stream would then outlast its last handle for as long
   as a forgotten future exists, and a source could wait for a reader that nobody can reach.
+- **Let the waits of a writer outlive it.** A dropped writer would then end them with `TaskDropped`, which is also the
+  error of a task that panicked, and a released one would leave them to report on whoever writes next.
 - **`#[must_use]` with a message of its own.** The compiler gives it beside the warning for the future, which stays.
 
 ## Migration
@@ -96,6 +106,8 @@ Code that awaits each call where it makes it does not change.
 | `let _ = writer.close();`, where nothing was to happen | remove it |
 | `let (b, a) = (reader.read(), reader.read());`, where `a` is awaited first and wants the first chunk | make the calls in the order of the chunks |
 | `let read = reader.read(); drop(reader); read.await?;` | drop the reader after the read is over |
+| `tokio::spawn(writer.closed());`, and the writer is released or dropped before the end | keep the writer until the end, share it in an `Arc` with the task, or watch the future of `writer.close()` |
+| `Err(StreamError::TaskDropped)` from a writer's `closed()`, for a writer that was dropped | `Err(StreamError::WriterReleased)` |
 | `let w = Arc::clone(&writer); tokio::spawn(async move { w.close().await });` | the same, or `tokio::spawn(writer.close());` |
 
 ## Validation
@@ -105,8 +117,12 @@ Code that awaits each call where it makes it does not change.
 - `writable` covers a write after a close, a close and an abort whose futures are dropped, and what a flush waits for.
 - `readable::order` checks for each kind of read that chunks follow the calls when the futures are awaited the other
   way round.
+- `a_wait_fails_with_its_writer` and `a_wait_that_was_over_reports_that` cover the waits of a writer.
 - `readable::dropped` covers reads that are dropped before and after their first poll.
   `reads_of_every_kind_leave_the_bytes_in_order` makes and drops random reads and compares the bytes that are left.
 - `readable::without_the_reader` covers reads whose reader is dropped or released, with and without their chunk.
 - `a_dropped_cancel_still_cancels` and `a_read_asks_the_source_before_it_is_polled` cover the source's side.
 - `a_write_after_abort_is_refused` and `a_controller_hears_of_a_cancel_at_once` cover what the stream refuses.
+
+`tests/calls_across_threads.rs` makes a call on one thread and acts on its first effect on another. A close, a read or
+a failing sink call that follows an abort or a cancel must find it in place.

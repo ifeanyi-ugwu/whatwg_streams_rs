@@ -14,7 +14,9 @@ use self::controller::Requests;
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
-use super::shared::{StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity};
+use super::shared::{
+    Release, StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
+};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
@@ -102,6 +104,21 @@ impl Status {
             _ => self.error(),
         }
     }
+
+    /// What a `ready()` reports.
+    fn readiness(&self, high_water_mark: usize) -> Poll<StreamResult<()>> {
+        if let Some(error) = self.error() {
+            return Poll::Ready(Err(error));
+        }
+        match self.state {
+            StreamState::Writable
+                if !self.closing && self.queued_size >= high_water_mark as u128 =>
+            {
+                Poll::Pending
+            }
+            _ => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 impl<T> Shared<T> {
@@ -149,18 +166,26 @@ impl<T> Shared<T> {
     }
 
     fn readiness(&self) -> Poll<StreamResult<()>> {
+        self.status.lock().readiness(self.high_water_mark)
+    }
+
+    /// Spec WritableStreamDefaultWriterRelease: what still waits for `closed` or `ready` fails.
+    fn release_writer(&self, closed: &Release, ready: &Release) {
         let status = self.status.lock();
-        if let Some(error) = status.error() {
-            return Poll::Ready(Err(error));
+        if matches!(status.state, StreamState::Closed | StreamState::Errored(_)) {
+            return;
         }
-        match status.state {
-            StreamState::Writable
-                if !status.closing && status.queued_size >= self.high_water_mark as u128 =>
-            {
-                Poll::Pending
-            }
-            _ => Poll::Ready(Ok(())),
+        closed.settle(Err(StreamError::WriterReleased));
+        match status.readiness(self.high_water_mark) {
+            Poll::Pending => ready.settle(Err(StreamError::WriterReleased)),
+            // There was room, even if the next writer takes it before the wait is polled.
+            Poll::Ready(Ok(())) => ready.settle(Ok(())),
+            // The stream keeps its error, so the wait finds it there.
+            Poll::Ready(Err(_)) => {}
         }
+        drop(status);
+        closed.wake();
+        ready.wake();
     }
 
     fn desired_size(&self) -> Option<isize> {

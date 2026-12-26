@@ -9,7 +9,7 @@ use whatwg_streams::{
     ByteStream, Bytes, BytesMut, CountQueuingStrategy, ReadableByteSource,
     ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
     StreamError, StreamResult, StreamTypeMarker, TryEnqueueError, WritableSink, WritableStream,
-    WritableStreamDefaultController,
+    WritableStreamDefaultController, WritableStreamDefaultWriter,
 };
 
 #[derive(Clone, Default)]
@@ -224,6 +224,133 @@ mod writable {
             assert_eq!(timeout(flushed).await.unwrap(), Ok(()));
             assert_eq!(timeout(closed).await.unwrap(), Ok(()));
             assert_eq!(log.entries(), ["1", "close"]);
+        });
+    }
+
+    /// Drops the writer, or gets the stream back from it.
+    fn release_or_drop(
+        writer: WritableStreamDefaultWriter<u32>,
+        release: bool,
+    ) -> Option<WritableStream<u32>> {
+        release.then(|| writer.release_lock())
+    }
+
+    #[test]
+    fn a_wait_fails_with_its_writer() {
+        run(|| async {
+            for release in [true, false] {
+                for polled in [true, false] {
+                    let (stream, log, permits) = stream(0);
+                    let writer = stream.get_writer();
+                    let writes = [writer.write(1).boxed_local(), writer.write(2).boxed_local()];
+                    writer.enqueue(3).unwrap();
+                    let mut waits = [writer.ready().boxed_local(), writer.closed().boxed_local()];
+                    if polled {
+                        for wait in &mut waits {
+                            assert!(wait.now_or_never().is_none());
+                        }
+                    }
+
+                    let stream = release_or_drop(writer, release);
+
+                    for wait in waits {
+                        assert_eq!(timeout(wait).await, Err(StreamError::WriterReleased));
+                    }
+                    permits.add_permits(9);
+                    for write in writes {
+                        assert_eq!(timeout(write).await, Ok(()));
+                    }
+                    if let Some(stream) = stream {
+                        let writer = stream.get_writer();
+                        assert_eq!(timeout(writer.ready()).await, Ok(()));
+                        assert_eq!(timeout(writer.close()).await, Ok(()));
+                        assert_eq!(timeout(writer.closed()).await, Ok(()));
+                    }
+                    let_tasks_run().await;
+                    assert_eq!(log.entries()[..3], ["1", "2", "3"]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_wait_wakes_when_its_writer_goes() {
+        run(|| async {
+            for release in [true, false] {
+                let (stream, _log, _permits) = stream(0);
+                let writer = stream.get_writer();
+                writer.enqueue(1).unwrap();
+                let ready = support::spawn(writer.ready());
+                let closed = support::spawn(writer.closed());
+                let_tasks_run().await;
+                let _stream = release_or_drop(writer, release);
+                for wait in [ready, closed] {
+                    let released = Err(StreamError::WriterReleased);
+                    assert_eq!(timeout(wait).await.unwrap(), released);
+                }
+            }
+        });
+    }
+
+    /// Its writer can go before the wait is polled. What it waits for came first all the same.
+    #[test]
+    fn a_wait_that_was_over_reports_that() {
+        run(|| async {
+            for release in [true, false] {
+                let (stream, _log, _permits) = stream(9);
+                let writer = stream.get_writer();
+                let (ready, closed) = (writer.ready(), writer.closed());
+                assert_eq!(timeout(writer.close()).await, Ok(()));
+                let _stream = release_or_drop(writer, release);
+                assert_eq!(timeout(ready).await, Ok(()));
+                assert_eq!(timeout(closed).await, Ok(()));
+
+                let (stream, _log, _permits) = self::stream(9);
+                let writer = stream.get_writer();
+                let (ready, closed) = (writer.ready(), writer.closed());
+                assert_eq!(timeout(writer.abort(None)).await, Ok(()));
+                let _stream = release_or_drop(writer, release);
+                assert_eq!(timeout(ready).await, Err(StreamError::Aborted));
+                assert_eq!(timeout(closed).await, Err(StreamError::Aborted));
+
+                let (stream, _log, _permits) = self::stream(0);
+                let writer = stream.get_writer();
+                let ready = writer.ready();
+                if let Some(stream) = release_or_drop(writer, release) {
+                    stream.get_writer().enqueue(1).unwrap();
+                }
+                assert_eq!(timeout(ready).await, Ok(()), "there was room");
+            }
+        });
+    }
+
+    /// The sink is still at work, so the stream has not ended.
+    #[test]
+    fn a_wait_does_not_outlast_its_writer_while_the_stream_ends() {
+        run(|| async {
+            for release in [true, false] {
+                let (stream, _log, permits) = stream(0);
+                let writer = stream.get_writer();
+                writer.enqueue(1).unwrap();
+                let (ready, closed) = (writer.ready(), writer.closed());
+                let closing = writer.close();
+                let _stream = release_or_drop(writer, release);
+                permits.add_permits(1);
+                assert_eq!(timeout(closing).await, Ok(()));
+                assert_eq!(timeout(ready).await, Ok(()));
+                assert_eq!(timeout(closed).await, Err(StreamError::WriterReleased));
+
+                let (stream, _log, permits) = self::stream(0);
+                let writer = stream.get_writer();
+                writer.enqueue(1).unwrap();
+                let (ready, closed) = (writer.ready(), writer.closed());
+                let aborting = writer.abort(None);
+                let _stream = release_or_drop(writer, release);
+                permits.add_permits(1);
+                assert_eq!(timeout(aborting).await, Ok(()));
+                assert_eq!(timeout(ready).await, Err(StreamError::Aborted));
+                assert_eq!(timeout(closed).await, Err(StreamError::WriterReleased));
+            }
         });
     }
 }
