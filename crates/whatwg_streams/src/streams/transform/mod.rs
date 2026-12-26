@@ -296,6 +296,15 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         self.readable_controller.desired_size()
     }
 
+    /// Whether the readable side is closing, closed or errored, so that [`enqueue`](Self::enqueue)
+    /// fails.
+    ///
+    /// This includes a readable side that has been cancelled. One that is dropped, or whose reader is, closes
+    /// when its task next runs.
+    pub fn is_closed_or_errored(&self) -> bool {
+        self.readable_controller.is_closed_or_errored()
+    }
+
     /// Waits until the transformer may be given a chunk, and fails with the writable side's error
     /// once it never will be. A chunk that was `requested` when its write started does not wait, and
     /// a failure since then does not stop it. A readable side that is being cancelled does neither:

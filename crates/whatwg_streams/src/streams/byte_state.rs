@@ -454,6 +454,10 @@ impl ByteStreamState {
         }
     }
 
+    pub(crate) fn is_closed_or_errored(&self) -> bool {
+        !matches!(self.inner.lock().state, State::Readable)
+    }
+
     /// Wakes `waker` once, the next time an update leaves fewer bytes queued.
     pub(crate) fn wake_on_shrink(&self, waker: &Waker) {
         self.shrink_waker.register(waker);

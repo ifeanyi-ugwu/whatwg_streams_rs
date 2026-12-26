@@ -68,6 +68,14 @@ impl ReadableByteStreamController {
         self.byte_state.desired_size()
     }
 
+    /// Whether the stream is closing, closed or errored, so that [`enqueue`](Self::enqueue) fails.
+    ///
+    /// This includes a stream that has been cancelled. A stream that is dropped, or whose reader is, closes
+    /// when its task next runs.
+    pub fn is_closed_or_errored(&self) -> bool {
+        self.byte_state.is_closed_or_errored()
+    }
+
     /// Ends the stream once the queue is empty.
     ///
     /// Until then the bytes in it can still be read, and [`error`](Self::error) and a reader's

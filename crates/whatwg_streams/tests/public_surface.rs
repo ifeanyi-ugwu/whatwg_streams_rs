@@ -391,6 +391,122 @@ mod transforms_from_parts {
     }
 }
 
+mod controllers_know_the_end {
+    use super::*;
+    use std::sync::mpsc;
+    use whatwg_streams::{ByteStream, Bytes, ReadableByteSource, TransformStream, Transformer};
+
+    /// Hands its controller out and gives nothing.
+    struct Bytewise(mpsc::Sender<ReadableByteStreamController>);
+
+    impl ReadableByteSource for Bytewise {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn pull(&mut self, _: &mut ReadableByteStreamController) -> StreamResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    async fn byte_stream() -> (
+        ReadableStream<Bytes, ByteStream>,
+        ReadableByteStreamController,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let stream = ReadableStream::builder_bytes(Bytewise(tx)).spawn(spawn);
+        settle().await;
+        (stream, rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_byte_controller() {
+        run(|| async {
+            let (stream, controller) = byte_stream().await;
+            assert!(!controller.is_closed_or_errored());
+            controller.enqueue("ab").unwrap();
+            controller.close().unwrap();
+            assert!(controller.is_closed_or_errored(), "closing");
+            timeout(stream.cancel(None)).await.unwrap();
+            assert!(controller.is_closed_or_errored(), "closed");
+
+            let (stream, controller) = byte_stream().await;
+            let cancel = stream.cancel(None);
+            assert!(controller.is_closed_or_errored(), "cancelled");
+            timeout(cancel).await.unwrap();
+
+            let (_stream, controller) = byte_stream().await;
+            controller.error("broken".into());
+            assert!(controller.is_closed_or_errored(), "errored");
+
+            let (stream, controller) = byte_stream().await;
+            drop(stream);
+            settle().await;
+            assert!(controller.is_closed_or_errored(), "dropped");
+        });
+    }
+
+    struct Tell(mpsc::Sender<TransformStreamDefaultController<u32>>);
+
+    impl Transformer<u32, u32> for Tell {
+        async fn start(
+            &mut self,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(chunk)
+        }
+    }
+
+    async fn transform() -> (
+        TransformStream<u32, u32>,
+        TransformStreamDefaultController<u32>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let stream = TransformStream::builder(Tell(tx)).spawn(spawn);
+        settle().await;
+        (stream, rx.recv().unwrap())
+    }
+
+    #[test]
+    fn a_transform_controller() {
+        run(|| async {
+            let (_stream, controller) = transform().await;
+            assert!(!controller.is_closed_or_errored());
+            controller.terminate();
+            assert!(controller.is_closed_or_errored(), "terminated");
+
+            let (_stream, controller) = transform().await;
+            controller.error("broken".into());
+            assert!(controller.is_closed_or_errored(), "errored");
+
+            let (stream, controller) = transform().await;
+            let (readable, _writable) = stream.split();
+            let cancel = readable.cancel(None);
+            assert!(controller.is_closed_or_errored(), "cancelled");
+            timeout(cancel).await.unwrap();
+
+            let (stream, controller) = transform().await;
+            let (readable, _writable) = stream.split();
+            drop(readable);
+            settle().await;
+            assert!(controller.is_closed_or_errored(), "dropped");
+        });
+    }
+}
+
 /// None of them can fail, so none has a result to handle.
 #[test]
 fn error_and_terminate_return_nothing() {

@@ -396,10 +396,11 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
         Self { shared }
     }
 
-    /// Returns true when the stream is in any terminal or terminal-bound state.
+    /// Whether the stream is closing, closed or errored, so that [`enqueue`](Self::enqueue) fails.
     /// Useful for breaking out of waits (e.g. backpressure loops) early.
     ///
-    /// This includes a stream that has been dropped, or whose reader has.
+    /// This includes a stream that has been cancelled. A stream that is dropped, or whose reader is, closes
+    /// when its task next runs.
     pub fn is_closed_or_errored(&self) -> bool {
         self.is_stream_unusable()
     }
