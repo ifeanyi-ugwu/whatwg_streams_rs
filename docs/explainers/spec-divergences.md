@@ -438,29 +438,7 @@ source pulled?**
 for something on every call asks once more than it would in the spec. Pinned by
 `each_waiting_byob_read_pulls_an_idle_source`.
 
-## 16. Transforms: a write that waits for room settles after `Transformer::cancel()`
-
-A write waits for room on the readable side, and the reader cancels. `Transformer::cancel()` then raises an error
-through a controller cloned in `start()`, and goes on waiting for something else. **When do the write and the
-writer's `closed()` settle?**
-
-| | the write and `closed()` | the write, if an `abort()` overlaps the cancel |
-| --- | --- | --- |
-| Spec | reject at once | rejects with the reason of the abort |
-| This impl | reject when `cancel()` returns | rejects with the reason of the cancel |
-
-While `transform()` is running, both settle as late in the spec.
-
-**Why:** the transform's task answers the write when the cancel that ended it is over.
-
-**What it means for a transformer:** a `cancel()` that never returns keeps the write and `closed()` pending.
-`writer.ready()` reports the error at once.
-
-**Verdict:** only the moment and, with an overlapping abort, the label differ. Pinned by
-`a_write_that_waits_for_room_waits_for_the_transformers_cancel` and
-`a_write_that_a_cancel_ended_keeps_its_reason_when_an_abort_overlaps`.
-
-## 17. Transforms: an abort does not wait for a write that waits for room
+## 16. Transforms: an abort does not wait for a write that waits for room
 
 A write waits because nobody reads the other side, and the writer aborts. **What happens?**
 
@@ -475,7 +453,7 @@ a call. Only a read, a cancel or an error makes room for it.
 **Verdict:** a writer that gives up because nobody reads would otherwise hang on its own `abort()`. A `transform()`
 that is running is still waited for, as in the spec. Pinned by `abort_rejects_write_parked_on_backpressure`.
 
-## 18. Strategies: a chunk whose `size()` ends the stream is refused
+## 17. Strategies: a chunk whose `size()` ends the stream is refused
 
 A strategy can hold a controller and call it from `size()`. **What happens to the chunk that is being measured if
 that call closes, terminates, cancels or fails the stream?**

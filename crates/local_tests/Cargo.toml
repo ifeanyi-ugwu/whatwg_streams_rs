@@ -30,6 +30,10 @@ name = "compile_tests"
 path = "../whatwg_streams/tests/compile_tests.rs"
 
 [[test]]
+name = "cancel_that_errors"
+path = "../whatwg_streams/tests/cancel_that_errors.rs"
+
+[[test]]
 name = "documented_behaviour"
 path = "../whatwg_streams/tests/documented_behaviour.rs"
 
