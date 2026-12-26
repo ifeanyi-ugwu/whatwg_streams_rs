@@ -56,6 +56,10 @@ name = "compile_tests"
 required-features = ["send"]
 
 [[test]]
+name = "cancel_that_errors"
+required-features = ["send"]
+
+[[test]]
 name = "documented_behaviour"
 required-features = ["send"]
 

@@ -296,22 +296,18 @@ fn each_waiting_byob_read_pulls_an_idle_source() {
     });
 }
 
-/// Raises an error through its controller in `flush` or `cancel`, unless it is `quiet`, and returns `Ok`
-/// when told to.
+/// Raises an error through its controller in `flush` or `cancel`, and returns `Ok` when told to.
 #[derive(Clone, Default)]
 struct RaisesLate {
     controller: Slot<TransformStreamDefaultController<u32>>,
     raise: Arc<Notify>,
-    quiet: bool,
     finish: Arc<Notify>,
 }
 
 impl RaisesLate {
     async fn end(&self) -> StreamResult<()> {
         self.raise.notified().await;
-        if !self.quiet {
-            self.controller.get().unwrap().error("late".into());
-        }
+        self.controller.get().unwrap().error("late".into());
         self.finish.notified().await;
         Ok(())
     }
@@ -372,63 +368,6 @@ fn an_error_after_the_cancel_still_fails_a_close_or_an_abort() {
             assert_eq!(text(timeout(ending).await), Err("late".into()), "{aborts}");
             assert_eq!(text(timeout(cancel).await), Err("late".into()), "{aborts}");
         }
-    });
-}
-
-// In the spec the error settles the write and `closed()` at once.
-#[test]
-fn a_write_that_waits_for_room_waits_for_the_transformers_cancel() {
-    run(|| async {
-        let transformer = RaisesLate::default();
-        let (readable, writable) = TransformStream::builder(transformer.clone())
-            .spawn(spawn)
-            .split();
-        let (reader, writer) = (readable.get_reader(), writable.get_writer());
-        settle().await;
-
-        let mut write = pin!(writer.write(1));
-        settle().await;
-        let cancel = reader.cancel(Some("reason".into()));
-        settle().await;
-        transformer.raise.notify_one();
-        settle().await;
-        let mut closed = pin!(writer.closed());
-        assert!(poll!(&mut write).is_pending());
-        assert!(poll!(&mut closed).is_pending());
-
-        transformer.finish.notify_one();
-        assert_eq!(text(timeout(write).await), Err("late".into()));
-        assert_eq!(text(timeout(closed).await), Err("late".into()));
-        assert_eq!(text(timeout(cancel).await), Err("late".into()));
-    });
-}
-
-// In the spec the write fails with the reason of the abort too.
-#[test]
-fn a_write_that_a_cancel_ended_keeps_its_reason_when_an_abort_overlaps() {
-    run(|| async {
-        let transformer = RaisesLate {
-            quiet: true,
-            ..Default::default()
-        };
-        let (readable, writable) = TransformStream::builder(transformer.clone())
-            .spawn(spawn)
-            .split();
-        let (reader, writer) = (readable.get_reader(), writable.get_writer());
-        settle().await;
-
-        let write = writer.write(1);
-        settle().await;
-        let cancel = reader.cancel(Some("cancel".into()));
-        settle().await;
-        let abort = writer.abort(Some("abort".into()));
-        transformer.raise.notify_one();
-        transformer.finish.notify_one();
-
-        assert_eq!(text(timeout(write).await), Err("cancel".into()));
-        assert_eq!(text(timeout(writer.closed()).await), Err("abort".into()));
-        assert_eq!(timeout(cancel).await, Ok(()));
-        assert_eq!(timeout(abort).await, Ok(()));
     });
 }
 

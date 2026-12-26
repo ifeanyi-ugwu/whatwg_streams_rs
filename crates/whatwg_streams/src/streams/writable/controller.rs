@@ -192,6 +192,11 @@ impl WritableStreamDefaultController {
         let _task_gone = self.requests.send(Failure::Error(error));
     }
 
+    /// What the stream has failed with or is about to, if it has not ended yet.
+    pub(crate) fn failure(&self) -> Option<StreamError> {
+        self.requests.failure()
+    }
+
     pub(super) fn send_abort(
         &self,
         reason: Option<StreamError>,

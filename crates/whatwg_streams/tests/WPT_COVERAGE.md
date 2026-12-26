@@ -543,10 +543,6 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   Pinned by `a_pipe_stops_as_soon_as_its_destination_fails`.
 - **Each BYOB read that starts to wait pulls an idle source.** The spec pulls for the first one only. Pinned by
   `each_waiting_byob_read_pulls_an_idle_source`.
-- **A write that waits for readable backpressure settles when `transformer.cancel()` has returned**, also if that call
-  raised an error early or an `abort()` overlaps it. The spec rejects the write at once, with the reason of the abort.
-  Pinned by `a_write_that_waits_for_room_waits_for_the_transformers_cancel` and
-  `a_write_that_a_cancel_ended_keeps_its_reason_when_an_abort_overlaps`.
 - **`writable.abort()` of a transform rejects a write that waits for readable backpressure, and runs
   `transformer.cancel()`, at once.** The spec waits for a read. Pinned by `abort_rejects_write_parked_on_backpressure`
   in `regress_T.rs`.
