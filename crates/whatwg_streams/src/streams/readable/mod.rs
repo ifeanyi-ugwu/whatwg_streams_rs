@@ -181,7 +181,9 @@ impl<T> Default for PollRead<T> {
 /// - [`pipe_to`](Self::pipe_to) borrows the stream for as long as the pipe runs.
 /// - [`tee`](Self::tee) and [`pipe_through`](Self::pipe_through) take the stream for good.
 ///
-/// The stream also implements [`Stream`], and [`AsyncRead`] if it is a byte stream.
+/// The stream also implements [`Stream`], and [`AsyncRead`] if it is a byte stream. With both `StreamExt` and
+/// `AsyncReadExt` imported, `byte_stream.take(n)` does not compile (E0034), because both traits have a `take`.
+/// `StreamExt::take(byte_stream, n)` says which one is meant. The same goes for `chain`.
 pub struct ReadableStream<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream> {
     handle: ReadableHandle<T, K>,
     poll_read: PollRead<T>,
