@@ -35,10 +35,12 @@ Wins:
 Costs:
 
 - **Order and fairness between producers are not promised.** With eight producers that did nothing else on a
-  single worker thread, one got 41,498 turns in a second and the others one or two each. On six
-  threads each got about an eighth.
-- **Each finished write that leaves room wakes every waiting call.** With a mark of 1, 1,000 calls that wait at once
-  took 0.24 seconds to finish in a debug build, and 5,000 took 6.6.
+  multi-thread runtime with one worker, one got 41,498 turns in a second and the others one or two each. On a
+  current-thread runtime, and on six workers, each got about an eighth.
+- **Each finished write that leaves room wakes every waiting call.** This is the same as for `ready()`. With a mark
+  of 1, 5,000 calls that wait at once take about 0.6 seconds to finish on one thread in a release build, and 8 in a
+  debug build. On six workers they take about 1.6 times as long as `ready()` followed by `enqueue()`, which needs
+  fewer rounds of waking because it passes the mark.
 - **`write()`, `enqueue()` and a caller's own `ready()` followed by `enqueue()` do not keep to the mark.**
 - **`ready()` is no use for retrying `try_enqueue()` with chunks larger than 1.** It resolves when there is any room, and
   `try_enqueue()` needs room for the whole chunk. The loop then spins, and hangs a current-thread runtime.
@@ -58,8 +60,9 @@ Costs:
 
 `tests/enqueue_when_ready.rs`:
 
-- The `producers` module checks the mark with eight threads.
-- `callers_that_lose_the_room_wait_again` and `a_large_chunk_passes_the_mark_by_less_than_its_size` check it on one.
+- The `producers` module checks the mark with eight threads. Only these fail if the room is found and taken in two steps.
+- `callers_that_lose_the_room_wait_again` and `a_large_chunk_passes_the_mark_by_less_than_its_size` check on one thread
+  that a caller which loses waits again, and how far a large chunk goes.
 - `a_dropped_call_writes_nothing_and_holds_up_nobody` covers cancelling and futures that nobody polls.
 - `with_a_mark_of_0_the_call_waits_until_the_stream_ends` and `the_end_of_the_stream_reaches_every_caller` cover the
   end of the stream.
