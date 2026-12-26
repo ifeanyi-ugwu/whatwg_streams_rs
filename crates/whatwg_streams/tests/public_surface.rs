@@ -249,6 +249,31 @@ mod abort_signal {
     }
 
     #[test]
+    fn a_clone_of_the_options_shares_the_signal() {
+        run(|| async {
+            let controller = AbortController::new();
+            let options = StreamPipeOptions::new().signal(controller.signal());
+            let pipe = async |options| {
+                let mut source = ReadableStream::builder(Idle).spawn(spawn);
+                let mut destination = WritableStream::builder(Unused).spawn(spawn);
+                source.pipe_to(&mut destination, Some(options)).await
+            };
+            let stop = async {
+                settle().await;
+                controller.abort(Some(StreamError::Closed));
+            };
+
+            let pipes = futures::future::join3(pipe(options.clone()), pipe(options), stop);
+
+            let (one, two, ()) = timeout(pipes).await;
+            assert_eq!(
+                (one, two),
+                (Err(StreamError::Closed), Err(StreamError::Closed))
+            );
+        });
+    }
+
+    #[test]
     fn debug_shows_whether_it_fired_and_why() {
         let controller = AbortController::new();
         assert_eq!(

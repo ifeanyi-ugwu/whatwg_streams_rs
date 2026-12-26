@@ -486,7 +486,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
 ///
 /// let options = StreamPipeOptions { prevent_close: true, ..Default::default() };
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 #[must_use = "the options do nothing until a pipe is given them"]
 #[non_exhaustive]
 pub struct StreamPipeOptions {
