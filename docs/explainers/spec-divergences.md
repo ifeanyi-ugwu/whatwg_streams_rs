@@ -193,8 +193,12 @@ A destination that has already failed is the reverse case. The spec leaves it al
 once. This pipe always waits for its own writes, and one that is still in the sink may end only when
 the sink is told to abort. The pipe therefore passes the abort on, and ignores what comes of it. It does
 the same if the signal fires later, while the pipe is waiting for that last write, or for its close
-behind a chunk that was queued before the pipe began. The spec ignores such
-a signal, and here too the pipe returns the error that it had stopped for.
+behind a chunk that was queued before the pipe began.
+
+A signal that fires that late does not change what the pipe returns, because the pipe has stopped already. The
+spec agrees if it stopped because the source had closed or failed. If the destination failed, the spec's pipe
+stops only when that last write is over, and until then a signal decides the result
+([section 14](#14-piping-a-failing-destination-stops-the-pipe-at-once)).
 With `prevent_abort` nothing is passed on. Pinned by
 `a_fired_signal_ends_the_write_of_a_destination_that_has_failed`, `late_signal_ends_a_stuck_write`,
 `late_signal_ends_a_write_that_the_pipe_did_not_make` and
@@ -290,19 +294,30 @@ interrupted at any `.await` in those two calls, which the docs of `Transformer` 
 `Transformer::cancel()` can call `error()` or `terminate()` on a controller cloned in `start()`, and
 then return `Ok`. **What does `reader.cancel()` return?**
 
-| | writable side idle | write in progress |
-| --- | --- | --- |
-| Spec | rejects with that error | fulfils, because the writable side is still "erroring" |
-| This impl | rejects with that error | rejects with that error |
+| | writable side idle | a write waits for room | `transform()` is running |
+| --- | --- | --- | --- |
+| Spec | rejects with that error | rejects with that error | fulfils, because the writable side is still "erroring" |
+| This impl | rejects with that error | rejects with that error | rejects with that error |
 
-**Why the write matters in the spec:** a failed writable side becomes "errored" only when the sink has
-no call running, and that is the state the spec looks at.
+**Why the running call matters in the spec:** a failed writable side becomes "errored" only when the sink has
+no call running, and that is the state the spec looks at. The error releases a write that waits for room, and
+nothing releases a `transform()`.
 
 **Why it does not here:** `Transformer::cancel()` runs in the transform's own task, some time after
 `reader.cancel()` was called. A write that starts in between would decide the result.
 
-**Verdict:** the error is reported in both cases. Pinned by `terminate_during_cancel_errors_the_writable`
-and `terminate_during_cancel_rejects_it_during_a_write_too`.
+**The same rule holds the other way round.** `reader.cancel()` can arrive while a `close()` runs
+`Transformer::flush()`, or an `abort()` runs `Transformer::cancel()`. The transformer then calls `error()` on its
+controller and returns `Ok`:
+
+| | the `close()` or the `abort()` | the `cancel()` |
+| --- | --- | --- |
+| Spec | fulfils, because the cancelled readable side is "closed" and an error does nothing to it | fulfils |
+| This impl | rejects with that error | rejects with that error |
+
+**Verdict:** an error that the transformer raises is reported in every case. Pinned by
+`terminate_during_cancel_errors_the_writable`, `terminate_during_cancel_rejects_it_during_a_write_too` and
+`an_error_after_the_cancel_still_fails_a_close_or_an_abort`.
 
 ## 11. Byte tees: a branch's BYOB buffer does not reach the source
 
@@ -387,3 +402,91 @@ for ever.
 
 **Verdict:** no accepted chunk is lost. Pinned by `a_wait_fails_with_its_writer`,
 `a_wait_that_was_over_reports_that` and `a_wait_does_not_outlast_its_writer_while_the_stream_ends`.
+
+## 14. Piping: a failing destination stops the pipe at once
+
+A sink can call `controller.error()` while it is still writing a chunk. The destination is then "erroring", and
+becomes "errored" when that write is over. **When does the pipe stop, and with which error?**
+
+| before the write is over | Spec | This impl |
+| --- | --- | --- |
+| nothing else happens | source cancelled after the write, pipe rejects with the destination's error | source cancelled at once, same error |
+| the signal fires | rejects with the signal's reason | rejects with the destination's error |
+| the source fails, with `prevent_abort` | rejects with the source's error | rejects with the destination's error |
+| the source closes, with `prevent_close` | fulfils | rejects with the destination's error |
+
+**Why the spec waits:** its pipe looks for "errored" only. In the last three rows something else ends the pipe
+first.
+
+**Why this impl does not:** no chunk can be written any more once the destination has begun to fail. A source
+that is cancelled at once does no work for a pipe that is over, however long the write takes. The pipe itself
+returns after the write in both cases.
+
+**Verdict:** the pipe returns the failure that came first. Pinned by `a_pipe_stops_as_soon_as_its_destination_fails`.
+
+## 15. Byte streams: each BYOB read that starts to wait pulls
+
+Two BYOB reads wait on a source whose `pull()` has returned without producing anything. **How often is the
+source pulled?**
+
+| | default reader | BYOB reader |
+| --- | --- | --- |
+| Spec | twice | once, because the second read joins a list that is not empty |
+| This impl | twice | twice |
+
+**Verdict:** one rule for both readers, which the docs of `ReadableByteSource::pull` state. A source that asks
+for something on every call asks once more than it would in the spec. Pinned by
+`each_waiting_byob_read_pulls_an_idle_source`.
+
+## 16. Transforms: a write that waits for room settles after `Transformer::cancel()`
+
+A write waits for room on the readable side, and the reader cancels. `Transformer::cancel()` then raises an error
+through a controller cloned in `start()`, and goes on waiting for something else. **When do the write and the
+writer's `closed()` settle?**
+
+| | the write and `closed()` | the write, if an `abort()` overlaps the cancel |
+| --- | --- | --- |
+| Spec | reject at once | rejects with the reason of the abort |
+| This impl | reject when `cancel()` returns | rejects with the reason of the cancel |
+
+While `transform()` is running, both settle as late in the spec.
+
+**Why:** the transform's task answers the write when the cancel that ended it is over.
+
+**What it means for a transformer:** a `cancel()` that never returns keeps the write and `closed()` pending.
+`writer.ready()` reports the error at once.
+
+**Verdict:** only the moment and, with an overlapping abort, the label differ. Pinned by
+`a_write_that_waits_for_room_waits_for_the_transformers_cancel` and
+`a_write_that_a_cancel_ended_keeps_its_reason_when_an_abort_overlaps`.
+
+## 17. Transforms: an abort does not wait for a write that waits for room
+
+A write waits because nobody reads the other side, and the writer aborts. **What happens?**
+
+| | the write | `abort()` and `Transformer::cancel()` |
+| --- | --- | --- |
+| Spec | waits for a read, then rejects with the reason | wait for the write |
+| This impl | rejects with the reason at once | run at once |
+
+**Why the spec waits:** an abort lets the running call of the sink finish, and the write that waits for room is such
+a call. Only a read, a cancel or an error makes room for it.
+
+**Verdict:** a writer that gives up because nobody reads would otherwise hang on its own `abort()`. A `transform()`
+that is running is still waited for, as in the spec. Pinned by `abort_rejects_write_parked_on_backpressure`.
+
+## 18. Strategies: a chunk whose `size()` ends the stream is refused
+
+A strategy can hold a controller and call it from `size()`. **What happens to the chunk that is being measured if
+that call closes, terminates, cancels or fails the stream?**
+
+| | the chunk | `enqueue()`, and a write that led to it |
+| --- | --- | --- |
+| Spec | dropped | succeed |
+| This impl | dropped | fail, as they do on a stream that had ended before |
+
+A `write()` whose `size()` closes or aborts the writable side is refused in the spec too.
+
+**Verdict:** `Ok` means that the stream took the chunk. Pinned by
+`a_chunk_whose_size_call_closes_the_stream_is_refused` and
+`a_strategy_can_call_the_transform_that_it_measures_for`.
