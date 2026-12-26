@@ -574,9 +574,10 @@ mod terminate {
         });
     }
 
-    /// Terminates in `cancel()`.
+    /// Terminates in `cancel()`, and then may error the controller too.
     #[derive(Clone, Default)]
     struct InCancel {
+        then_errors: bool,
         controller: Arc<Mutex<Option<Controller>>>,
         terminated: Arc<AtomicBool>,
     }
@@ -593,14 +594,20 @@ mod terminate {
         async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
             let controller = self.controller.lock().unwrap().clone().unwrap();
             controller.terminate();
+            if self.then_errors {
+                controller.error("too late".into());
+            }
             self.terminated.store(true, SeqCst);
             Ok(())
         }
     }
 
-    fn cancel_and_terminate(with_a_write: bool) {
+    fn cancel_and_terminate(with_a_write: bool, then_errors: bool) {
         run(move || async move {
-            let transformer = InCancel::default();
+            let transformer = InCancel {
+                then_errors,
+                ..Default::default()
+            };
             let (readable, writable) = TransformStream::builder(transformer.clone())
                 .readable_strategy(CountQueuingStrategy::new(1))
                 .spawn(spawn)
@@ -622,12 +629,19 @@ mod terminate {
     /// A cancelled readable side is closed already, and the writable side still has to fail.
     #[test]
     fn terminate_during_cancel_errors_the_writable() {
-        cancel_and_terminate(false);
+        cancel_and_terminate(false, false);
     }
 
     #[test]
     fn terminate_during_cancel_rejects_it_during_a_write_too() {
-        cancel_and_terminate(true);
+        cancel_and_terminate(true, false);
+    }
+
+    /// The cancel returns the first error, which is the one the writable side fails with.
+    #[test]
+    fn an_error_after_terminate_during_cancel_changes_nothing() {
+        cancel_and_terminate(false, true);
+        cancel_and_terminate(true, true);
     }
 }
 

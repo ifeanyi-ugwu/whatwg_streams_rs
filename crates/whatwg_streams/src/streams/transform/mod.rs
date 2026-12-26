@@ -1024,11 +1024,13 @@ where
 {
     let failed_before = controller.shared.raised_error().is_some();
     let cancelled = transformer.cancel(reason.clone()).await;
-    let mut outcome = controller.outcome(cancelled).await;
-    if outcome.is_ok() && !failed_before {
-        // terminate() errors the writable side alone, which fails the cancel as error() does.
-        outcome = controller.shared.raised_error().map_or(Ok(()), Err);
-    }
+    // terminate() errors the writable side alone, which fails the cancel as error() does. The first
+    // of the two calls is the one that the writable side keeps.
+    let raised = controller.shared.raised_error().filter(|_| !failed_before);
+    let outcome = match (cancelled, raised) {
+        (Ok(()), Some(error)) => Err(error),
+        (cancelled, _) => controller.outcome(cancelled).await,
+    };
     let error = match &outcome {
         Ok(()) => reason.unwrap_or(StreamError::Canceled),
         Err(error) => error.clone(),

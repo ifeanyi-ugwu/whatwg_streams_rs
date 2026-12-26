@@ -386,7 +386,7 @@ covered (`cancel_calling_controller_error_rejects_cancel_and_parallel_close`,
 it from `cancel()` (which receives no controller). Two fixes made this work. (1) The cancel routing
 reads the controller error back: a `cancel()` that returns `Ok` but errored the
 controller now rejects with that error (spec `TransformStreamDefaultSourceCancelAlgorithm`: a
-fulfilled cancel whose readable is now errored rejects with `readable.[[storedError]]`). (2) The
+fulfilled cancel whose writable is now errored rejects with `writable.[[storedError]]`). (2) The
 writable is errored *after* the cancel algorithm runs, not pre-errored with the reason — so a
 `cancel()` that errors the controller leaves that error as the writable's stored error (the parallel
 `writable.close()` rejects with it), while a clean cancel errors the writable with the reason
