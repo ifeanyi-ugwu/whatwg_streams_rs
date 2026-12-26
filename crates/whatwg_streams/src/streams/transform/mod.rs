@@ -46,6 +46,9 @@ enum TransformCommand<I> {
 ///
 /// # Dropping one side
 ///
+/// This describes a stream that a [`Transformer`] drives. For one made with
+/// [`from_parts`](Self::from_parts), see there.
+///
 /// A side is dropped along with whatever holds it: its stream, its reader or writer, or a pipe.
 ///
 /// Dropping the writable side without closing it is not a clean end. The
@@ -147,7 +150,36 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         )
     }
 
-    /// Split into both sides. Keep both: dropping one errors the other.
+    /// Makes a transform stream of two sides. [`split`](Self::split) gives them back.
+    ///
+    /// Several transforms connected to each other become one, which `pipe_through` takes:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// use whatwg_streams::TransformStream;
+    ///
+    /// # #[cfg(feature = "send")]
+    /// fn chain(
+    ///     first: TransformStream<String, u32>,
+    ///     second: TransformStream<u32, f64>,
+    /// ) -> TransformStream<String, f64> {
+    ///     let (between, writable) = first.split();
+    ///     let readable = between.pipe_through(second, None).spawn(tokio::spawn);
+    ///     TransformStream::from_parts(readable, writable)
+    /// }
+    /// ```
+    ///
+    /// The sides affect each other only through what connects them. An error, a cancel or a dropped side
+    /// goes from part to part through the pipes, which pass it on unless their
+    /// [options](super::readable::StreamPipeOptions) prevent it, and the parts can still be working when
+    /// both sides are gone. Between two sides that nothing connects,
+    /// [dropping one](Self#dropping-one-side) leaves the other as it is.
+    pub fn from_parts(readable: ReadableStream<O>, writable: WritableStream<I>) -> Self {
+        Self { readable, writable }
+    }
+
+    /// Splits into both sides. Keep both, because [dropping one](Self#dropping-one-side) ends the other
+    /// with an error.
     pub fn split(self) -> (ReadableStream<O>, WritableStream<I>) {
         (self.readable, self.writable)
     }

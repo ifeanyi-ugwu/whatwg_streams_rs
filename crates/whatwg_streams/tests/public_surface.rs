@@ -280,6 +280,117 @@ mod abort_signal {
     }
 }
 
+mod transforms_from_parts {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use whatwg_streams::{TransformStream, Transformer};
+
+    type Reasons = Arc<Mutex<Vec<Option<StreamError>>>>;
+
+    struct Add {
+        amount: u32,
+        cancelled_with: Reasons,
+    }
+
+    impl Transformer<u32, u32> for Add {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(chunk + self.amount)
+        }
+
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            self.cancelled_with.lock().unwrap().push(reason);
+            Ok(())
+        }
+    }
+
+    /// Two transforms in a row, and what their `cancel()`s were given.
+    fn two_stages() -> (TransformStream<u32, u32>, Reasons) {
+        let cancelled_with = Reasons::default();
+        let stage = |amount| {
+            let cancelled_with = cancelled_with.clone();
+            TransformStream::builder(Add {
+                amount,
+                cancelled_with,
+            })
+            .spawn(spawn)
+        };
+        let (between, writable) = stage(1).split();
+        let readable = between.pipe_through(stage(10), None).spawn(spawn);
+        (
+            TransformStream::from_parts(readable, writable),
+            cancelled_with,
+        )
+    }
+
+    #[test]
+    fn two_stages_are_one_transform_in_a_pipe() {
+        run(|| async {
+            let (transform, cancelled_with) = two_stages();
+
+            let output = ReadableStream::from_vec(vec![1, 2, 3])
+                .spawn(spawn)
+                .pipe_through(transform, None)
+                .spawn(spawn);
+
+            assert_eq!(read_all(output).await, Ok(vec![12, 13, 14]));
+            assert!(cancelled_with.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_dropped_side_reaches_the_other_through_the_stages() {
+        run(|| async {
+            let (readable, writable) = two_stages().0.split();
+            let writer = writable.get_writer();
+            drop(readable);
+            assert_eq!(timeout(writer.closed()).await, Err(StreamError::Canceled));
+
+            let (readable, writable) = two_stages().0.split();
+            drop(writable);
+            assert_eq!(
+                timeout(readable.get_reader().read()).await,
+                Err(StreamError::WritableDropped)
+            );
+        });
+    }
+
+    #[test]
+    fn a_cancel_reaches_the_first_stage() {
+        run(|| async {
+            let (transform, cancelled_with) = two_stages();
+            let (readable, _writable) = transform.split();
+
+            assert_eq!(
+                timeout(readable.cancel(Some(StreamError::from("enough")))).await,
+                Ok(())
+            );
+            settle().await;
+
+            let reasons = cancelled_with.lock().unwrap();
+            let reasons: Vec<_> = reasons.iter().flatten().map(|r| r.to_string()).collect();
+            assert_eq!(reasons, ["enough", "enough"]);
+        });
+    }
+
+    #[test]
+    fn sides_that_nothing_connects_do_not_affect_each_other() {
+        run(|| async {
+            let (_, unused) = two_stages().0.split();
+            let readable = ReadableStream::from_vec(vec![1]).spawn(spawn);
+
+            let (readable, writable) = TransformStream::from_parts(readable, unused).split();
+            drop(writable);
+            settle().await;
+
+            assert_eq!(read_all(readable).await, Ok(vec![1]));
+        });
+    }
+}
+
 /// None of them can fail, so none has a result to handle.
 #[test]
 fn error_and_terminate_return_nothing() {
