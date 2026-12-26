@@ -15,6 +15,9 @@ any async runtime.
 whatwg_streams = "0.1.0-alpha.11"
 ```
 
+This documentation describes the unreleased `main` branch, which
+`whatwg_streams = { git = "https://github.com/ifeanyi-ugwu/whatwg_streams_rs" }` depends on.
+
 The examples below also use `tokio = { version = "1", features = ["macros", "rt"] }`
 and `futures = "0.3"`.
 
@@ -222,6 +225,12 @@ async fn main() {
 }
 ```
 
+`write`, `close`, `abort`, `cancel` and `read` take effect when they are called. The
+future reports the outcome, and dropping it does not take the call back. A `read` whose
+future is dropped leaves its chunk for the next one.
+
+`try_enqueue` queues a chunk only if there is room for it, and gives it back otherwise.
+
 ## Transform streams
 
 A `Transformer` receives what is written to one side and enqueues its output on
@@ -365,8 +374,8 @@ A `ReadableByteSource` produces bytes, and a BYOB reader reads them into a buffe
 you own. With a non-empty buffer, an `n` of `0` from `read` is the end of the
 stream.
 
-The source is pulled only while a read or a `ready()` is waiting. To read ahead, give the
-builder a strategy: its high-water mark is a number of queued bytes.
+The source is pulled only while a read or a `ready()` is waiting. To read ahead, set
+`.high_water_mark(bytes)` on the builder.
 
 ```rust
 use futures::io::{AsyncRead, AsyncReadExt, Cursor};
@@ -418,6 +427,9 @@ async fn main() {
         .await;
 }
 ```
+
+`read_owned` takes a `BytesMut` instead and returns it cut to the bytes that were read. A
+source can write straight into that buffer through `controller.byob_request()`.
 
 ## Queuing strategies
 
@@ -547,8 +559,9 @@ For the `local` streams alone:
 whatwg_streams = { version = "0.1.0-alpha.11", default-features = false, features = ["local"] }
 ```
 
-The examples above work with these once their imports name `whatwg_streams::local`, and
-`impl_stream_error_from!(E)` is `impl_stream_error_from!(local: E)`.
+The examples above work with these once their imports name `whatwg_streams::local`. The one under
+[Errors](#errors) needs two more changes: `impl_stream_error_from` is still imported from
+`whatwg_streams`, and is called as `impl_stream_error_from!(local: BadRecord)`.
 
 Both features can be on in one build, and a program can use both kinds. They are different types:
 a function that takes one `ReadableStream` does not take the other. The queuing strategies and
@@ -559,6 +572,8 @@ A build with neither feature stops with an error that names the two.
 ## More
 
 - [API documentation](https://docs.rs/whatwg_streams), or `cargo doc --open`
+- [Migrating from 0.1.0-alpha.11](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/docs/migrating-from-0.1.0-alpha.11.md)
+- [Where the behaviour differs from the standard](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/docs/explainers/spec-divergences.md)
 - [`examples/`](examples/), which use the `Send` streams:
 
 ```sh
