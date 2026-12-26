@@ -3,6 +3,7 @@
 mod support;
 
 use futures::FutureExt;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -344,6 +345,44 @@ mod erroring {
             assert_eq!(settled(&mut close), Ok(()));
             assert_eq!(settled(&mut closed), Ok(()));
             assert_eq!(writer.desired_size(), Some(0));
+        });
+    }
+
+    /// The close replaces the error, and the stream had the last clone of it.
+    #[test]
+    fn an_error_that_a_close_discards_can_use_the_stream_as_it_drops() {
+        thread_local! {
+            static WRITER: RefCell<Option<WritableStreamDefaultWriter<u32>>> = const { RefCell::new(None) };
+            static SEEN: Cell<Option<isize>> = const { Cell::new(None) };
+        }
+
+        #[derive(Debug)]
+        struct LooksBack;
+        impl std::fmt::Display for LooksBack {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("looks back")
+            }
+        }
+        impl std::error::Error for LooksBack {}
+        impl Drop for LooksBack {
+            fn drop(&mut self) {
+                let size = WRITER.with_borrow(|writer| writer.as_ref().unwrap().desired_size());
+                SEEN.set(size);
+            }
+        }
+
+        run(|| async {
+            let probe = Probe::holding(&["close"]);
+            let writer = probe.writer().await;
+            assert!(writer.close().now_or_never().is_none());
+            WRITER.set(Some(writer));
+            settle().await;
+            let controller = probe.controller.lock().unwrap().clone().unwrap();
+            controller.error(StreamError::other(LooksBack));
+            settle().await;
+
+            probe.release().await;
+            assert_eq!(SEEN.get(), Some(0));
         });
     }
 

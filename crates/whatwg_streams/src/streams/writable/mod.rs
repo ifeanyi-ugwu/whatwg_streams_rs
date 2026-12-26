@@ -231,10 +231,12 @@ impl<T> Shared<T> {
     /// Moves to a final state and wakes everyone waiting on the stream.
     fn finish(&self, state: StreamState) {
         let mut status = self.status.lock();
-        status.state = state;
+        // Its error may be the last clone, and dropping that runs user code, which can use the stream.
+        let replaced = std::mem::replace(&mut status.state, state);
         status.unwritten = 0;
         status.queued_size = 0;
         drop(status);
+        drop(replaced);
         self.ready_wakers.wake_all();
         self.closed_wakers.wake_all();
     }
