@@ -605,6 +605,9 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     }
 
     /// Spawn the coordinator and both branches in a single task
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> (ReadableStream<T>, ReadableStream<T>)
     where
         F: FnOnce(PlatformFuture<'static, ()>) -> R,
@@ -618,6 +621,9 @@ impl<T: MaybeSend + Clone + 'static> TeeBuilder<T> {
     }
 
     /// Spawn each part separately
+    ///
+    /// Each task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn_parts<R1, R2, R3, F1, F2, F3>(
         self,
         coordinator_spawn: F1,
@@ -674,6 +680,9 @@ impl TeeBuilder<Bytes, ByteStream> {
     }
 
     /// Spawn the coordinator and both branches in a single task
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(
         self,
         spawn_fn: F,
@@ -693,6 +702,9 @@ impl TeeBuilder<Bytes, ByteStream> {
     }
 
     /// Spawn each part separately
+    ///
+    /// Each task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn_parts<R1, R2, R3, F1, F2, F3>(
         self,
         coordinator_spawn: F1,

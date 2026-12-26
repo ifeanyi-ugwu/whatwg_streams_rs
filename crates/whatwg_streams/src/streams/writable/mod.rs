@@ -617,8 +617,9 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
     /// A write or close requested while the sink had nothing to do counts as in progress, even if
     /// the stream's task has not run since.
     ///
-    /// Once [`WritableSink::close`] has started, its outcome is this call's outcome too, and
-    /// `WritableSink::abort` is not called. A sink call that may take long can watch
+    /// Once [`WritableSink::close`] has started, it wins: `WritableSink::abort` is not called, and this
+    /// call has the outcome of the close. If the close succeeds, both return `Ok` and the stream is
+    /// closed, not aborted. A sink call that may take long can watch
     /// [`WritableStreamDefaultController::signal`] to give up early, `close` included.
     ///
     /// The call itself makes the abort: a write after it is refused with the same error. Dropping the
@@ -751,6 +752,10 @@ impl<T: MaybeSend + 'static> WritableStream<T> {
 /// `abort`. The sink is always dropped when the stream finishes, so `Drop` is the
 /// reliable teardown hook; `abort` is best used for the *reason*-carrying side effects
 /// of an explicit abort.
+///
+/// Each method can be written as an `async fn`. The `MaybeSend` in the signatures means `Send` for the
+/// streams at the root of the crate, whose futures must not hold an `Rc` across an `.await`. It asks for
+/// nothing under `local`.
 pub trait WritableSink<T: MaybeSend + 'static>: MaybeSend + Sized + 'static {
     /// Called once before the first write, to set up the sink.
     fn start(

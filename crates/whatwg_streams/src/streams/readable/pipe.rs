@@ -303,6 +303,9 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     /// Drop the pipe and the destination, or use [`pipe_through`](Self::pipe_through), which
     /// [lets go](TransformStream#dropping-one-side) of the transform by itself.
     ///
+    /// A destination whose high-water mark is 0 never has room, as in the standard, and the pipe never gives
+    /// it a chunk. It stays pending until either end closes or fails. The default mark is 1.
+    ///
     /// # Using the ends afterwards
     ///
     /// Both ends are the caller's again once the pipe has returned or been dropped. Dropping it
@@ -423,6 +426,9 @@ where
 
     /// Hands the pipe's task to `spawn_fn` and returns the readable side of the transform. The result
     /// of the pipe is dropped. [`prepare`](Self::prepare) gives access to it.
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<SpawnFn, R>(self, spawn_fn: SpawnFn) -> ReadableStream<O>
     where
         SpawnFn: FnOnce(PlatformFuture<'static, ()>) -> R,

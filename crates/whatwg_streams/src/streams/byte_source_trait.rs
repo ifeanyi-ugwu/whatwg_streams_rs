@@ -6,6 +6,10 @@ use super::{error::StreamError, readable::ReadableByteStreamController, shared::
 /// The source is dropped without a call to [`cancel`](Self::cancel) when the stream, or the reader it
 /// became, is dropped, even if `start` or `pull` is still running. It is also dropped once the stream
 /// has closed or errored and no call is running. Put cleanup that must always happen in `Drop`.
+///
+/// Each method can be written as an `async fn`. The `MaybeSend` in the signatures means `Send` for the
+/// streams at the root of the crate, whose futures must not hold an `Rc` across an `.await`. It asks for
+/// nothing under `local`.
 pub trait ReadableByteSource: MaybeSend + 'static {
     /// Called once, when the stream's task first runs. The stream is not pulled until this finishes, and
     /// fails if this does. To push chunks from outside [`pull`](Self::pull), keep a clone of the
@@ -22,7 +26,8 @@ pub trait ReadableByteSource: MaybeSend + 'static {
     /// Called while a read or a `ready()` is waiting, or while the queue is below the high-water
     /// mark. A call that produces nothing is not repeated until another of these starts to wait or
     /// something is enqueued, so a source that has nothing yet should either wait here or enqueue
-    /// later through a clone of the controller.
+    /// later through a clone of the controller. One that skips some of its input should loop here until
+    /// it has bytes to enqueue or can close the stream.
     ///
     /// Optional (spec: a source with no `pull` gets a no-op pull algorithm) — implement it for the
     /// usual pull-driven source; omit it for one that enqueues everything in `start()` or pushes

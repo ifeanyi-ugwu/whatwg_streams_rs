@@ -66,6 +66,9 @@ where
     /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
     /// drop, such as `smol::spawn`, has to detach it:
     /// `.spawn(|task| smol::spawn(task).detach())`.
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<T>
     where
         F: FnOnce(PlatformFuture<'static, ()>) -> R,
@@ -109,6 +112,9 @@ where
     /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
     /// drop, such as `smol::spawn`, has to detach it:
     /// `.spawn(|task| smol::spawn(task).detach())`.
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> ReadableStream<Bytes, ByteStream>
     where
         F: FnOnce(PlatformFuture<'static, ()>) -> R,
@@ -132,7 +138,9 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     /// [`strategy`](ReadableStreamBuilder::strategy) can set a high-water mark above 0, which takes
     /// that many ahead of the reads.
     ///
-    /// The stream closes along with its last item.
+    /// The stream closes along with its last item. The stream of an empty `Vec` closes only when it is
+    /// read, or when a `ready()` waits. A [`pipe_to`](ReadableStream::pipe_to) into a destination that
+    /// never has room does neither, and stays pending.
     pub fn from_vec(vec: Vec<T>) -> ReadableStreamBuilder<T, impl ReadableSource<T>> {
         ReadableStreamBuilder::on_demand(IteratorSource {
             iter: vec.into_iter(),
@@ -148,7 +156,8 @@ impl<T: MaybeSend + 'static> ReadableStream<T> {
     ///
     /// The stream closes along with its last item if the iterator's `size_hint()` then says that none
     /// are left. Otherwise the read after the last item finds the end. `next()` is not called to find
-    /// out early, because it may block or have effects.
+    /// out early, because it may block or have effects. A stream of nothing closes only when it is read,
+    /// or when a `ready()` waits.
     pub fn from_iterator<I>(iter: I) -> ReadableStreamBuilder<T, impl ReadableSource<T>>
     where
         I: IntoIterator<Item = T>,

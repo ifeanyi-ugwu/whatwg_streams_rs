@@ -51,6 +51,9 @@ where
     /// Whatever `spawn_fn` returns is dropped. A spawner whose handle cancels the task on
     /// drop, such as `smol::spawn`, has to detach it:
     /// `.spawn(|task| smol::spawn(task).detach())`.
+    ///
+    /// The task is a `Pin<Box<dyn Future<Output = ()> + Send>>`, without the `Send` for the streams
+    /// of `local`.
     pub fn spawn<F, R>(self, spawn_fn: F) -> WritableStream<T>
     where
         F: FnOnce(PlatformFuture<'static, ()>) -> R,
