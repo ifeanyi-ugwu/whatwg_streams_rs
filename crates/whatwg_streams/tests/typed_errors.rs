@@ -70,6 +70,12 @@ fn downcast_finds_the_wrapped_error_only() {
     assert_eq!(boxed.downcast_ref(), Some(&BadRecord(2)));
     assert!(boxed.downcast_ref::<Timeout>().is_none());
     assert!(StreamError::Closed.downcast_ref::<BadRecord>().is_none());
+
+    let StreamError::Other(wrapped) = boxed else {
+        panic!("{boxed:?}");
+    };
+    assert_eq!(wrapped.downcast_ref(), Some(&BadRecord(2)));
+    assert!(wrapped.downcast_ref::<Timeout>().is_none());
 }
 
 #[test]

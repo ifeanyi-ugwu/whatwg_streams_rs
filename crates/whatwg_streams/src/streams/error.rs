@@ -52,6 +52,11 @@ pub enum StreamError {
 pub struct OtherError(pub(crate) SharedPtr<DynError>);
 
 impl OtherError {
+    /// The wrapped error, if it is an `E`. [`StreamError::downcast_ref`] does the same without a match.
+    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
+        self.wrapped().downcast_ref()
+    }
+
     pub(crate) fn wrapped(&self) -> &(dyn Error + 'static) {
         wrapped_error(&*self.0)
     }
@@ -127,7 +132,7 @@ impl StreamError {
     /// ```
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
         match self {
-            StreamError::Other(e) => e.wrapped().downcast_ref(),
+            StreamError::Other(e) => e.downcast_ref(),
             _ => None,
         }
     }
