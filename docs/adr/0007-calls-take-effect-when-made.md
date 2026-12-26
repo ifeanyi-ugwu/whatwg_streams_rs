@@ -72,9 +72,9 @@ Costs:
 - **A task that only watches a stream cannot do it without a share of the reader or the writer.** The share keeps the
   stream open. If the producers drop their shares of a writer without a `close()` or an `abort()`, the task waits for
   ever.
-- **A read of a byte stream takes longer.** With one thread, a release build and chunks that are already queued, an
-  enqueue and a `read()` took about 180 ns together instead of 130, and four enqueues with a BYOB read across them
-  about 275 ns instead of 190. The bytes stay in their chunks until the future is polled, so that they can go back.
+- **A read of a byte stream takes longer than a lazy one.** On an Apple laptop, with one thread, a release build and
+  chunks that are already queued, an enqueue and a `read()` take about 170 ns together instead of 125, and four
+  enqueues with a BYOB read across them about 255 ns instead of 185. The bytes stay in their chunks until the future is polled, so that they can go back.
 
 ## Alternatives rejected
 
