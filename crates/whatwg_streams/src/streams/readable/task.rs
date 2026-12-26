@@ -2,8 +2,8 @@ use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
 use super::super::shared::{REQUESTS_PER_POLL, StreamResult};
 use super::controller::{ControllerMsg, SharedState, StreamEnd};
 use super::{
-    CancelRequest, ReadableSource, ReadableStreamDefaultController, StreamCommand, StreamError,
-    StreamState,
+    CancelRequest, ReadCompletion, ReadableSource, ReadableStreamDefaultController, StreamCommand,
+    StreamError, StreamState,
 };
 use futures::{
     channel::{mpsc::UnboundedReceiver, oneshot},
@@ -20,6 +20,8 @@ use std::{
 struct QueuedChunk<T> {
     chunk: T,
     size: usize,
+    /// How many chunks came before it, so that one which comes back finds its place among the others.
+    place: u64,
 }
 
 /// Drives `start()` or `pull()` until it settles or `cancel` is dropped, whichever is first.
@@ -54,7 +56,10 @@ pub(super) struct ReadableStreamTask<T: MaybeSend + 'static, Source> {
 
     state: StreamState,
     queue: VecDeque<QueuedChunk<T>>,
-    pending_reads: VecDeque<oneshot::Sender<StreamResult<Option<T>>>>,
+    pending_reads: VecDeque<ReadCompletion<T>>,
+    next_place: u64,
+    /// The place of the chunk that a read got last.
+    last_place: u64,
 
     /// Absent while a `source_call` or the `cancel_call` has it, and once a failure of `start()` or
     /// `pull()` has taken effect.
@@ -114,6 +119,8 @@ where
             state: StreamState::Readable,
             queue: VecDeque::new(),
             pending_reads: VecDeque::new(),
+            next_place: 0,
+            last_place: 0,
             source: None,
             source_failed: false,
             source_call: Some(start),
@@ -202,12 +209,8 @@ where
                     Poll::Ready(Some(command)) => {
                         let after = match &command {
                             StreamCommand::Read { after, .. }
-                            | StreamCommand::Cancel { after, .. } => *after,
-                            // A close() made before the read was dropped takes effect first: the
-                            // queue was empty then.
-                            StreamCommand::Unread { .. } | StreamCommand::CancelBytes { .. } => {
-                                self.shared.posted()
-                            }
+                            | StreamCommand::ReleaseReads { after } => *after,
+                            StreamCommand::CancelBytes { .. } => self.shared.posted(),
                         };
                         self.next_command = Some((after, command));
                     }
@@ -234,24 +237,26 @@ where
 
     /// Whether the next command can go ahead of the messages posted before it.
     ///
-    /// A read takes the first chunk of the queue, which only an error can keep from it. Without this it
-    /// would wait for every chunk that a fast producer had enqueued before it.
+    /// A read takes the first chunk of the queue. Only an error or a cancel can keep that from it, or a
+    /// chunk that comes back. Without this it would wait for every chunk that a fast producer had enqueued before it.
     fn can_overtake(&self) -> bool {
-        let command = self.next_command.as_ref().map(|(_, command)| command);
-        matches!(
-            command,
-            Some(StreamCommand::Read { .. } | StreamCommand::Unread { .. })
-        ) && !self.queue.is_empty()
+        matches!(self.next_command, Some((_, StreamCommand::Read { .. })))
+            && !self.queue.is_empty()
             && !self.shared.is_error_requested()
+            && !self.shared.is_cancel_requested()
+            && !matches!(self.next_message, Some(ControllerMsg::Unread { .. }))
+            && !self.shared.is_chunk_returning()
     }
 
     fn handle_command(&mut self, command: StreamCommand<T>) {
         match command {
             StreamCommand::Read { completion, .. } => self.read(completion),
-            StreamCommand::Unread { chunk } => self.unread(chunk),
-            StreamCommand::Cancel { request, .. } | StreamCommand::CancelBytes { request, .. } => {
-                self.cancel(request);
+            StreamCommand::ReleaseReads { .. } => {
+                for completion in self.pending_reads.drain(..) {
+                    let _ = completion.send(Err(StreamError::ReaderReleased));
+                }
             }
+            StreamCommand::CancelBytes { request, .. } => self.cancel(request),
         }
     }
 
@@ -265,8 +270,10 @@ where
                     self.shared.uncount(size);
                     return;
                 }
-                if let Some(chunk) = self.offer_to_waiting_read(chunk) {
-                    self.queue.push_back(QueuedChunk { chunk, size });
+                let place = self.next_place;
+                self.next_place += 1;
+                if let Some(chunk) = self.offer_to_waiting_read(chunk, place) {
+                    self.queue.push_back(QueuedChunk { chunk, size, place });
                     self.queue_changed();
                 } else {
                     self.shared.uncount(size);
@@ -279,6 +286,10 @@ where
             ControllerMsg::Close => self.end_once_drained(Ok(())),
             ControllerMsg::ErrorOnceDrained(err) => self.end_once_drained(Err(err)),
             ControllerMsg::Error(err) => self.error(err),
+            ControllerMsg::Cancel(request) => self.cancel(request),
+            ControllerMsg::Unread { chunk, place } => {
+                self.unread(chunk, place.unwrap_or(self.last_place));
+            }
             ControllerMsg::ReportEnd(report) => {
                 let _ = report.send(self.ended());
             }
@@ -286,14 +297,14 @@ where
         }
     }
 
-    fn read(&mut self, completion: oneshot::Sender<StreamResult<Option<T>>>) {
+    fn read(&mut self, completion: ReadCompletion<T>) {
         // A read abandoned before it got here must neither take a chunk nor count as demand.
         if completion.is_canceled() {
             return;
         }
         // The queue comes first, because a stream that ended once it had drained can still hold a
         // chunk that an abandoned read gave back.
-        let Some(QueuedChunk { chunk, size }) = self.queue.pop_front() else {
+        let Some(QueuedChunk { chunk, size, place }) = self.queue.pop_front() else {
             match self.state {
                 StreamState::Closed => {
                     let _ = completion.send(Ok(None));
@@ -314,10 +325,11 @@ where
             }
             return;
         };
-        if let Err(Ok(Some(chunk))) = completion.send(Ok(Some(chunk))) {
-            self.queue.push_front(QueuedChunk { chunk, size });
+        if let Err(Ok(Some((chunk, place)))) = completion.send(Ok(Some((chunk, place)))) {
+            self.queue.push_front(QueuedChunk { chunk, size, place });
             return;
         }
+        self.last_place = place;
         self.shared.uncount(size);
         self.queue_changed();
         // A read's pull steps re-arm the pull (spec: PullSteps calls CallPullIfNeeded), whether it
@@ -352,25 +364,29 @@ where
         }
     }
 
-    /// Takes back a chunk whose read was dropped after the chunk reached it.
-    fn unread(&mut self, chunk: T) {
+    /// Takes back a chunk that a read had been given.
+    fn unread(&mut self, chunk: T, place: u64) {
         if self.queue_discarded {
             return;
         }
-        if let Some(chunk) = self.offer_to_waiting_read(chunk) {
+        if let Some(chunk) = self.offer_to_waiting_read(chunk, place) {
             let size = self.shared.measure(&chunk);
             self.shared.count(size);
-            self.queue.push_front(QueuedChunk { chunk, size });
+            let index = self.queue.partition_point(|queued| queued.place < place);
+            self.queue.insert(index, QueuedChunk { chunk, size, place });
             self.queue_changed();
         }
     }
 
     /// Hands the chunk to the oldest read still waiting. Returns it if there is none.
-    fn offer_to_waiting_read(&mut self, mut chunk: T) -> Option<T> {
+    fn offer_to_waiting_read(&mut self, mut chunk: T, place: u64) -> Option<T> {
         while let Some(completion) = self.pending_reads.pop_front() {
-            match completion.send(Ok(Some(chunk))) {
-                Err(Ok(Some(returned))) => chunk = returned,
-                _ => return None,
+            match completion.send(Ok(Some((chunk, place)))) {
+                Err(Ok(Some((returned, _)))) => chunk = returned,
+                _ => {
+                    self.last_place = place;
+                    return None;
+                }
             }
         }
         Some(chunk)

@@ -33,6 +33,9 @@ pub enum StreamError {
     /// The readable side of a transform ends with this if the writable side was
     /// dropped without a `close()`.
     WritableDropped,
+    /// The reader was released or dropped while the call was waiting. A read that fails with this has taken
+    /// nothing: the chunk goes to whoever reads the stream next.
+    ReaderReleased,
     /// A call was given a value it cannot take. The text says which and why.
     InvalidArgument(&'static str),
     /// The task that drives the stream panicked, or its runtime dropped it.
@@ -203,6 +206,9 @@ impl fmt::Display for StreamError {
                 f,
                 "The writable side of the transform stream was dropped without being closed"
             ),
+            StreamError::ReaderReleased => {
+                write!(f, "The reader was released before the call was over")
+            }
             StreamError::InvalidArgument(problem) => f.write_str(problem),
             StreamError::TaskDropped => write!(f, "Stream task was dropped"),
             StreamError::Other(err) => fmt::Display::fmt(err, f),

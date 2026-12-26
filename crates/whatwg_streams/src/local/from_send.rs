@@ -14,6 +14,7 @@ impl From<crate::StreamError> for StreamError {
             crate::StreamError::Errored => Self::Errored,
             crate::StreamError::Terminated => Self::Terminated,
             crate::StreamError::WritableDropped => Self::WritableDropped,
+            crate::StreamError::ReaderReleased => Self::ReaderReleased,
             crate::StreamError::InvalidArgument(problem) => Self::InvalidArgument(problem),
             crate::StreamError::TaskDropped => Self::TaskDropped,
             crate::StreamError::Other(e) => Self::Other(OtherError(Rc::new(e))),

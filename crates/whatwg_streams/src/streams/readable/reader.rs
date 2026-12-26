@@ -1,9 +1,10 @@
 use super::super::byte_state::ByteRead;
-use super::super::platform::MaybeSend;
+use super::super::platform::{MaybeSend, SharedPtr};
 use super::super::shared::{StreamResult, WakerSlot, debug_by_name};
 use super::{
     ByteStreamState, DefaultStream, ReadableStream, StreamCommand, StreamError, StreamTypeMarker,
-    controller::SharedState, handle::ReadableHandle,
+    controller::SharedState,
+    handle::{LockedHandle, ReadableHandle},
 };
 use bytes::Bytes;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
@@ -11,11 +12,11 @@ use std::{
     future::Future,
     mem,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 /// A read in flight. Dropping it does not lose a chunk: one that has already reached this read goes
-/// back to the front of the queue, and one that has not stays there.
+/// back to its place in the queue, and one that has not stays there.
 pub(super) enum PendingRead<T> {
     /// Served by the task of a default stream.
     Default(TaskRead<T>),
@@ -36,23 +37,25 @@ impl<T> Future for PendingRead<T> {
     }
 }
 
+/// It does not keep the stream alive, which goes with its last handle.
 pub(super) struct TaskRead<T> {
-    rx: oneshot::Receiver<StreamResult<Option<T>>>,
-    command_tx: UnboundedSender<StreamCommand<T>>,
+    rx: oneshot::Receiver<StreamResult<Option<(T, u64)>>>,
+    shared: SharedPtr<SharedState<T>>,
 }
 
 impl<T> TaskRead<T> {
     pub(super) fn begin(
         command_tx: &UnboundedSender<StreamCommand<T>>,
-        after: u64,
+        shared: &SharedPtr<SharedState<T>>,
     ) -> StreamResult<Self> {
         let (completion, rx) = oneshot::channel();
+        let after = shared.posted();
         command_tx
             .unbounded_send(StreamCommand::Read { after, completion })
             .map_err(|_| StreamError::TaskDropped)?;
         Ok(Self {
             rx,
-            command_tx: command_tx.clone(),
+            shared: shared.clone(),
         })
     }
 }
@@ -61,9 +64,9 @@ impl<T> Future for TaskRead<T> {
     type Output = StreamResult<Option<T>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.rx)
-            .poll(cx)
-            .map(|result| result.unwrap_or(Err(StreamError::TaskDropped)))
+        let result = ready!(Pin::new(&mut self.rx).poll(cx));
+        let read = result.unwrap_or(Err(StreamError::TaskDropped))?;
+        Poll::Ready(Ok(read.map(|(chunk, _place)| chunk)))
     }
 }
 
@@ -72,10 +75,8 @@ impl<T> Drop for TaskRead<T> {
         // Closing first settles the race with a delivery: from here on the sender gets its chunk
         // back, unless the chunk is already in the channel.
         self.rx.close();
-        if let Ok(Some(Ok(Some(chunk)))) = self.rx.try_recv() {
-            let _ = self
-                .command_tx
-                .unbounded_send(StreamCommand::Unread { chunk });
+        if let Ok(Some(Ok(Some((chunk, place))))) = self.rx.try_recv() {
+            self.shared.unread(chunk, Some(place));
         }
     }
 }
@@ -141,14 +142,14 @@ impl<T> Drop for ReadyWait<'_, T> {
 /// Its methods take `&self`, so tasks that read from the same stream can share it in an `Arc` or an
 /// `Rc`.
 pub struct ReadableStreamDefaultReader<T: MaybeSend + 'static, K: StreamTypeMarker = DefaultStream>(
-    pub(super) ReadableHandle<T, K>,
+    pub(super) LockedHandle<T, K>,
 );
 
 debug_by_name!([T: MaybeSend + 'static, K: StreamTypeMarker] ReadableStreamDefaultReader<T, K>);
 
 impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T, K> {
     pub(super) fn new(handle: ReadableHandle<T, K>) -> Self {
-        Self(handle)
+        Self(LockedHandle::new(handle))
     }
 
     /// Waits until the stream has closed and its queue is empty, or returns the error that ended it.
@@ -157,8 +158,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
     }
 
     /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns `None`.
-    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.0.cancel(reason).await
+    pub fn cancel(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<T, K> {
+        self.0.cancel(reason)
     }
 
     /// Resolves when the next [`read()`](Self::read) would return immediately: a chunk is queued,
@@ -176,20 +180,31 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableStreamDefaultReader<T,
 
     /// Takes the next chunk, or `None` once the stream has closed and its queue is empty.
     ///
+    /// The read takes its turn when this is called, and asks the source for a chunk if none is queued,
+    /// even if the future is polled later or never. Reads get their chunks in the order of the calls.
+    ///
     /// Dropping the future before it resolves loses nothing, so it can be raced in a `select!` or
     /// wrapped in a timeout: the next `read()` gets the chunk. With several reads in flight, a chunk
-    /// returned this way can arrive after a later one. If the stream has closed in the meantime, the
-    /// next `read()` still gets the chunk, even when another read in flight has already returned
-    /// `None`. [`cancel()`](Self::cancel) discards it.
+    /// returned this way can arrive after a later one that another read had already. If the stream
+    /// has closed in the meantime, the next `read()` still gets the chunk, even when another read in
+    /// flight has already returned `None`. [`cancel()`](Self::cancel) discards it.
     ///
     /// The future can be pending at first even if a chunk is queued, and polling it once is no test for
     /// one. A loop of reads lets other tasks run that way.
-    pub async fn read(&self) -> StreamResult<Option<T>> {
-        self.0.read().await
+    ///
+    /// The future does not borrow the reader. If the reader is released or dropped before there is a chunk
+    /// for the read, the read fails with [`StreamError::ReaderReleased`].
+    pub fn read(&self) -> impl Future<Output = StreamResult<Option<T>>> + use<T, K> {
+        let read = self.0.begin_read();
+        async move { read?.await }
     }
 
     /// Gives the stream back, for another reader, a pipe or a tee.
+    ///
+    /// A [`read()`](Self::read) that still waits for a chunk fails with [`StreamError::ReaderReleased`], and
+    /// the chunk goes to whoever has the stream next. One that has its chunk returns it, or puts it back
+    /// when it is dropped.
     pub fn release_lock(self) -> ReadableStream<T, K> {
-        ReadableStream::from_handle(self.0)
+        ReadableStream::from_handle(self.0.release())
     }
 }

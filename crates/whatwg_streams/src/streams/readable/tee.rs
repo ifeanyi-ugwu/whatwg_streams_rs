@@ -468,7 +468,7 @@ where
 
             // The source may have nothing for a long time, or ever.
             let both_left = pin!(self.wait_until_both_left());
-            let read = pin!(self.reader.read());
+            let read = pin!(self.reader.0.read());
             match select(both_left, read).await {
                 Either::Left(_) => break,
                 Either::Right((Ok(Some(chunk)), _)) if has_room => self.distribute_chunk(chunk),

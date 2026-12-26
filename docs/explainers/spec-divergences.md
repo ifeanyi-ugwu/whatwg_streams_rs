@@ -331,3 +331,29 @@ allocating a chunk of its own. It adds cases that the tee does not have today:
 **Verdict:** the bytes and their order are the same. One saved copy does not pay for the new cases. It
 is worth another look if the copy shows up in a profile. No public signature stands in the way. Pinned
 by `a_byte_tee_lends_its_source_no_buffer`.
+
+## 12. Readers: dropping one releases it, and ends the stream
+
+`read()` returns a future that does not borrow the reader, so the reader can go while a read is still
+waiting. **What happens to the read, and to the stream?**
+
+| | a read that waits | the stream |
+| --- | --- | --- |
+| Spec, `releaseLock()` | rejects with a `TypeError` | open, and its next chunk goes to the next reader |
+| This impl, `release_lock()` | fails with `StreamError::ReaderReleased` | the same |
+| Spec, no reference to the reader is left | goes on, as the stream still refers to the reader | open |
+| This impl, reader dropped | fails with `StreamError::ReaderReleased` | ends, and its source is dropped |
+
+**Why dropping differs:** a reader is the only handle to its stream, so nobody can read any more once it is
+gone ([ADR 0003](../adr/0003-consuming-readers-and-writers.md)). JavaScript cannot tell that a program has let
+go of a reader. If a read kept the stream alive, a forgotten future would hold the source open.
+
+**A read that has its chunk still returns it**, as a promise that is fulfilled does in the spec. If its future
+is dropped instead, the chunk goes back to where it was in the queue, also when another reader has the
+stream by then.
+
+**What it means for a caller:** keep the reader until its reads are over, or treat `ReaderReleased` as the end
+of a read that nobody waits for.
+
+**Verdict:** no chunk is lost. Pinned by `a_waiting_read_fails_and_leaves_its_chunk`,
+`a_waiting_byte_read_fails_and_leaves_its_bytes` and `a_chunk_that_a_pipe_gives_back_finds_its_place`.

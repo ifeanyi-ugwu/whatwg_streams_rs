@@ -206,3 +206,100 @@ mod writable {
         }
     }
 }
+
+mod readable {
+    use super::*;
+    use std::sync::mpsc;
+    use whatwg_streams::{
+        ReadableSource, ReadableStream, ReadableStreamDefaultController, TransformStream,
+        TransformStreamDefaultController, Transformer,
+    };
+
+    /// Hands its controller out and gives nothing.
+    struct Outside<C>(mpsc::Sender<C>);
+
+    impl ReadableSource<u32> for Outside<ReadableStreamDefaultController<u32>> {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            self.0.send(controller.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    /// Fills its readable side, waits for that to end, and fails with it.
+    struct Pour(Log);
+
+    impl Transformer<u32, u32> for Pour {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(chunk)?;
+            while controller.desired_size() != Some(0) {
+                spin_loop();
+            }
+            controller.enqueue(chunk)
+        }
+
+        async fn cancel(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
+            self.0.lock().unwrap().push(reason.unwrap().to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_transform_that_fails_after_a_cancel_is_told_of_it() {
+        for round in 0..ROUNDS {
+            let log = Log::default();
+            let (stream, readable_task, writable_task, transform_task) =
+                TransformStream::builder(Pour(log.clone())).prepare();
+            let (readable, writable) = stream.split();
+            let mut tasks = [
+                transform_task.boxed(),
+                readable_task.boxed(),
+                writable_task.boxed(),
+            ];
+            drive(&mut tasks);
+            let reader = readable.get_reader();
+            // Asks for a chunk, so that the write is let through.
+            let _read = reader.read();
+            drive(&mut tasks);
+            let writer = writable.get_writer();
+            writer.enqueue(1).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| drop(reader.cancel(Some("why".into()))));
+                drive(&mut tasks);
+            });
+            drive(&mut tasks);
+            assert_eq!(*log.lock().unwrap(), ["why"], "round {round}");
+            let closed = poll(&mut Box::pin(writer.closed())).expect("the stream has ended");
+            assert_eq!(closed.unwrap_err().to_string(), "why", "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_read_does_not_overtake_the_cancel_before_it() {
+        for round in 0..ROUNDS {
+            let (tx, rx) = mpsc::channel();
+            let (stream, task) = ReadableStream::builder(Outside(tx)).prepare();
+            let mut tasks = [task.boxed()];
+            drive(&mut tasks);
+            let controller: ReadableStreamDefaultController<u32> = rx.recv().unwrap();
+            controller.enqueue(1).unwrap();
+            drive(&mut tasks);
+            let reader = stream.get_reader();
+            let mut read = thread::scope(|scope| {
+                scope.spawn(|| drop(reader.cancel(None)));
+                while !controller.is_closed_or_errored() {
+                    spin_loop();
+                }
+                Box::pin(reader.read())
+            });
+            drive(&mut tasks);
+            assert_eq!(poll(&mut read), Some(Ok(None)), "round {round}");
+        }
+    }
+}

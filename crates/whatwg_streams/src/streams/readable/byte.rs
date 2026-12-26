@@ -1,7 +1,7 @@
 use super::super::byte_state::ByteRead;
 use super::super::platform::{PlatformBoxFuture, SharedPtr};
 use super::super::shared::{REQUESTS_PER_POLL, StreamResult, debug_by_name};
-use super::handle::ReadableHandle;
+use super::handle::{LockedHandle, ReadableHandle};
 use super::reader::PendingRead;
 use super::{
     ByteStream, ByteStreamState, CancelRequest, ReadableByteSource, ReadableStream, StreamCommand,
@@ -35,8 +35,8 @@ impl<T> ByteStreamHandle<T> {
         &self.state
     }
 
-    pub(super) fn begin_read(&self) -> PendingRead<T> {
-        PendingRead::Byte(ByteRead::new(self.state.clone()), self.into_chunk)
+    pub(super) fn pending(&self, read: ByteRead) -> PendingRead<T> {
+        PendingRead::Byte(read, self.into_chunk)
     }
 
     pub(super) fn unread(&self, chunk: T) {
@@ -190,13 +190,13 @@ impl ReadableStream<Bytes, ByteStream> {
     /// Turns the stream into a reader that reads into buffers of the caller's.
     /// [`release_lock`](ReadableStreamBYOBReader::release_lock) gives the stream back.
     pub fn get_byob_reader(self) -> ReadableStreamBYOBReader {
-        ReadableStreamBYOBReader(self.into_handle())
+        ReadableStreamBYOBReader(LockedHandle::new(self.into_handle()))
     }
 }
 
 /// The one reader of a byte stream, which it holds until [`release_lock`](Self::release_lock). It
 /// reads into buffers of the caller's. Dropping the reader drops the stream with it.
-pub struct ReadableStreamBYOBReader(ReadableHandle<Bytes, ByteStream>);
+pub struct ReadableStreamBYOBReader(LockedHandle<Bytes, ByteStream>);
 
 debug_by_name!(ReadableStreamBYOBReader);
 
@@ -207,20 +207,38 @@ impl ReadableStreamBYOBReader {
     }
 
     /// Cancels the stream, as [`ReadableStream::cancel`] does. A read that is waiting returns 0 bytes.
-    pub async fn cancel(&self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.0.cancel(reason).await
+    pub fn cancel(
+        &self,
+        reason: Option<StreamError>,
+    ) -> impl Future<Output = StreamResult<()>> + use<> {
+        self.0.cancel(reason)
     }
 
     /// Read into the front of `buf`, and return how many bytes were written. With a non-empty
     /// `buf`, 0 is the end of the stream.
+    ///
+    /// The read takes its turn when this is called, and asks the source for bytes if none are queued,
+    /// even if the future is polled later or never. Reads get their bytes in the order of the calls.
     ///
     /// Dropping the future before it resolves loses nothing: the next read gets the bytes. With
     /// several reads in flight, a read that already has later bytes keeps them.
     ///
     /// The future can be pending at first even if bytes are queued, and polling it once is no test for
     /// them. A loop of reads lets other tasks run that way.
-    pub async fn read(&self, buf: &mut [u8]) -> StreamResult<usize> {
-        self.0.byte_stream().read_into(buf).await
+    ///
+    /// The future does not borrow the reader. If the reader is released or dropped before there are bytes
+    /// for the read, the read fails with [`StreamError::ReaderReleased`].
+    pub fn read<'a>(
+        &self,
+        buf: &'a mut [u8],
+    ) -> impl Future<Output = StreamResult<usize>> + use<'a> {
+        let read = (!buf.is_empty()).then(|| self.0.begin_read_bytes(buf.len()));
+        async move {
+            match read {
+                Some(mut read) => poll_fn(|cx| read.poll_read_into(cx, buf)).await,
+                None => Ok(0),
+            }
+        }
     }
 
     /// Read by transferring an owned buffer into the stream and getting it back
@@ -243,6 +261,9 @@ impl ReadableStreamBYOBReader {
     /// [`StreamError::InvalidArgument`], because an `n` of 0 would read as the end of the stream.
     /// `BytesMut::zeroed(n)` has a length of `n`.
     ///
+    /// The read takes its turn when this is called, as [`read`](Self::read) does, and the source can be
+    /// lent the buffer from then on.
+    ///
     /// Dropping the future before it resolves loses the buffer but no bytes: the next read gets
     /// them. With several reads in flight, a read that already has later bytes keeps them, and the
     /// bytes returned this way then arrive after those.
@@ -250,13 +271,30 @@ impl ReadableStreamBYOBReader {
     /// If the reader cancels the stream while the source is still holding the buffer outside
     /// `pull`, an empty buffer comes back in its place, whether or not the stream had already
     /// closed.
-    pub async fn read_owned(&self, buf: BytesMut) -> StreamResult<(BytesMut, usize)> {
-        self.0.byte_stream().read_owned(buf).await
+    pub fn read_owned(
+        &self,
+        buf: BytesMut,
+    ) -> impl Future<Output = StreamResult<(BytesMut, usize)>> + use<> {
+        let read = if buf.is_empty() {
+            Err(StreamError::InvalidArgument(
+                "read_owned() fills the length of its buffer, which is 0; use BytesMut::zeroed(n)",
+            ))
+        } else {
+            Ok(ByteRead::owned(self.0.byte_stream().clone(), buf))
+        };
+        async move {
+            let mut read = read?;
+            poll_fn(|cx| read.poll_read_owned(cx)).await
+        }
     }
 
     /// Gives the stream back, for another reader, a pipe or a tee.
+    ///
+    /// A read that still waits for bytes fails with [`StreamError::ReaderReleased`], and the bytes go to
+    /// whoever has the stream next. One that has its bytes returns them, or puts them back when it is
+    /// dropped.
     pub fn release_lock(self) -> ReadableStream<Bytes, ByteStream> {
-        ReadableStream::from_handle(self.0)
+        ReadableStream::from_handle(self.0.release())
     }
 }
 
@@ -380,9 +418,7 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                     }
                 }
                 Poll::Ready(Some(
-                    StreamCommand::Read { .. }
-                    | StreamCommand::Cancel { .. }
-                    | StreamCommand::Unread { .. },
+                    StreamCommand::Read { .. } | StreamCommand::ReleaseReads { .. },
                 )) => {}
                 Poll::Ready(None) => self.handles_dropped = true,
                 Poll::Pending => return,
