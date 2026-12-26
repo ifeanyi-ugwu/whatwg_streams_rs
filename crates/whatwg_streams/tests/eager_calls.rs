@@ -481,7 +481,6 @@ mod readable {
             // The buffer is there for the source as well.
             drop(read);
             let read = reader.read_owned(BytesMut::zeroed(2));
-            let mut controller = controller;
             let mut request = controller.byob_request().expect("a read waits");
             request.copy_from_slice(b"ab");
             request.respond(2).unwrap();
@@ -974,7 +973,6 @@ mod readable {
         fn a_read_does_not_wait_for_its_lent_buffer() {
             run(|| async {
                 let (stream, controller, _log) = bytes().await;
-                let mut controller = controller;
                 let reader = stream.get_byob_reader();
                 let owned = reader.read_owned(BytesMut::zeroed(2));
                 let _request = controller.byob_request().unwrap();
@@ -987,7 +985,7 @@ mod readable {
         #[test]
         fn a_read_with_a_lent_buffer_reports_the_error_before_the_release() {
             run(|| async {
-                let (stream, mut controller, _log) = bytes().await;
+                let (stream, controller, _log) = bytes().await;
                 let reader = stream.get_byob_reader();
                 let owned = reader.read_owned(BytesMut::zeroed(2));
                 let _request = controller.byob_request().unwrap();
@@ -1003,8 +1001,7 @@ mod readable {
                 let (stream, controller, _log) = bytes().await;
                 let reader = stream.get_byob_reader();
                 let owned = reader.read_owned(BytesMut::zeroed(2));
-                let mut lender = controller.clone();
-                let mut request = lender.byob_request().unwrap();
+                let mut request = controller.byob_request().unwrap();
                 controller.enqueue("cd").unwrap();
                 let stream = reader.release_lock();
                 assert_eq!(timeout(owned).await, Err(StreamError::ReaderReleased));

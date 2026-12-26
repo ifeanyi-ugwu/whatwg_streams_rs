@@ -105,7 +105,7 @@ impl ReadableByteStreamController {
     /// the source to fill directly. Filling it and calling [`ByobRequest::respond`] delivers the
     /// bytes to the reader with no queue copy. Returns `None` when no such read is next in line, and
     /// the source should then [`enqueue`](Self::enqueue) as usual.
-    pub fn byob_request(&mut self) -> Option<ByobRequest> {
+    pub fn byob_request(&self) -> Option<ByobRequest> {
         let (read, buffer) = self.byte_state.lend_buffer()?;
         Some(ByobRequest {
             read,

@@ -243,7 +243,7 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
         assert_eq!(first.unwrap().len(), 1);
         let mut read = Box::pin(reader.read_owned(BytesMut::zeroed(4)));
         assert!(futures::poll!(&mut read).is_pending());
-        let mut controller = source.controller();
+        let controller = source.controller();
 
         for count in [0, 5] {
             let request = controller.byob_request().expect("the read still waits");
