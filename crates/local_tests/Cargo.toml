@@ -94,5 +94,9 @@ name = "stream_handles"
 path = "../whatwg_streams/tests/stream_handles.rs"
 
 [[test]]
+name = "try_enqueue"
+path = "../whatwg_streams/tests/try_enqueue.rs"
+
+[[test]]
 name = "typed_errors"
 path = "../whatwg_streams/tests/typed_errors.rs"

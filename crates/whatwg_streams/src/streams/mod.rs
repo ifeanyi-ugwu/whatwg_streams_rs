@@ -25,7 +25,7 @@ pub use self::{
         TransformStreamDefaultController, Transformer,
     },
     writable::{
-        WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-        WritableStreamDefaultWriter,
+        TryEnqueueError, WritableSink, WritableStream, WritableStreamBuilder,
+        WritableStreamDefaultController, WritableStreamDefaultWriter,
     },
 };

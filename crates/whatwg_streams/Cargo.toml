@@ -120,6 +120,10 @@ name = "stream_handles"
 required-features = ["send"]
 
 [[test]]
+name = "try_enqueue"
+required-features = ["send"]
+
+[[test]]
 name = "typed_errors"
 required-features = ["send"]
 

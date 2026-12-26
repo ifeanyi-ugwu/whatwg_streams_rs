@@ -9,8 +9,8 @@ use whatwg_streams::{
     ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamBYOBReader,
     ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
     StreamError, StreamPipeOptions, StreamResult, StreamTypeMarker, TeeBuilder, TransformStream,
-    TransformStreamBuilder, TransformStreamDefaultController, Transformer, WritableSink,
-    WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
+    TransformStreamBuilder, TransformStreamDefaultController, Transformer, TryEnqueueError,
+    WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
     WritableStreamDefaultWriter, impl_stream_error_from,
 };
 
@@ -60,6 +60,7 @@ fn every_type_is_exported_and_debug() {
     is_debug::<WritableStreamBuilder<Chunk, Sink>>();
     is_debug::<WritableStreamDefaultController>();
     is_debug::<WritableStreamDefaultWriter<Chunk>>();
+    is_debug::<TryEnqueueError<Chunk>>();
 
     is_debug::<TransformStream<Chunk, Chunk>>();
     is_debug::<TransformStreamBuilder<Chunk, Chunk, IdentityTransformer<Chunk>>>();
