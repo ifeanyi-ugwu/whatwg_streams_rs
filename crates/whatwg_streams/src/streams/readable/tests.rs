@@ -323,11 +323,11 @@ async fn read_owned_direct_fill_single_threaded() {
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::task::spawn_local);
     let byob = stream.get_byob_reader();
 
-    let (buf, n) = byob.read_owned(BytesMut::zeroed(32)).await.unwrap();
-    assert_eq!(&buf[..n], b"owned bytes");
+    let buf = byob.read_owned(BytesMut::zeroed(32)).await.unwrap();
+    assert_eq!(&buf[..], b"owned bytes");
 
-    let (_buf, n) = byob.read_owned(BytesMut::zeroed(32)).await.unwrap();
-    assert_eq!(n, 0);
+    let buf = byob.read_owned(BytesMut::zeroed(32)).await.unwrap();
+    assert!(buf.is_empty());
 }
 
 #[tokio_localset_test::localset_test]

@@ -400,7 +400,7 @@ A `flush()` that calls `controller.error()` and returns `Ok` rejects `close()` i
 A source implements `pull(&mut self, controller)` and calls `controller.enqueue(impl Into<Bytes>)`,
 `close()`, `error()` and `desired_size()`, or fills a waiting read's own buffer through
 `byob_request()` and `respond(n)`. The reader side is `reader.read() -> Option<Bytes>` (default),
-`byob.read(&mut [u8]) -> usize` and `byob.read_owned(BytesMut) -> (BytesMut, usize)` (BYOB).
+`byob.read(&mut [u8]) -> usize` and `byob.read_owned(BytesMut) -> BytesMut` (BYOB).
 
 There is no `respondWithNewView()` or `autoAllocateChunkSize`, and no
 `ArrayBuffer`/`TypedArray` object model. So the large majority of

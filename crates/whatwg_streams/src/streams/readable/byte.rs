@@ -244,22 +244,42 @@ impl ReadableStreamBYOBReader {
     /// Read by transferring an owned buffer into the stream and getting it back
     /// filled — the zero-copy-capable BYOB read.
     ///
-    /// Returns the same buffer with the bytes in `[..n]` (`n == 0` is EOF). When
-    /// the queue already holds data, it is filled from the queue (one copy,
-    /// preserving FIFO order). When the queue is empty, the buffer is handed to
-    /// the source: a source that fills it via [`ReadableByteStreamController::byob_request`]
-    /// and `respond` writes its bytes straight into this buffer with **no copy**;
-    /// a source that `enqueue`s instead falls back to one copy out of the queue.
+    /// Returns the same buffer, cut to the bytes that were read. An empty one is the end of the
+    /// stream. When the queue already holds data, it is filled from the queue (one copy,
+    /// preserving FIFO order). When the queue is empty, the buffer is handed to the source: a
+    /// source that fills it via [`ReadableByteStreamController::byob_request`] and `respond` writes
+    /// its bytes straight into this buffer with **no copy**; a source that `enqueue`s instead falls
+    /// back to one copy out of the queue.
     ///
     /// `BytesMut` is the transfer unit — Rust's analog of a transferred
     /// `ArrayBuffer`: ownership leaves the caller for the duration and returns
-    /// here, so the source can fill it safely across tasks. `freeze()` the result for
-    /// zero-copy onward use, or reuse the buffer across reads.
+    /// here, so the source can fill it safely across tasks. `freeze()` turns the result into a
+    /// chunk for zero-copy onward use:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "send"))] use ::whatwg_streams::local as whatwg_streams;
+    /// # use whatwg_streams::{
+    /// #     Bytes, BytesMut, ReadableStreamBYOBReader, StreamResult, WritableStreamDefaultWriter,
+    /// # };
+    /// async fn forward(
+    ///     reader: &ReadableStreamBYOBReader,
+    ///     writer: &WritableStreamDefaultWriter<Bytes>,
+    /// ) -> StreamResult<()> {
+    ///     loop {
+    ///         let read = reader.read_owned(BytesMut::zeroed(4096)).await?;
+    ///         if read.is_empty() {
+    ///             return writer.close().await;
+    ///         }
+    ///         writer.write(read.freeze()).await?;
+    ///     }
+    /// }
+    /// ```
     ///
     /// The buffer's length bounds how many bytes a single read takes, and its capacity does not
     /// count. A buffer of length 0, such as `BytesMut::with_capacity(n)` returns, fails with
-    /// [`StreamError::InvalidArgument`], because an `n` of 0 would read as the end of the stream.
-    /// `BytesMut::zeroed(n)` has a length of `n`.
+    /// [`StreamError::InvalidArgument`], because an empty result would read as the end of the stream.
+    /// `BytesMut::zeroed(n)` has a length of `n`. To read into the same buffer again, give it its
+    /// length back first with `buf.resize(n, 0)`, which does not allocate. The buffer keeps its capacity.
     ///
     /// The read takes its turn when this is called, as [`read`](Self::read) does, and the source can be
     /// lent the buffer from then on.
@@ -274,7 +294,7 @@ impl ReadableStreamBYOBReader {
     pub fn read_owned(
         &self,
         buf: BytesMut,
-    ) -> impl Future<Output = StreamResult<(BytesMut, usize)>> + use<> {
+    ) -> impl Future<Output = StreamResult<BytesMut>> + use<> {
         let read = if buf.is_empty() {
             Err(StreamError::InvalidArgument(
                 "read_owned() fills the length of its buffer, which is 0; use BytesMut::zeroed(n)",

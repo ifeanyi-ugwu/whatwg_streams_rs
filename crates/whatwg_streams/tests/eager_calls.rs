@@ -385,8 +385,8 @@ mod readable {
                 controller.enqueue("cd").unwrap();
                 let queued = reader.read_owned(BytesMut::zeroed(2));
 
-                assert_eq!(timeout(queued).await.unwrap().0, "cd");
-                assert_eq!(timeout(waiting).await.unwrap().0, "ab");
+                assert_eq!(timeout(queued).await.unwrap(), "cd");
+                assert_eq!(timeout(waiting).await.unwrap(), "ab");
             });
         }
 
@@ -485,7 +485,7 @@ mod readable {
             let mut request = controller.byob_request().expect("a read waits");
             request.copy_from_slice(b"ab");
             request.respond(2).unwrap();
-            assert_eq!(timeout(read).await.unwrap().0, "ab");
+            assert_eq!(timeout(read).await.unwrap(), "ab");
         });
     }
 
@@ -851,8 +851,8 @@ mod readable {
                 let queued = reader.read_owned(BytesMut::zeroed(4));
                 drop(reader);
                 let_tasks_run().await;
-                assert_eq!(timeout(waited).await.unwrap().0[..2], *b"ab");
-                assert_eq!(timeout(queued).await.unwrap().0[..2], *b"cd");
+                assert_eq!(timeout(waited).await.unwrap(), "ab");
+                assert_eq!(timeout(queued).await.unwrap(), "cd");
             });
         }
 

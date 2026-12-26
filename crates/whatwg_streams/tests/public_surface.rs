@@ -333,13 +333,60 @@ mod bytes {
                     "closed: {closed}, {empty:?}"
                 );
 
-                let (buffer, n) = timeout(reader.read_owned(BytesMut::zeroed(8)))
+                let buffer = timeout(reader.read_owned(BytesMut::zeroed(8)))
                     .await
                     .unwrap();
-                assert_eq!(&buffer[..n], if closed { "" } else { "abc" }.as_bytes());
+                assert_eq!(&buffer[..], if closed { "" } else { "abc" }.as_bytes());
                 assert_eq!(timeout(reader.read(&mut [])).await, Ok(0));
             }
         });
+    }
+
+    /// A buffer longer than the read would pass on the zeros behind the bytes, from the queue or from a
+    /// source that fills the buffer.
+    #[test]
+    fn read_owned_returns_only_the_bytes_read() {
+        run(|| async {
+            for fills_buffer in [false, true] {
+                let stream = ReadableStream::builder_bytes(Once { fills_buffer }).spawn(spawn);
+                let reader = stream.get_byob_reader();
+
+                let read = timeout(reader.read_owned(BytesMut::zeroed(8))).await;
+                let buffer = read.unwrap();
+                assert_eq!(buffer, "abc", "fills_buffer: {fills_buffer}");
+                assert!(buffer.capacity() >= 8, "fills_buffer: {fills_buffer}");
+                let chunk = buffer.clone().freeze();
+                assert_eq!(chunk, "abc");
+
+                let mut again = buffer;
+                let allocation = again.as_ptr();
+                again.resize(8, 0);
+                let end = timeout(reader.read_owned(again)).await.unwrap();
+                assert!(end.is_empty(), "fills_buffer: {fills_buffer}, {end:?}");
+                assert_eq!(end.as_ptr(), allocation);
+            }
+        });
+    }
+
+    /// Gives three bytes and closes.
+    struct Once {
+        fills_buffer: bool,
+    }
+
+    impl ReadableByteSource for Once {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            if self.fills_buffer {
+                let mut request = controller.byob_request().unwrap();
+                request[..3].copy_from_slice(b"abc");
+                request.respond(3)?;
+            } else {
+                controller.enqueue("abc")?;
+            }
+            controller.close()
+        }
     }
 
     /// Passes on what a file or a socket gave it, which is nothing at the end.

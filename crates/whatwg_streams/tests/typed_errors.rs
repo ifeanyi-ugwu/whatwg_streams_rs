@@ -234,7 +234,7 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
         let reader = stream.get_byob_reader();
         // Takes the chunk that `start()` queued.
         let first = timeout(reader.read_owned(BytesMut::zeroed(4))).await;
-        assert_eq!(first.unwrap().1, 1);
+        assert_eq!(first.unwrap().len(), 1);
         let mut read = Box::pin(reader.read_owned(BytesMut::zeroed(4)));
         assert!(futures::poll!(&mut read).is_pending());
         let mut controller = source.controller();
@@ -251,8 +251,8 @@ fn a_byte_count_that_does_not_fit_is_an_invalid_argument() {
         let mut request = controller.byob_request().expect("the read still waits");
         request[..2].copy_from_slice(b"ok");
         request.respond(2).unwrap();
-        let (buf, count) = timeout(read).await.unwrap();
-        assert_eq!(&buf[..count], b"ok");
+        let buf = timeout(read).await.unwrap();
+        assert_eq!(&buf[..], b"ok");
     });
 }
 

@@ -855,12 +855,9 @@ impl ByteRead {
         }))
     }
 
-    /// Reads into the front of the buffer that the read was made with, and hands it back.
-    pub(crate) fn poll_read_owned(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<StreamResult<(BytesMut, usize)>> {
-        Poll::Ready(Ok(match ready!(self.poll(cx))? {
+    /// Reads into the buffer that the read was made with, and hands it back cut to what was read.
+    pub(crate) fn poll_read_owned(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<BytesMut>> {
+        let (mut buffer, len) = match ready!(self.poll(cx))? {
             Arrival::Delivered(Delivery::Queued {
                 chunk,
                 more,
@@ -880,7 +877,9 @@ impl ByteRead {
             }
             Arrival::Delivered(Delivery::Filled { buffer, len, .. }) => (buffer, len),
             Arrival::Eof(buffer) => (buffer.unwrap_or_default(), 0),
-        }))
+        };
+        buffer.truncate(len);
+        Poll::Ready(Ok(buffer))
     }
 }
 

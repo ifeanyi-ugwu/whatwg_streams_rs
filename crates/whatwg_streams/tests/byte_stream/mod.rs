@@ -544,15 +544,15 @@ async fn read_owned_direct_fill_uses_byob_request() {
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
     let byob = stream.get_byob_reader();
 
-    let (buf, n) = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
-    assert_eq!(&buf[..n], b"hello byob");
+    let buf = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
+    assert_eq!(&buf[..], b"hello byob");
     assert!(
         used.load(Ordering::SeqCst),
         "the direct byob_request path must have been taken when the queue was empty"
     );
 
-    let (_buf, n) = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
-    assert_eq!(n, 0, "EOF after the source closes");
+    let buf = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
+    assert!(buf.is_empty(), "EOF after the source closes");
 }
 
 // read_owned: a source that enqueues instead is served from the queue (fallback)
@@ -567,8 +567,8 @@ async fn read_owned_fallback_via_enqueue() {
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
     let byob = stream.get_byob_reader();
 
-    let (buf, n) = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
-    assert_eq!(&buf[..n], b"abc");
+    let buf = byob.read_owned(BytesMut::zeroed(64)).await.unwrap();
+    assert_eq!(&buf[..], b"abc");
 }
 
 // read_owned: queued bytes are served first, the remainder on the next read (FIFO)
@@ -584,11 +584,11 @@ async fn read_owned_queue_first_serves_remainder() {
     let byob = stream.get_byob_reader();
 
     // First read draws the front of a 6-byte chunk; the rest stays queued.
-    let (buf, n) = byob.read_owned(BytesMut::zeroed(3)).await.unwrap();
-    assert_eq!(&buf[..n], b"abc");
+    let buf = byob.read_owned(BytesMut::zeroed(3)).await.unwrap();
+    assert_eq!(&buf[..], b"abc");
     // Second read is served from the queue remainder, not a fresh pull.
-    let (buf, n) = byob.read_owned(BytesMut::zeroed(3)).await.unwrap();
-    assert_eq!(&buf[..n], b"def");
+    let buf = byob.read_owned(BytesMut::zeroed(3)).await.unwrap();
+    assert_eq!(&buf[..], b"def");
 }
 
 // read_owned: a pending read resolves to EOF when the source closes empty
@@ -603,8 +603,8 @@ async fn read_owned_eof_when_source_closes_empty() {
     let stream = ReadableStream::builder_bytes(source).spawn(tokio::spawn);
     let byob = stream.get_byob_reader();
 
-    let (_buf, n) = byob.read_owned(BytesMut::zeroed(8)).await.unwrap();
-    assert_eq!(n, 0);
+    let buf = byob.read_owned(BytesMut::zeroed(8)).await.unwrap();
+    assert!(buf.is_empty());
 }
 
 // read_owned: a pending read rejects when the source errors
@@ -639,10 +639,10 @@ async fn read_owned_pipelined_reads_served_in_order() {
         byob.read_owned(BytesMut::zeroed(8)),
         byob.read_owned(BytesMut::zeroed(8)),
     );
-    let (a, na) = ra.unwrap();
-    let (b, nb) = rb.unwrap();
-    assert_eq!(&a[..na], b"aa");
-    assert_eq!(&b[..nb], b"bb");
+    let a = ra.unwrap();
+    let b = rb.unwrap();
+    assert_eq!(&a[..], b"aa");
+    assert_eq!(&b[..], b"bb");
 }
 
 // WPT: readable-byte-streams/general.any.js — "desiredSize when closed".
