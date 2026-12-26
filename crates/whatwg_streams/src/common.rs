@@ -42,7 +42,7 @@ impl<T> QueuingStrategy<T> for CountQueuingStrategy {
     }
 }
 
-/// Counts bytes, for chunks that know their length.
+/// Counts bytes, for any chunk that is `AsRef<[u8]>`: `Bytes`, `BytesMut`, `Vec<u8>`, `String`, and the like.
 ///
 /// A byte stream counts bytes already, and takes a mark through
 /// `ReadableStreamBuilder::high_water_mark` instead.
@@ -58,39 +58,9 @@ impl ByteLengthQueuingStrategy {
     }
 }
 
-impl QueuingStrategy<Bytes> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &Bytes) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<Vec<u8>> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &Vec<u8>) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<String> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &String) -> usize {
-        chunk.len()
-    }
-
-    fn high_water_mark(&self) -> usize {
-        self.high_water_mark
-    }
-}
-
-impl QueuingStrategy<&[u8]> for ByteLengthQueuingStrategy {
-    fn size(&self, chunk: &&[u8]) -> usize {
-        chunk.len()
+impl<T: AsRef<[u8]>> QueuingStrategy<T> for ByteLengthQueuingStrategy {
+    fn size(&self, chunk: &T) -> usize {
+        chunk.as_ref().len()
     }
 
     fn high_water_mark(&self) -> usize {

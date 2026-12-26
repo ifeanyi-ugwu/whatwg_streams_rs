@@ -6,13 +6,13 @@ use std::{error::Error, fmt, io, rc::Rc};
 use support::{run, timeout};
 use tokio::task::spawn_local;
 use whatwg_streams::{
-    AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteStream, Bytes, FromByteSlice,
-    IdentityTransformer, OtherError, PipeBuilder, QueuingStrategy, ReadableByteStreamController,
-    ReadableStream, ReadableStreamBYOBReader, ReadableStreamBuilder,
-    ReadableStreamDefaultController, ReadableStreamDefaultReader, StreamError, StreamPipeOptions,
-    TeeBuilder, TransformStream, TransformStreamBuilder, TransformStreamDefaultController,
-    WritableSink, WritableStream, WritableStreamBuilder, WritableStreamDefaultController,
-    WritableStreamDefaultWriter, impl_stream_error_from, local,
+    AbortController, AbortSignal, BackpressureMode, ByobRequest, ByteLengthQueuingStrategy,
+    ByteStream, Bytes, BytesMut, FromByteSlice, IdentityTransformer, OtherError, PipeBuilder,
+    QueuingStrategy, ReadableByteStreamController, ReadableStream, ReadableStreamBYOBReader,
+    ReadableStreamBuilder, ReadableStreamDefaultController, ReadableStreamDefaultReader,
+    StreamError, StreamPipeOptions, TeeBuilder, TransformStream, TransformStreamBuilder,
+    TransformStreamDefaultController, WritableSink, WritableStream, WritableStreamBuilder,
+    WritableStreamDefaultController, WritableStreamDefaultWriter, impl_stream_error_from, local,
 };
 
 #[derive(Debug, PartialEq)]
@@ -208,6 +208,32 @@ fn one_strategy_and_one_chunk_type_serve_both() {
         assert_eq!(shared.get_writer().desired_size(), Some(1));
         assert_eq!(local.get_writer().desired_size(), Some(1));
     });
+}
+
+#[test]
+fn byte_length_measures_every_chunk_that_is_bytes() {
+    fn size<T: AsRef<[u8]>>(chunk: T) -> usize {
+        ByteLengthQueuingStrategy::new(8).size(&chunk)
+    }
+
+    run(|| async {
+        let shared = ReadableStream::from_vec(vec![BytesMut::from("abc")])
+            .strategy(ByteLengthQueuingStrategy::new(8))
+            .spawn(tokio::spawn);
+        let local = local::ReadableStream::from_vec(vec![Rc::<[u8]>::from(*b"abc")])
+            .strategy(ByteLengthQueuingStrategy::new(8))
+            .spawn(spawn_local);
+        assert_eq!(
+            timeout(shared.get_reader().read()).await.unwrap().unwrap(),
+            "abc"
+        );
+        let chunk = timeout(local.get_reader().read()).await.unwrap();
+        assert_eq!(chunk.as_deref(), Some(&b"abc"[..]));
+    });
+
+    assert_eq!(size("\u{e9}t\u{e9}"), 5);
+    assert_eq!(size(Box::<[u8]>::from([0; 3])), 3);
+    assert_eq!(size([0; 4]), 4);
 }
 
 #[test]
