@@ -208,6 +208,18 @@ impl<T> Shared<T> {
         Ok(Some(self.count_accepted(&mut status, size)))
     }
 
+    /// As [`try_accept`](Self::try_accept), but any room is enough, however large the chunk.
+    fn accept_if_ready(&self, size: usize) -> StreamResult<Option<u64>> {
+        let mut status = self.status.lock();
+        if let Some(rejection) = status.write_rejection() {
+            return Err(rejection);
+        }
+        if status.queued_size >= self.high_water_mark as u128 {
+            return Ok(None);
+        }
+        Ok(Some(self.count_accepted(&mut status, size)))
+    }
+
     fn count_accepted(&self, status: &mut Status, size: usize) -> u64 {
         status.unwritten += 1;
         status.queued_size += size as u128;
@@ -390,6 +402,22 @@ impl<T> WritableHandle<T> {
             request,
             completion,
         })
+    }
+
+    /// Hands a chunk to the task once the queue has any room. A caller that is woken and finds the room
+    /// taken waits again.
+    async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
+        let size = self.shared.strategy.size(&chunk);
+        let waiter = self.shared.ready_wakers.slot();
+        let accept = || self.shared.accept_if_ready(size).transpose();
+        let request = poll_fn(|cx| waiter.poll_until(cx, accept)).await?;
+        self.send_write(PendingWrite {
+            chunk,
+            size,
+            request,
+            completion: None,
+        })?;
+        Ok(())
     }
 
     /// Hands a chunk to the task if the queue has room for it.
