@@ -364,7 +364,10 @@ complement to the covered cancel-side `readable_cancel_clears_backpressure_and_c
 pinned by `abort_rejects_write_parked_on_backpressure` in `regress_T.rs`; and when `writable.close()` wins a
 race with a parallel `readable.cancel()`, `flush()` runs, `transformer.cancel()` is not
 called, and both sides resolve cleanly (`flush.any.js` — `close_flush_wins_over_parallel_cancel`),
-the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`.
+the close-wins counterpart to the cancel-wins `close_rejects_when_parallel_cancel_throws`. A
+`close()` that arrives during `transformer.cancel()` succeeds with it
+(`concurrent_cancel_and_close_call_cancel_at_most_once` and
+`a_close_during_a_cancel_succeeds_with_it`).
 
 `strategies.any.js`: the default strategies are spec-correct — writable HWM 1, readable
 HWM 0 — verified by `default_strategy_hwms`. (The readable default was previously HWM 1;

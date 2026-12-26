@@ -1,4 +1,5 @@
-//! Transform streams whose transformer is stuck in a call, and repeated `terminate()`.
+//! Transform streams whose transformer is stuck in a call, repeated `terminate()`, and a `close()` that
+//! overlaps a `cancel()`.
 
 mod support;
 
@@ -7,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::SeqCst},
 };
 use support::{run, spawn, timeout};
-use tokio::task::yield_now;
+use tokio::{join, sync::Notify, task::yield_now};
 use whatwg_streams::{
     CountQueuingStrategy, ReadableStream, StreamError, StreamResult, TransformStream,
     TransformStreamDefaultController, Transformer, WritableSink, WritableStream,
@@ -627,5 +628,97 @@ mod terminate {
     #[test]
     fn terminate_during_cancel_rejects_it_during_a_write_too() {
         cancel_and_terminate(true);
+    }
+}
+
+mod overlapping_ends {
+    use super::*;
+
+    /// Stays in `cancel()` until it is let go, and fails there if told to.
+    struct SlowCancel {
+        started: Arc<Notify>,
+        let_go: Arc<Notify>,
+        fails: bool,
+    }
+
+    impl Transformer<u32, u32> for SlowCancel {
+        async fn transform(&mut self, _: u32, _: &mut Controller) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self, _: Option<StreamError>) -> StreamResult<()> {
+            self.started.notify_one();
+            self.let_go.notified().await;
+            if self.fails {
+                Err("cleanup failed".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Calls `end` with the writable side while the transformer is in `cancel()`, and lets it go once
+    /// `end` has nothing else to wait for. Returns the results of the cancel and of `end`.
+    async fn during_cancel<R>(
+        fails: bool,
+        end: impl AsyncFnOnce(WritableStream<u32>) -> R,
+    ) -> (StreamResult<()>, R) {
+        let (started, let_go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (readable, writable) = TransformStream::builder(SlowCancel {
+            started: started.clone(),
+            let_go: let_go.clone(),
+            fails,
+        })
+        .spawn(spawn)
+        .split();
+        let reader = readable.get_reader();
+        // Before start() is over, a close would not reach the sink, and would fail as in the spec.
+        settle().await;
+
+        let end = async {
+            started.notified().await;
+            let let_go = async {
+                settle().await;
+                let_go.notify_one();
+            };
+            join!(end(writable), let_go).0
+        };
+        timeout(async { join!(reader.cancel(Some("stop".into())), end) }).await
+    }
+
+    async fn close(writable: WritableStream<u32>) -> [StreamResult<()>; 2] {
+        let writer = writable.get_writer();
+        [writer.close().await, writer.closed().await]
+    }
+
+    #[test]
+    fn a_close_during_a_cancel_succeeds_with_it() {
+        run(|| async {
+            let (cancelled, closed) = during_cancel(false, close).await;
+            assert_eq!(cancelled, Ok(()));
+            assert_eq!(closed, [Ok(()), Ok(())]);
+        });
+    }
+
+    #[test]
+    fn a_close_during_a_cancel_fails_with_it() {
+        run(|| async {
+            let (cancelled, closed) = during_cancel(true, close).await;
+            assert_eq!(message(cancelled), "cleanup failed");
+            assert_eq!(closed.map(message), ["cleanup failed"; 2]);
+        });
+    }
+
+    #[test]
+    fn a_pipe_that_closes_during_a_cancel_succeeds() {
+        run(|| async {
+            let (cancelled, piped) = during_cancel(false, async |mut writable| {
+                let mut source = ReadableStream::from_vec(Vec::new()).spawn(spawn);
+                source.pipe_to(&mut writable, None).await
+            })
+            .await;
+            assert_eq!(cancelled, Ok(()));
+            assert_eq!(piped, Ok(()));
+        });
     }
 }
