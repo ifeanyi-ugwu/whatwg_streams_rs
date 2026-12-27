@@ -127,7 +127,8 @@ impl Drop for JsByteSource {
 /// copied once, from JavaScript memory into wasm memory. A chunk of any other type errors the
 /// stream.
 ///
-/// The browser stream is locked at once, and stays locked if the builder is dropped unspawned.
+/// The browser stream is locked at once. Dropping the builder unspawned cancels it, and it stays
+/// locked.
 ///
 /// # Errors
 ///
@@ -166,11 +167,16 @@ pub fn from_js(
 /// Turns a crate stream of bytes into a browser `ReadableStream` of `Uint8Array` chunks.
 ///
 /// The browser stream has a high-water mark of 0, so it reads from the crate stream only when its
-/// consumer asks and queues nothing of its own. Cancelling it cancels the crate stream with the
-/// same reason. An error of the crate stream reaches the consumer as [`js_value`] gives it.
+/// consumer asks and queues nothing of its own. It learns of the end or of an error from such a
+/// read, so the `closed` promise of its reader does not settle before the consumer reads that far.
+/// Cancelling it cancels the crate stream with the same reason. An error of the crate stream
+/// reaches the consumer as [`js_value`] gives it.
 ///
-/// A browser stream that is dropped without being read to the end or cancelled keeps the crate
-/// stream alive, unless the module is built with `wasm-bindgen`'s `--weak-refs`.
+/// It is a default stream: a BYOB reader cannot be taken on it, also when `stream` is a byte
+/// stream.
+///
+/// Cancel it or read it to the end to release the crate stream. An abandoned one is released only
+/// when the browser collects it, which may be late, and not while a read is waiting on the source.
 ///
 /// # Errors
 ///
