@@ -170,7 +170,8 @@ pub fn from_js(
 /// consumer asks and queues nothing of its own. It learns of the end or of an error from such a
 /// read, so the `closed` promise of its reader does not settle before the consumer reads that far.
 /// Cancelling it cancels the crate stream with the same reason. An error of the crate stream
-/// reaches the consumer as [`js_value`] gives it.
+/// reaches a reader of the browser stream as [`js_value`] gives it. A `Response` built on the
+/// stream may replace it: in Chrome its `blob()` rejects with "Failed to fetch".
 ///
 /// It is a default stream: a BYOB reader cannot be taken on it, also when `stream` is a byte
 /// stream.

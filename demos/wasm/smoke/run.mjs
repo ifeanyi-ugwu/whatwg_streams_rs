@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 // Served from demos/wasm, as the README says to, so that a path which climbs out of the
@@ -202,7 +203,321 @@ async function restartsRandom(page, open) {
   await status(page, 'done');
 }
 
+/** Serves `data` with `override` to the page's `fetch` alone, not to an `<img>` of it. */
+const onFetch = (data, override) => overrides.set(data, (response, body, type) =>
+  response.req.headers['sec-fetch-dest'] === 'empty'
+    ? override(response, body, type)
+    : response.writeHead(200, type).end(body));
+
+/** Answers with what `change` makes of the file. */
+const changed = change => (response, body, type) => response.writeHead(200, type).end(change(body));
+
+const SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
+
+// PNG as the specification gives it, written again here so that the demos are not checked
+// against their own code.
+const crc32 = bytes => {
+  let crc = ~0;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+};
+
+const pngChunk = (name, data = Buffer.alloc(0)) => {
+  const bytes = Buffer.alloc(data.length + 12);
+  bytes.writeUInt32BE(data.length, 0);
+  bytes.write(name, 4, 'latin1');
+  data.copy(bytes, 8);
+  bytes.writeUInt32BE(crc32(bytes.subarray(4, data.length + 8)), data.length + 8);
+  return bytes;
+};
+
+const pngChunks = png => {
+  assert.deepEqual(png.subarray(0, 8), SIGNATURE);
+  const chunks = [];
+  for (let at = 8; at < png.length;) {
+    const length = png.readUInt32BE(at);
+    const name = png.toString('latin1', at + 4, at + 8);
+    const data = png.subarray(at + 8, at + 8 + length);
+    assert.equal(png.readUInt32BE(at + 8 + length), crc32(png.subarray(at + 4, at + 8 + length)),
+      `the CRC of ${name}`);
+    chunks.push({ name, data });
+    at += length + 12;
+  }
+  return chunks;
+};
+
+const paeth = (a, b, c) => {
+  const [pa, pb, pc] = [a, b, c].map(value => Math.abs(a + b - c - value));
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+};
+
+/** What filter `filter` predicts for byte `i` of a row. */
+const predicted = (filter, row, above, i, pixel) => {
+  const a = i < pixel ? 0 : row[i - pixel];
+  const c = i < pixel ? 0 : above[i - pixel];
+  return [0, a, above[i], (a + above[i]) >> 1, paeth(a, above[i], c)][filter];
+};
+
+const header = (width, height, colour, depth = 8, interlace = 0) => {
+  const data = Buffer.alloc(13);
+  data.writeUInt32BE(width, 0);
+  data.writeUInt32BE(height, 4);
+  data.set([depth, colour, 0, 0, interlace], 8);
+  return pngChunk('IHDR', data);
+};
+
+/** A PNG of random pixels whose rows use each filter in turn, with its pixels. */
+function makePng(width, height, pixel, { idat = 8192, extra = [] } = {}) {
+  let seed = 1;
+  const random = () => (seed = (seed * 48271) % 2147483647) % 256;
+  const rows = Array.from({ length: height }, () =>
+    Buffer.from(Uint8Array.from({ length: width * pixel }, random)));
+  const none = Buffer.alloc(width * pixel);
+  const filtered = Buffer.concat(rows.map((row, y) => {
+    const filter = y % 5;
+    const above = rows[y - 1] ?? none;
+    return Buffer.from([filter,
+      ...row.map((value, i) => (value - predicted(filter, row, above, i, pixel)) & 255)]);
+  }));
+  const data = deflateSync(filtered);
+  const pieces = [];
+  for (let at = 0; at < data.length; at += idat) {
+    pieces.push(pngChunk('IDAT', data.subarray(at, at + idat)));
+  }
+  const png = Buffer.concat([SIGNATURE, header(width, height, pixel === 3 ? 2 : 6), ...extra,
+    ...pieces, pngChunk('IEND')]);
+  return { png, rows };
+}
+
+/** The header and rows of an 8 bit RGB or RGBA PNG. */
+function decodePng(png) {
+  const chunks = pngChunks(png);
+  const { data } = chunks[0];
+  const [width, height, pixel] = [data.readUInt32BE(0), data.readUInt32BE(4), data[9] === 2 ? 3 : 4];
+  const inflated = inflateSync(Buffer.concat(
+    chunks.filter(chunk => chunk.name === 'IDAT').map(chunk => chunk.data)));
+  const stride = width * pixel;
+  assert.equal(inflated.length, height * (stride + 1));
+  const rows = [];
+  for (let y = 0; y < height; y += 1) {
+    const at = y * (stride + 1);
+    const row = Buffer.from(inflated.subarray(at + 1, at + 1 + stride));
+    const above = rows[y - 1] ?? Buffer.alloc(stride);
+    for (let i = 0; i < stride; i += 1) {
+      row[i] = (row[i] + predicted(inflated[at], row, above, i, pixel)) & 255;
+    }
+    rows.push(row);
+  }
+  return { chunks, header: data, pixel, rows };
+}
+
+const grayed = (rows, pixel) => rows.map(row => {
+  const gray = Buffer.from(row);
+  for (let i = 0; i < gray.length; i += pixel) {
+    gray.fill(Math.floor((row[i] + row[i + 1] + row[i + 2]) / 3), i, i + 3);
+  }
+  return gray;
+});
+
+// Keeps the bytes of every picture the page makes a URL for.
+const keepBlobs = () => {
+  const make = URL.createObjectURL.bind(URL);
+  window.blobs = [];
+  URL.createObjectURL = blob => (window.blobs.push(blob), make(blob));
+};
+
+/** A PNG with the length field of its first `IDAT` chunk replaced. */
+const lengthOfIdat = (png, length) => {
+  const copy = Buffer.from(png);
+  copy.writeUInt32BE(length, copy.indexOf('IDAT') - 4);
+  return copy;
+};
+
+/** Each way the file can be bad, with what the page has to say about it. */
+const badPngs = [
+  ['cut inside a chunk', png => png.subarray(0, png.length - 20), /cut short/],
+  ['cut after a whole chunk', png => png.subarray(0, png.length - 12), /cut short/],
+  ['cut inside the signature', png => png.subarray(0, 5), /cut short/],
+  ['a length past the limit', png => lengthOfIdat(png, 0xffffffff), /claims 4294967295 bytes/],
+  ['the longest length allowed', png => lengthOfIdat(png, 0x7fffffff), /cut short/],
+  ['not a PNG', () => Buffer.from('<!doctype html>'), /not a PNG/],
+  ['a damaged chunk', png => {
+    const copy = Buffer.from(png);
+    copy[copy.indexOf('IDAT') + 10] ^= 1;
+    return copy;
+  }, /IDAT chunk is damaged/],
+  ['bytes after the end', png => Buffer.concat([png, Buffer.from('more')]), /after the end/],
+];
+
 const checks = {
+  async 'png-transform-stream'(page, open) {
+    const data = '/assets/png-logo.png';
+    const file = await readFile(join(root, data));
+    const rowsOf = async name => page.locator('#output tbody tr').evaluateAll((rows, name) => rows
+      .map(row => [...row.cells].map(cell => cell.textContent))
+      .filter(cells => cells[0] === name)
+      .map(cells => cells.slice(1)), name);
+    const described = ({ name, data }) => `${name}, ${data.length} bytes${name === 'IHDR'
+      ? `: ${data.readUInt32BE(0)} × ${data.readUInt32BE(4)}` : ''}`;
+    const logged = chunks => [
+      ...chunks.map((chunk, index) => [`${index + 1}`, described(chunk)]),
+      [`${chunks.length}`, 'Closed'],
+    ];
+    const run = async state => {
+      await open();
+      await page.click('#start');
+      return status(page, state);
+    };
+    const wholeBytes = async length => {
+      const rows = await rowsOf('Fetch response stream');
+      assert.equal(rows.pop()?.[1], 'Closed');
+      assert.deepEqual(rows.map(row => row[0]), rows.map((_, index) => `${index + 1}`));
+      assert.equal(rows.reduce((sum, row) => sum + Number.parseInt(row[1], 10), 0), length);
+    };
+
+    await run('done');
+    assert.deepEqual(await rowsOf('PNG chunk stream'), logged(pngChunks(file)));
+    await wholeBytes(file.length);
+
+    // Every boundary falls inside some chunk's header, data or CRC.
+    const small = makePng(5, 7, 4, { idat: 20 }).png;
+    for (const size of [1, 3, 11]) {
+      onFetch(data, (response, _, type) => inPieces(size, 1)(response, small, type));
+      await run('done');
+      assert.deepEqual(await rowsOf('PNG chunk stream'), logged(pngChunks(small)), `${size}`);
+      await wholeBytes(small.length);
+    }
+
+    for (const [what, change, message] of badPngs) {
+      onFetch(data, changed(change));
+      assert.match(await run('failed'), message, what);
+      const chunks = await rowsOf('PNG chunk stream');
+      assert.ok(chunks.every(row => row[1] !== 'Closed'), `${what}: the chunks do not close`);
+      // The other branch of the tee reads the download to its end.
+      await wholeBytes(change(file).length);
+    }
+
+    onFetch(data, response => response.writeHead(404).end('not here'));
+    assert.match(await run('failed'), /HTTP 404/);
+
+    const server = {};
+    onFetch(data, inPieces(4000, 50, server));
+    await open();
+    await page.click('#start');
+    await page.locator('#output tbody tr', { hasText: 'IHDR' }).waitFor();
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    const shown = await count(page, '#output tr');
+    await wait(300);
+    assert.equal(await count(page, '#output tr'), shown, 'nothing arrives after a cancel');
+    assert.equal(server.closedEarly, 1, 'the download is closed');
+  },
+
+  async 'grayscale-png'(page, open) {
+    await page.addInitScript(keepBlobs);
+    const data = '/assets/tortoise.png';
+    const copy = page.locator('#output img[alt="Tortoise in gray"]');
+    const run = async state => {
+      await open();
+      await page.click('#start');
+      return status(page, state);
+    };
+    const made = async () => Buffer.from(await page.evaluate(async () =>
+      [...new Uint8Array(await window.blobs.at(-1).arrayBuffer())]));
+
+    const turnsGray = async (source, what) => {
+      await run('done');
+      const [input, output] = [decodePng(source), decodePng(await made())];
+      assert.deepEqual(output.header, input.header, what);
+      assert.deepEqual(output.rows, grayed(input.rows, input.pixel), what);
+      assert.ok(await copy.evaluate(image => image.complete && image.naturalWidth > 0), what);
+      return output;
+    };
+    const tortoise = await readFile(join(root, data));
+    await turnsGray(tortoise, 'the tortoise');
+
+    for (const pixel of [3, 4]) {
+      for (const [size, idat] of [[1, 5], [13, 8192]]) {
+        const { png } = makePng(9, 11, pixel, { idat });
+        onFetch(data, (response, _, type) => inPieces(size, 1)(response, png, type));
+        await turnsGray(png, `${pixel} bytes a pixel, pieces of ${size}`);
+      }
+      // Large enough for the gray picture to leave in several chunks.
+      const { png } = makePng(200, 150, pixel, { idat: 1 << 20 });
+      onFetch(data, changed(() => png));
+      const output = await turnsGray(png, `a large picture of ${pixel} bytes a pixel`);
+      assert.ok(output.chunks.filter(chunk => chunk.name === 'IDAT').length > 1);
+    }
+
+    const extra = [pngChunk('gAMA', Buffer.from([0, 0, 0xb1, 0x8f])),
+      pngChunk('tEXt', Buffer.from('a\0b'))];
+    const { png: labelled } = makePng(3, 3, 3, { extra });
+    onFetch(data, changed(() => labelled));
+    const kept = await turnsGray(labelled, 'a picture with more chunks');
+    assert.deepEqual(kept.chunks.map(chunk => chunk.name), ['IHDR', 'gAMA', 'IDAT', 'IEND']);
+
+    const fails = async (what, change, message) => {
+      onFetch(data, changed(change));
+      const said = await run('failed');
+      assert.match(said, message, `${what}: ${said}`);
+      assert.equal(await copy.count(), 0, what);
+    };
+    for (const [what, change, message] of badPngs) await fails(what, change, message);
+    const rows = Buffer.from([0, 1, 2, 3, 0, 1, 2, 3]);
+    const of = (head, pixels = rows, ...more) => () => Buffer.concat(
+      [SIGNATURE, head, ...more, pngChunk('IDAT', deflateSync(pixels)), pngChunk('IEND')]);
+    // Every row is there, and the zlib stream around them is not ended.
+    for (const [what, data] of [
+      ['no checksum', deflateSync(rows).subarray(0, -4)],
+      ['no last block', deflateSync(rows, { finishFlush: constants.Z_SYNC_FLUSH })],
+    ]) {
+      await fails(what, () => Buffer.concat([SIGNATURE, header(1, 2, 2),
+        pngChunk('IDAT', data), pngChunk('IEND')]), /data is cut short/);
+    }
+    await fails('too few rows', of(header(1, 3, 2)), /fewer rows/);
+    await fails('too many rows', of(header(1, 1, 2)), /more rows/);
+    await fails('an unknown filter', of(header(1, 2, 2), Buffer.from([5, 1, 2, 3, 0, 1, 2, 3])),
+      /no row filter 5/);
+    await fails('a palette', of(header(1, 2, 3)), /only RGB and RGBA/);
+    await fails('16 bits', of(header(1, 2, 2, 16)), /only 8 bits/);
+    await fails('interlaced', of(header(1, 2, 2, 8, 1)), /interlaced/);
+    await fails('a huge picture', of(header(0x7fffffff, 2, 6)), /2147483647 × 2 is not supported/);
+    await fails('too many pixels', of(header(16384, 16384, 6)), /16384 × 16384 is not supported/);
+    await fails('a transparent colour',
+      of(header(1, 2, 2), rows, pngChunk('tRNS', Buffer.alloc(6))), /transparent colour/);
+    await fails('no header', () => Buffer.concat([SIGNATURE, pngChunk('IEND')]), /header/);
+
+    // 64 MiB of pixels from a file of 64 KiB, in one chunk: it must not all be inflated at once.
+    const flat = Buffer.concat([SIGNATURE, header(4096, 4096, 6),
+      pngChunk('IDAT', deflateSync(Buffer.alloc(4096 * (4096 * 4 + 1)))), pngChunk('IEND')]);
+    onFetch(data, changed(() => flat));
+    await open();
+    const memory = () => page.evaluate(async () =>
+      (await (await import('../pkg/gallery.js')).default()).memory.buffer.byteLength);
+    const before = await memory();
+    await page.click('#start');
+    await status(page, 'done');
+    const grown = await memory() - before;
+    assert.ok(grown < 16 * 1024 * 1024, `wasm memory grew by ${grown} bytes`);
+
+    onFetch(data, response => response.writeHead(404).end('not here'));
+    assert.match(await run('failed'), /HTTP 404/);
+
+    const server = {};
+    onFetch(data, inPieces(500, 100, server));
+    await open();
+    await page.click('#start');
+    await wait(500);
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    await wait(300);
+    assert.equal(server.closedEarly, 1, 'the download is closed');
+    assert.equal(await copy.count(), 0);
+  },
+
   async 'simple-pump'(page, open) {
     const data = '/assets/tortoise.png';
     const copy = page.locator('#output img[alt="Tortoise copy"]');
@@ -217,13 +532,8 @@ const checks = {
     assert.equal(await copy.evaluate(image => fetch(image.src).then(() => 'kept', () => 'revoked')),
       'revoked');
 
-    // Only the `fetch` that is pumped, not the request for the original picture.
-    const onFetch = override => overrides.set(data, (response, body, type) =>
-      response.req.headers['sec-fetch-dest'] === 'empty'
-        ? override(response, body, type)
-        : response.writeHead(200, type).end(body));
     const fails = async (override, message) => {
-      onFetch(override);
+      onFetch(data, override);
       await open();
       await page.click('#start');
       assert.match(await status(page, 'failed'), message);
@@ -239,7 +549,7 @@ const checks = {
       response.writeHead(200, type).end(body.subarray(0, 20)), /not a picture/);
 
     const server = {};
-    onFetch(inPieces(500, 100, server));
+    onFetch(data, inPieces(500, 100, server));
     await open();
     await page.click('#start');
     await wait(500);
