@@ -248,7 +248,8 @@ fast should do a limited amount in each `pull()`, or `.await` now and then, so t
 thread. Byte streams behave the same.
 
 **A read can be dropped**, which the spec has no word for. Its chunk goes back to the queue, and if it
-had been handed over unmeasured, the stream's task measures it then.
+had been handed over unmeasured, the stream's task measures it then. Until it has, `desired_size()`
+does not count it, so a fill loop inside `pull()` can pass the mark by that many chunks.
 
 **Verdict:** this follows from the spec's rule and Rust's threads. Stopping the loop at the mark would
 count chunks that are not queued. Pinned by `a_chunk_for_a_waiting_read_is_not_measured` and

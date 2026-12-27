@@ -15,6 +15,7 @@ use futures::{
     stream::StreamExt,
 };
 use std::marker::PhantomData;
+use std::mem;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -213,6 +214,18 @@ impl<O: MaybeSend + 'static> Clone for TransformStreamDefaultController<O> {
     }
 }
 
+/// A readable `size()` that panics has failed the readable side. This fails the writable one with
+/// the same error, as the spec does when `size()` throws.
+struct FailBothOnUnwind<'a, O: MaybeSend + 'static>(&'a TransformStreamDefaultController<O>);
+
+impl<O: MaybeSend + 'static> Drop for FailBothOnUnwind<'_, O> {
+    fn drop(&mut self) {
+        if let Some(error) = self.0.readable_controller.failure() {
+            self.0.error(error);
+        }
+    }
+}
+
 impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     fn new(
         readable_controller: SharedPtr<ReadableStreamDefaultController<O>>,
@@ -228,7 +241,10 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// Enqueue to readable side
     pub fn enqueue(&self, chunk: O) -> StreamResult<()> {
         let round = self.shared.backpressure.round();
-        if let Err(error) = self.readable_controller.enqueue(chunk) {
+        let guard = FailBothOnUnwind(self);
+        let enqueued = self.readable_controller.enqueue(chunk);
+        mem::forget(guard);
+        if let Err(error) = enqueued {
             if self.readable_controller.is_cancel_requested() {
                 self.shared.enqueue_refused.store(true, Ordering::Release);
             }

@@ -736,3 +736,70 @@ mod overlapping_ends {
         });
     }
 }
+
+/// A `size()` that panics on the readable side fails both sides, as a `size()` that throws does.
+#[test]
+fn a_panic_in_the_readable_size_fails_a_write_that_waits() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::OnceLock;
+    use whatwg_streams::{
+        QueuingStrategy, TransformStream, TransformStreamDefaultController, Transformer,
+    };
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<OnceLock<TransformStreamDefaultController<u32>>>);
+
+    impl Transformer<u32, u32> for Kept {
+        async fn start(
+            &mut self,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            let _ = self.0.set(controller.clone());
+            Ok(())
+        }
+
+        async fn transform(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    struct PanicsOnTwo;
+
+    impl QueuingStrategy<u32> for PanicsOnTwo {
+        fn size(&self, chunk: &u32) -> usize {
+            assert_ne!(*chunk, 2, "no size");
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            1
+        }
+    }
+
+    run(|| async {
+        let kept = Kept::default();
+        let (readable, writable) = TransformStream::builder(kept.clone())
+            .readable_strategy(PanicsOnTwo)
+            .spawn(spawn)
+            .split();
+        let reader = readable.get_reader();
+        let writer = writable.get_writer();
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let controller = kept.0.get().expect("start() has run");
+        controller.enqueue(1).unwrap();
+        let write = writer.write(9);
+        let enqueue = AssertUnwindSafe(|| controller.enqueue(2));
+        assert!(catch_unwind(enqueue).is_err());
+
+        let error = timeout(reader.read()).await.unwrap_err();
+        assert_eq!(error.to_string(), "the queuing strategy's size() panicked");
+        assert_eq!(timeout(write).await, Err(error.clone()));
+        assert_eq!(timeout(writer.closed()).await, Err(error));
+    });
+}

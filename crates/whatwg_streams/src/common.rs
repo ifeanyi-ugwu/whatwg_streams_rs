@@ -14,8 +14,9 @@ use std::{rc::Rc, sync::Arc};
 /// an `Rc` gives one strategy, with its state, to several streams.
 pub trait QueuingStrategy<T> {
     /// The size of a chunk that is about to be queued. A writable stream queues every chunk. A readable
-    /// stream does not queue, or measure, one that goes straight to a waiting read, unless that read is
-    /// dropped and no other takes the chunk.
+    /// stream does not queue, or measure, one that goes straight to a waiting read. It measures a chunk
+    /// that a dropped read or a pipe puts back and no other read takes, again if it had been measured
+    /// before a pipe read it, unless the stream has ended.
     ///
     /// It only measures: how often it is called depends on the readers, so it must give a chunk the
     /// same size each time and have no side effects. It may use the stream that the chunk is for, or

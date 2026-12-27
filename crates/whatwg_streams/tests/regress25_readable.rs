@@ -367,8 +367,12 @@ mod sizes {
             let read = reader.read();
             let controller = source.controller();
             controller.enqueue(1).unwrap();
+            // So that nothing but the drop is left to wake the task.
+            settle().await;
             drop(read);
             assert_eq!(strategy.0.load(SeqCst), 0, "not from the drop");
+            settle().await;
+            assert_eq!(strategy.0.load(SeqCst), 1);
             controller.enqueue(2).unwrap();
             settle().await;
             assert_eq!(strategy.0.load(SeqCst), 2);
@@ -450,15 +454,15 @@ mod sizes {
         });
     }
 
-    /// Starts a read and then cancels, from inside the `size()` that the stream's task calls for a
-    /// returned chunk.
-    struct CancelsFromSize;
+    /// Calls `run` on the reader from inside the first `size()`, which is the one that the stream's
+    /// task calls for a returned chunk.
+    struct FromSize(fn(&Reader));
 
-    impl QueuingStrategy<u32> for CancelsFromSize {
+    impl QueuingStrategy<u32> for FromSize {
         fn size(&self, _chunk: &u32) -> usize {
-            let reader = READER.take().expect("set before the drop");
-            STARTED.set(Some(Box::pin(reader.read())));
-            drop(reader.cancel(None));
+            if let Some(reader) = READER.take() {
+                (self.0)(&reader);
+            }
             1
         }
 
@@ -467,24 +471,131 @@ mod sizes {
         }
     }
 
+    thread_local! {
+        static SOURCE: RefCell<Option<Controller>> = const { RefCell::new(None) };
+    }
+
+    /// Has the task measure a chunk that went to a read which was then dropped, with `run` called
+    /// from that `size()`. Returns the reader.
+    async fn while_measuring(run: fn(&Reader)) -> Rc<Reader> {
+        let source = Push::default();
+        let stream = ReadableStream::builder(source.clone())
+            .strategy(FromSize(run))
+            .spawn(spawn);
+        let reader = Rc::new(stream.get_reader());
+        settle().await;
+        let first = reader.read();
+        SOURCE.set(Some(source.controller()));
+        source.controller().enqueue(1).unwrap();
+        READER.set(Some(reader.clone()));
+        drop(first);
+        settle().await;
+        reader
+    }
+
     #[test]
-    fn a_cancel_while_a_returned_chunk_is_measured_ends_the_read_behind_it() {
+    fn a_cancel_while_a_returned_chunk_is_measured_discards_it() {
         run(|| async {
-            let source = Push::default();
-            let stream = ReadableStream::builder(source.clone())
-                .strategy(CancelsFromSize)
-                .spawn(spawn);
-            let reader = Rc::new(stream.get_reader());
-            settle().await;
-            let first = reader.read();
-            let controller = source.controller();
-            controller.enqueue(1).unwrap();
-            controller.close().unwrap();
-            READER.set(Some(reader.clone()));
-            drop(first);
-            settle().await;
+            let reader = while_measuring(|reader| {
+                STARTED.set(Some(Box::pin(reader.read())));
+                drop(reader.cancel(None));
+            })
+            .await;
             let read = STARTED.take().expect("size() started one");
             assert_eq!(timeout(read).await, Ok(None));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn no_later_chunk_passes_one_that_is_being_measured() {
+        run(|| async {
+            let reader = while_measuring(|reader| {
+                let controller = SOURCE.take().expect("set with the reader");
+                controller.enqueue(2).unwrap();
+                STARTED.set(Some(Box::pin(reader.read())));
+                controller.close().unwrap();
+            })
+            .await;
+            let read = STARTED.take().expect("size() started one");
+            assert_eq!(timeout(read).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn a_close_while_a_chunk_is_measured_waits_for_it() {
+        run(|| async {
+            let reader = while_measuring(|reader| {
+                let controller = SOURCE.take().expect("set with the reader");
+                controller.close().unwrap();
+                STARTED.set(Some(Box::pin(reader.read())));
+            })
+            .await;
+            let read = STARTED.take().expect("size() started one");
+            assert_eq!(timeout(read).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    #[test]
+    fn a_close_waits_for_a_chunk_that_has_yet_to_be_measured() {
+        run(|| async {
+            let (source, _, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            let read = reader.read();
+            source.controller().enqueue(1).unwrap();
+            drop(read);
+            source.controller().close().unwrap();
+            let mut closed = Box::pin(reader.closed());
+            settle().await;
+            assert!(futures::poll!(&mut closed).is_pending());
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
+            assert_eq!(timeout(closed).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn the_task_measures_every_returned_chunk_in_turns() {
+        run(|| async {
+            const RETURNED: u32 = 300;
+            let source = Push::default();
+            let strategy = Counting::default();
+            let (stream, task) = ReadableStream::builder(source.clone())
+                .strategy(strategy.clone())
+                .prepare();
+            let mut task = Box::pin(task);
+            assert!(futures::poll!(&mut task).is_pending());
+            let reader = stream.get_reader();
+            let reads: Vec<_> = (0..RETURNED).map(|_| reader.read()).collect();
+            for chunk in 0..RETURNED {
+                source.controller().enqueue(chunk).unwrap();
+            }
+            drop(reads);
+            assert!(futures::poll!(&mut task).is_pending());
+            let one_turn = strategy.0.load(SeqCst);
+            assert!(one_turn < RETURNED as usize, "{one_turn} in one poll");
+            spawn(task);
+            settle().await;
+            assert_eq!(strategy.0.load(SeqCst), RETURNED as usize);
+        });
+    }
+
+    #[test]
+    fn a_chunk_that_goes_back_to_a_closed_stream_is_not_measured() {
+        run(|| async {
+            let (source, strategy, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            let read = reader.read();
+            source.controller().enqueue(1).unwrap();
+            source.controller().close().unwrap();
+            drop(read);
+            settle().await;
+            assert_eq!(strategy.0.load(SeqCst), 0);
+            assert_eq!(timeout(reader.read()).await, Ok(Some(1)));
         });
     }
 
@@ -557,6 +668,62 @@ mod sizes {
             drop(read);
             let error = timeout(reader.closed()).await.unwrap_err();
             assert_eq!(error.to_string(), PANICKED);
+            assert_eq!(timeout(reader.read()).await, Err(error));
+        });
+    }
+
+    /// Reaches its stream when it is dropped, as an error that holds a controller can.
+    #[derive(Debug)]
+    struct AsksOnDrop;
+
+    impl std::fmt::Display for AsksOnDrop {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("asks on drop")
+        }
+    }
+
+    impl std::error::Error for AsksOnDrop {}
+
+    impl Drop for AsksOnDrop {
+        fn drop(&mut self) {
+            SOURCE.with_borrow(|controller| {
+                if let Some(controller) = controller {
+                    controller.desired_size();
+                }
+            });
+        }
+    }
+
+    /// Each call here drops the error that it was given, or one that it replaces.
+    #[test]
+    fn an_error_that_the_stream_does_not_keep_drops_outside_its_lock() {
+        run(|| async {
+            let refusals: [fn(&Controller, &ReadableStream<u32>); 4] = [
+                |controller, _| {
+                    controller.close().unwrap();
+                    controller.error(StreamError::other(AsksOnDrop));
+                },
+                |controller, _| {
+                    controller.error("first".into());
+                    controller.error(StreamError::other(AsksOnDrop));
+                },
+                |controller, stream| {
+                    controller.close().unwrap();
+                    drop(stream.cancel(Some(StreamError::other(AsksOnDrop))));
+                },
+                |controller, stream| {
+                    controller.error("first".into());
+                    drop(stream.cancel(Some(StreamError::other(AsksOnDrop))));
+                },
+            ];
+            for refuse in refusals {
+                let source = Push::default();
+                let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+                settle().await;
+                SOURCE.set(Some(source.controller()));
+                refuse(&source.controller(), &stream);
+                drop(SOURCE.take());
+            }
         });
     }
 }

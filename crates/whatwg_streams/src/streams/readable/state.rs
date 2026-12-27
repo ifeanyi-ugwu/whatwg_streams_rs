@@ -91,6 +91,8 @@ struct Effects<T> {
     deliveries: Vec<(ReadCompletion<T>, ReadResult<T>)>,
     abandoned_reads: Vec<ReadCompletion<T>>,
     dropped: Vec<T>,
+    /// Errors that the stream did not keep. An error is user code, and so is its destructor.
+    errors: Vec<StreamError>,
     cancels: Vec<(oneshot::Sender<StreamResult<()>>, StreamResult<()>)>,
     wake_task: bool,
     wake_ready: bool,
@@ -104,6 +106,7 @@ impl<T> Default for Effects<T> {
             deliveries: Vec::new(),
             abandoned_reads: Vec::new(),
             dropped: Vec::new(),
+            errors: Vec::new(),
             cancels: Vec::new(),
             wake_task: false,
             wake_ready: false,
@@ -226,7 +229,9 @@ impl<T> Inner<T> {
 
     /// Spec ReadableStreamClose and ReadableStreamError.
     fn end(&mut self, end: StreamResult<()>, effects: &mut Effects<T>) {
-        self.pending_end = None;
+        if let Some(Err(replaced)) = self.pending_end.take() {
+            effects.errors.push(replaced);
+        }
         self.state = match end {
             Ok(()) => State::Closed,
             Err(error) => State::Errored(error),
@@ -248,6 +253,7 @@ impl<T> Inner<T> {
     /// closing counts as readable.
     fn error(&mut self, error: StreamError, effects: &mut Effects<T>) {
         if !matches!(self.state, State::Readable) {
+            effects.errors.push(error);
             return;
         }
         self.discard_queue(effects);
@@ -436,6 +442,10 @@ impl<T> SharedState<T> {
     /// Measures one chunk that a read gave back unmeasured. Returns whether there was one.
     pub(super) fn measure_returned(&self) -> bool {
         let taken = self.update(|inner, _| {
+            // Once the stream has ended no size matters, and reads take the chunk as it is.
+            if !matches!(inner.state, State::Readable) {
+                return None;
+            }
             let (place, chunk) = inner.unmeasured.pop_front()?;
             inner.measuring = Some(place);
             Some((place, chunk))
@@ -462,7 +472,10 @@ impl<T> SharedState<T> {
         let (completion, outcome) = oneshot::channel();
         let yields = self.update(|inner, effects| {
             if inner.task_gone {
-                return Err(StreamError::TaskDropped);
+                return Err(match &inner.state {
+                    State::Errored(error) => error.clone(),
+                    State::Readable | State::Closed => StreamError::TaskDropped,
+                });
             }
             // Reads that time out during a long pull would otherwise pile up until it ends. Checked
             // only when the list is about to grow, which keeps the cost per read low.
@@ -472,6 +485,7 @@ impl<T> SharedState<T> {
             inner.reads.push_back(completion);
             inner.serve(effects);
             if !inner.reads.is_empty() {
+                inner.ready_at_once = 0;
                 inner.needs_pull = true;
                 effects.wake_task = true;
                 return Ok(false);
@@ -508,6 +522,7 @@ impl<T> SharedState<T> {
     pub(super) fn request_end(&self, end: StreamResult<()>) -> StreamResult<()> {
         self.update(|inner, effects| {
             if inner.is_unusable() || inner.task_gone {
+                effects.errors.extend(end.err());
                 return Err(inner.refusal().unwrap_or(StreamError::Closed));
             }
             inner.end_once_drained(end, effects);
@@ -518,7 +533,9 @@ impl<T> SharedState<T> {
 
     pub(super) fn error(&self, error: StreamError) {
         self.update(|inner, effects| {
-            if !inner.task_gone {
+            if inner.task_gone {
+                effects.errors.push(error);
+            } else {
                 inner.error(error, effects);
                 effects.wake_task = true;
             }
@@ -529,6 +546,7 @@ impl<T> SharedState<T> {
     pub(super) fn request_cancel(&self, request: CancelRequest) -> StreamResult<()> {
         self.update(|inner, effects| {
             if inner.task_gone {
+                effects.errors.extend(request.reason);
                 return Err(StreamError::TaskDropped);
             }
             inner.cancel_requested = true;
@@ -537,18 +555,17 @@ impl<T> SharedState<T> {
             inner.discard_queue(effects);
             // Spec ReadableStreamCancel: a closed stream resolves and an errored one rejects with
             // its error, in both cases without running the source's cancel steps.
-            match &inner.state {
-                State::Closed => {
-                    effects.cancels.push((request.completion, Ok(())));
-                    // The chunk that a read waited behind is gone.
-                    inner.finish_reads(effects);
+            let ended = match &inner.state {
+                State::Readable => None,
+                State::Closed => Some(Ok(())),
+                State::Errored(error) => Some(Err(error.clone())),
+            };
+            match ended {
+                Some(result) => {
+                    effects.errors.extend(request.reason);
+                    effects.cancels.push((request.completion, result));
                 }
-                State::Errored(error) => {
-                    let error = error.clone();
-                    effects.cancels.push((request.completion, Err(error)));
-                    inner.finish_reads(effects);
-                }
-                State::Readable => {
+                None => {
                     inner.cancelling = true;
                     inner.cancel_request = Some(request);
                     inner.end(Ok(()), effects);
@@ -627,7 +644,6 @@ impl<T> SharedState<T> {
             }
             inner.task_gone = true;
             inner.discard_queue(effects);
-            inner.finish_reads(effects);
             inner.cancel_request.take()
         });
         drop(cancel);
