@@ -70,5 +70,23 @@
     "from": "MDN",
     "upstream": "https://mdn.github.io/dom-examples/streams/simple-writer/",
     "summary": "A message is written to a sink one byte at a time."
+  },
+  {
+    "id": "png-transform-stream",
+    "run": "png_transform_stream",
+    "source": "png_transform_stream.rs",
+    "title": "PNG transform stream",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/png-transform-stream/",
+    "summary": "A download is teed, and one side becomes a stream of PNG chunks. Both streams are logged."
+  },
+  {
+    "id": "grayscale-png",
+    "run": "grayscale_png",
+    "source": "grayscale_png.rs",
+    "title": "Grayscale PNG",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/grayscale-png/",
+    "summary": "A PNG is turned to gray as it downloads, a row of pixels at a time."
   }
 ]

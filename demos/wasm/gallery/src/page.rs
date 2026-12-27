@@ -2,6 +2,7 @@
 
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
+use web_sys::HtmlImageElement;
 
 pub fn document() -> Result<web_sys::Document, JsValue> {
     web_sys::window()
@@ -71,4 +72,45 @@ pub fn sleep(milliseconds: i32) -> Result<js_sys::Promise, JsValue> {
     });
     failure?;
     Ok(woken)
+}
+
+/// A new `<img>`, not yet on the page.
+pub fn image(
+    source: &str,
+    alt: &str,
+    width: u32,
+    height: u32,
+) -> Result<HtmlImageElement, JsValue> {
+    let image: HtmlImageElement = document()?.create_element("img")?.dyn_into()?;
+    if !source.is_empty() {
+        image.set_src(source);
+    }
+    image.set_alt(alt);
+    image.set_width(width);
+    image.set_height(height);
+    Ok(image)
+}
+
+/// Shows the picture in `blob` in `image`, appended to `parent`. Fails for bytes that are not a
+/// picture.
+pub async fn show_picture(
+    parent: &web_sys::Element,
+    image: HtmlImageElement,
+    blob: &web_sys::Blob,
+) -> Result<(), JsValue> {
+    let url = web_sys::Url::create_object_url_with_blob(blob)?;
+    // The picture keeps its pixels once it has loaded, so the URL can be given back.
+    let loaded = js_sys::Promise::new(&mut |resolve, reject| {
+        image.set_onload(Some(&resolve));
+        image.set_onerror(Some(&reject));
+    });
+    image.set_src(&url);
+    parent.append_child(&image)?;
+    let shown = JsFuture::from(loaded).await;
+    web_sys::Url::revoke_object_url(&url)?;
+    if shown.is_err() {
+        image.remove();
+        return Err(js_sys::Error::new("the copy is not a picture").into());
+    }
+    Ok(())
 }

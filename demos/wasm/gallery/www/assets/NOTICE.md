@@ -23,3 +23,6 @@ From [mdn/dom-examples](https://github.com/mdn/dom-examples) at commit `482bdd4`
 | `src/strings_transform_stream.rs` | ported from `streams/strings-transform-stream/` |
 | `assets/tortoise.png` | `streams/simple-pump/tortoise.png`, unmodified |
 | `src/simple_pump.rs`, `src/simple_random_stream.rs`, `src/simple_tee_example.rs`, `src/simple_writer.rs` | ported from the `streams/` directories of the same names |
+| `assets/png-logo.png` | `streams/png-transform-stream/png-logo.png`, unmodified |
+| `src/png.rs` and `src/png_transform_stream.rs` | follow `streams/png-transform-stream/` |
+| `src/grayscale_png.rs` | follows `streams/grayscale-png/`, which shares `assets/tortoise.png` |

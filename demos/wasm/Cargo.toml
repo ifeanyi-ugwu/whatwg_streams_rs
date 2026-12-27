@@ -5,8 +5,6 @@ members = [
     "gallery",
     "streaming-fetch-progress",
     "service-worker-stream",
-    "grayscale-png",
-    "png-chunks",
 ]
 
 # A panic stops a wasm program where it is, and its pending reads never finish. Crates opt in with

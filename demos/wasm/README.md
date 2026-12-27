@@ -99,13 +99,13 @@ In the gallery:
 | `simple-random-stream` | MDN | A push source that queues until stopped |
 | `simple-tee-example` | MDN | `tee()`, with both branches read at once |
 | `simple-writer` | MDN | A writer that waits on `ready()` before each byte |
+| `png-transform-stream` | MDN | `tee()`, and a transform from bytes to PNG chunks |
+| `grayscale-png` | MDN | A transform from a colour PNG to a gray one, a row at a time |
 
 Outside it:
 
 | Demo | Shows |
 |------|-------|
-| `grayscale-png` | Decode a PNG in Rust, grayscale it through a `TransformStream` |
-| `png-chunks` | Stream a PNG over fetch and parse its chunk structure through a `TransformStream` |
 | `streaming-fetch-progress` | Wrap a fetch body reader as a `ReadableSource` and count bytes |
 | `service-worker-stream` | A service worker streams a response; a Rust sink writes it to the DOM |
 
