@@ -1,4 +1,4 @@
-//! What demos ask of the page: the document, its data files and its frames.
+//! What demos ask of the page: the document, its data files, its frames and its timers.
 
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
@@ -47,4 +47,28 @@ pub fn now() -> Result<f64, JsValue> {
         .and_then(|window| window.performance())
         .map(|performance| performance.now())
         .ok_or_else(|| js_sys::Error::new("there is no clock").into())
+}
+
+/// Appends a new element holding `text` to `parent`.
+pub fn append(
+    parent: &web_sys::Element,
+    tag: &str,
+    text: &str,
+) -> Result<web_sys::Element, JsValue> {
+    let element = document()?.create_element(tag)?;
+    element.set_text_content(Some(text));
+    parent.append_child(&element)?;
+    Ok(element)
+}
+
+/// Resolves, with nothing, after `milliseconds`.
+pub fn sleep(milliseconds: i32) -> Result<js_sys::Promise, JsValue> {
+    let window = web_sys::window().ok_or_else(|| js_sys::Error::new("there is no window"))?;
+    let mut failure = Ok(0);
+    let woken = js_sys::Promise::new(&mut |resolve, _| {
+        failure =
+            window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, milliseconds);
+    });
+    failure?;
+    Ok(woken)
 }

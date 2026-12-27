@@ -16,7 +16,7 @@ const root = join(served, base);
 const types = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
   '.wasm': 'application/wasm', '.json': 'application/json', '.rs': 'text/plain; charset=utf-8',
-  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8', '.png': 'image/png', '.md': 'text/plain; charset=utf-8',
 };
 
 // A check replaces how one path is served, to fail or slow it on purpose.
@@ -147,7 +147,124 @@ const holdFrames = () => {
     window.frames_.free ? real(callback) : window.frames_.held.push(callback);
 };
 
+/** The pixels of a picture, as a data URL drawn from it. */
+const pixels = image => {
+  const canvas = document.createElement('canvas');
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  canvas.getContext('2d').drawImage(image, 0, 0);
+  return [image.naturalWidth, image.naturalHeight, canvas.toDataURL()];
+};
+
+/** Starts a random strings demo and waits until `count` strings have been made. */
+async function generate(page, open, count) {
+  await open();
+  await page.click('#start');
+  await page.locator('#output ul').first().locator('li').nth(count - 1).waitFor();
+}
+
+const texts = list => list.locator('li').allTextContents();
+
+/** The lines a reader of `chunks` lists. */
+const readLines = chunks => chunks.map((chunk, index) =>
+  `Read ${8 * (index + 1)} characters so far. Current chunk = ${chunk}`);
+
+async function cancelledRandom(page, open, afterwards) {
+  await generate(page, open, 1);
+  await page.click('#cancel');
+  await status(page, 'cancelled');
+  const lists = () => page.locator('#output li').count();
+  const shown = await lists();
+  await wait(1500);
+  assert.equal(await lists(), shown, `no string is made after ${afterwards}`);
+}
+
 const checks = {
+  async 'simple-pump'(page, open) {
+    const data = '/assets/tortoise.png';
+    const copy = page.locator('#output img[alt="Tortoise copy"]');
+    await open();
+    await page.click('#start');
+    await status(page, 'done');
+    const original = await page.locator('#output img').first().evaluate(pixels);
+    assert.ok(original[0] > 0, 'the original loaded');
+    assert.deepEqual(await copy.evaluate(pixels), original);
+
+    // Only the `fetch` that is pumped, not the request for the original picture.
+    const onFetch = override => overrides.set(data, (response, body, type) =>
+      response.req.headers['sec-fetch-dest'] === 'empty'
+        ? override(response, body, type)
+        : response.writeHead(200, type).end(body));
+    const fails = async (override, message) => {
+      onFetch(override);
+      await open();
+      await page.click('#start');
+      assert.match(await status(page, 'failed'), message);
+      assert.equal(await copy.count(), 0);
+    };
+    await fails(response => response.writeHead(404).end('not here'), /HTTP 404/);
+    await fails((response, body, type) => {
+      response.writeHead(200, { ...type, 'content-length': body.length });
+      response.write(body.subarray(0, 5000));
+      setTimeout(() => response.destroy(), 200);
+    }, /^Failed: /);
+    await fails((response, body, type) =>
+      response.writeHead(200, type).end(body.subarray(0, 20)), /not a picture/);
+
+    const server = {};
+    onFetch(inPieces(500, 100, server));
+    await open();
+    await page.click('#start');
+    await wait(500);
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    assert.equal(server.closedEarly, 1, 'the download is closed');
+    assert.equal(await copy.count(), 0);
+  },
+
+  async 'simple-random-stream'(page, open) {
+    const input = page.locator('#output ul').nth(0);
+    const read = page.locator('#output ul').nth(1);
+    await generate(page, open, 2);
+    assert.equal(await read.locator('li').count(), 0, 'nothing is read before Stop');
+    await page.getByRole('button', { name: 'Stop string generation' }).click();
+    await status(page, 'done');
+    const made = await texts(input);
+    assert.ok(made.every(string => string.length === 8), `${made}`);
+    assert.ok(new Set(made).size > 1, 'the strings differ');
+    assert.deepEqual(await texts(read), readLines(made));
+    assert.equal(await page.locator('#output > p').textContent(), made.join(''));
+    await wait(1500);
+    assert.deepEqual(await texts(input), made, 'no string is made after Stop');
+    await page.click('#reset');
+    await status(page, 'ready');
+
+    await cancelledRandom(page, open, 'Cancel');
+    assert.equal(await read.locator('li').count(), 0);
+  },
+
+  async 'simple-tee-example'(page, open) {
+    const list = index => page.locator('#output ul').nth(index);
+    await generate(page, open, 2);
+    await page.getByRole('button', { name: 'Stop string generation' }).click();
+    await status(page, 'done');
+    const made = await texts(list(0));
+    assert.deepEqual(await texts(list(1)), readLines(made));
+    assert.deepEqual(await texts(list(2)), readLines(made));
+
+    await cancelledRandom(page, open, 'Cancel');
+  },
+
+  async 'simple-writer'(page, open) {
+    await open();
+    await page.click('#start');
+    await status(page, 'done');
+    assert.deepEqual(await texts(page.locator('#output ul')), [
+      ...[...'Hello, world.'].map(letter => `Chunk decoded: ${letter}`),
+      '[MESSAGE RECEIVED] Hello, world.',
+    ]);
+  },
+
   async 'streaming-element'(page, open) {
     await open();
     await page.click('#start');

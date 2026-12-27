@@ -13,4 +13,7 @@ td:nth-child(2) { white-space: nowrap; }
 /* It stutters when the main thread is busy. */
 .jank-meter { text-align: center; animation: spacing 1s linear infinite alternate; }
 @keyframes spacing { from { letter-spacing: 0; } to { letter-spacing: 2em; } }
+.columns { display: flex; flex-wrap: wrap; gap: 2rem; }
+.columns > div { flex: 1; min-width: 16rem; }
+#output > button { margin-top: 1rem; }
 pre { overflow: auto; background: #f6f6f6; padding: 1rem; }

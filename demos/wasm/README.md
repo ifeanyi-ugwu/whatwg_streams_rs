@@ -99,6 +99,10 @@ In the gallery:
 | `streaming-element` | WHATWG | HTML piped into a sink that feeds the browser's parser |
 | `streaming-element-backpressure` | WHATWG | The same sink, waiting for screen frames |
 | `strings-transform-stream` | MDN | A text file split into lines by a transform, read with a reader |
+| `simple-pump` | MDN | A custom source that pumps one stream into another |
+| `simple-random-stream` | MDN | A push source that queues until stopped |
+| `simple-tee-example` | MDN | `tee()`, with both branches read at once |
+| `simple-writer` | MDN | A writer that waits on `ready()` before each byte |
 
 Outside it:
 

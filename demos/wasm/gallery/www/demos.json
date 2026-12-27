@@ -34,5 +34,41 @@
     "from": "MDN",
     "upstream": "https://mdn.github.io/dom-examples/streams/strings-transform-stream/",
     "summary": "A text file becomes one paragraph per line."
+  },
+  {
+    "id": "simple-pump",
+    "run": "simple_pump",
+    "source": "simple_pump.rs",
+    "title": "Simple pump",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/simple-pump/",
+    "summary": "An image is copied through a custom stream."
+  },
+  {
+    "id": "simple-random-stream",
+    "run": "simple_random_stream",
+    "source": "simple_random_stream.rs",
+    "title": "Simple random stream",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/simple-random-stream/",
+    "summary": "A source pushes a string a second until stopped, then the queue is read."
+  },
+  {
+    "id": "simple-tee-example",
+    "run": "simple_tee_example",
+    "source": "simple_tee_example.rs",
+    "title": "Simple tee",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/simple-tee-example/",
+    "summary": "One stream becomes two, read at the same time."
+  },
+  {
+    "id": "simple-writer",
+    "run": "simple_writer",
+    "source": "simple_writer.rs",
+    "title": "Simple writer",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/simple-writer/",
+    "summary": "A message is written to a sink one byte at a time."
   }
 ]
