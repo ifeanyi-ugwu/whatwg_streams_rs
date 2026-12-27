@@ -1,7 +1,7 @@
 use super::super::error::StreamError;
 use super::super::platform::{self, MaybeSend};
 use super::super::shared::StreamResult;
-use super::{PendingFlush, StreamCommand, StreamState, WritableStream};
+use super::{PendingFlush, Shared, StreamCommand, StreamState, WritableStream};
 use crate::common::FromByteSlice;
 use futures::channel::oneshot;
 use futures::{AsyncWrite, FutureExt};
@@ -41,7 +41,7 @@ impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
                     PendingFlush { result, accepted }
                 }
             };
-            match poll_completion(&mut flush.result, cx) {
+            match poll_completion(&self.handle.shared, &mut flush.result, cx) {
                 Poll::Pending => {
                     *self.project().flush_receiver = Some(flush);
                     return Poll::Pending;
@@ -65,7 +65,7 @@ impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
             Some(result) => result,
             None => self.handle.request_close()?,
         };
-        let closed = poll_completion(&mut result, cx);
+        let closed = poll_completion(&self.handle.shared, &mut result, cx);
         if closed.is_pending() {
             *self.project().close_receiver = Some(result);
         }
@@ -73,13 +73,14 @@ impl<T: MaybeSend + 'static> futures::Sink<T> for WritableStream<T> {
     }
 }
 
-fn poll_completion(
+fn poll_completion<T>(
+    shared: &Shared<T>,
     completion: &mut oneshot::Receiver<StreamResult<()>>,
     cx: &mut Context<'_>,
 ) -> Poll<StreamResult<()>> {
     completion
         .poll_unpin(cx)
-        .map(|result| result.unwrap_or(Err(StreamError::TaskDropped)))
+        .map(|result| result.unwrap_or_else(|_| Err(shared.error_without_task())))
 }
 
 fn io_error(error: StreamError) -> IoError {

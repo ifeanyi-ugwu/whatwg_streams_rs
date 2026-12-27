@@ -475,6 +475,11 @@ impl Shared {
         self.backpressure.wake_all();
     }
 
+    /// What the writable side has failed with, or is about to.
+    fn failure(&self) -> Option<StreamError> {
+        self.writable_controller.failure()
+    }
+
     /// The writable side's error, if it was raised from the transform's side.
     fn raised_error(&self) -> Option<StreamError> {
         self.writable_error.lock().unwrap().clone()
@@ -754,21 +759,27 @@ impl<I: MaybeSend + 'static> TransformWritableSink<I> {
         }
     }
 
-    /// Hands a command to the transform task and waits for its answer.
+    /// Hands a command to the transform task and waits for its answer. If that task has died, `died`
+    /// gives the error that had failed the stream.
     async fn request(
         &self,
+        died: impl Fn(&Shared) -> Option<StreamError>,
         command: impl FnOnce(oneshot::Sender<StreamResult<()>>) -> TransformCommand<I>,
     ) -> StreamResult<()> {
+        let no_answer = || {
+            let error = self.shared.get().and_then(|shared| died(shared));
+            error.unwrap_or(StreamError::TaskDropped)
+        };
         let (completion, mut answer) = oneshot::channel();
         self.transform_tx
             .unbounded_send(command(completion))
-            .map_err(|_| StreamError::TaskDropped)?;
+            .map_err(|_| no_answer())?;
         poll_fn(|cx| {
             self.check_writable_gone();
             answer.poll_unpin(cx)
         })
         .await
-        .unwrap_or(Err(StreamError::TaskDropped))
+        .unwrap_or_else(|_| Err(no_answer()))
     }
 }
 
@@ -805,7 +816,7 @@ impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
         let shared = self.shared.get();
         let requested =
             shared.is_some_and(|shared| Backpressure::is_released(shared.backpressure.round()));
-        self.request(|completion| TransformCommand::Write {
+        self.request(Shared::failure, |completion| TransformCommand::Write {
             chunk,
             requested,
             completion,
@@ -814,13 +825,18 @@ impl<I: MaybeSend + 'static> WritableSink<I> for TransformWritableSink<I> {
     }
 
     async fn close(self) -> StreamResult<()> {
-        self.request(|completion| TransformCommand::Close { completion })
-            .await
+        self.request(Shared::failure, |completion| TransformCommand::Close {
+            completion,
+        })
+        .await
     }
 
     async fn abort(&mut self, reason: Option<StreamError>) -> StreamResult<()> {
-        self.request(|completion| TransformCommand::Abort { reason, completion })
-            .await
+        self.request(
+            |_| None,
+            |completion| TransformCommand::Abort { reason, completion },
+        )
+        .await
     }
 }
 

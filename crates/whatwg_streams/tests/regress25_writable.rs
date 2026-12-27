@@ -2,9 +2,10 @@
 
 mod support;
 
-use futures::FutureExt;
+use futures::{AsyncWriteExt, FutureExt};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -404,7 +405,243 @@ mod erroring {
             task.abort();
 
             assert_eq!(outcome(timeout(closed).await), failed("boom"));
-            assert_eq!(timeout(running).await, Err(StreamError::TaskDropped));
+            assert_eq!(outcome(timeout(running).await), failed("boom"));
+        });
+    }
+
+    /// The task dies with a write running and others behind it, and returns what the write, the
+    /// queued write, the flush and the close got. `took_in` lets the task see what `before` did.
+    async fn die_with_calls_waiting(before: fn(&Probe), took_in: bool) -> Vec<Outcome> {
+        let probe = Probe::holding(&["write"]);
+        let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+        let task = spawn(task);
+        let writer = stream.get_writer();
+        settle().await;
+        let running = begin(writer.write(1));
+        let queued = begin(writer.write(2));
+        let flushed = begin(writer.flush());
+        let closed = begin(writer.close());
+        settle().await;
+        before(&probe);
+        if took_in {
+            settle().await;
+        }
+
+        task.abort();
+
+        let mut outcomes = Vec::new();
+        for call in [running, queued, flushed, closed] {
+            outcomes.push(outcome(timeout(call).await));
+        }
+        outcomes
+    }
+
+    #[test]
+    fn every_waiting_call_gets_the_error_that_came_before_the_task_died() {
+        run(|| async {
+            for took_in in [false, true] {
+                let outcomes = die_with_calls_waiting(|probe| probe.error("boom"), took_in).await;
+                assert_eq!(outcomes, vec![failed("boom"); 4], "taken in: {took_in}");
+            }
+        });
+    }
+
+    #[test]
+    fn every_waiting_call_gets_task_dropped_when_nothing_had_failed_the_stream() {
+        run(|| async {
+            let outcomes = die_with_calls_waiting(|_| {}, true).await;
+            assert_eq!(outcomes, vec![outcome(Err(StreamError::TaskDropped)); 4]);
+        });
+    }
+
+    struct PanicsInClose;
+
+    impl WritableSink<u32> for PanicsInClose {
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn start(
+            &mut self,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn close(self) -> StreamResult<()> {
+            panic!("the sink panics")
+        }
+    }
+
+    struct FailsThenPanicsInClose(Option<WritableStreamDefaultController>);
+
+    impl WritableSink<u32> for FailsThenPanicsInClose {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            self.0 = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn close(self) -> StreamResult<()> {
+            self.0.expect("set in start").error("boom".into());
+            panic!("the sink panics")
+        }
+    }
+
+    #[test]
+    fn a_running_close_gets_the_error_the_sink_raised_before_it_panicked() {
+        run(|| async {
+            let plain = WritableStream::builder(PanicsInClose).spawn(spawn);
+            let closed = timeout(plain.get_writer().close()).await;
+            assert_eq!(closed, Err(StreamError::TaskDropped));
+
+            let failed_first = WritableStream::builder(FailsThenPanicsInClose(None)).spawn(spawn);
+            let closed = timeout(failed_first.get_writer().close()).await;
+            assert_eq!(outcome(closed), failed("boom"));
+        });
+    }
+
+    #[test]
+    fn an_abort_after_a_failure_gets_that_error_when_the_task_dies() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+            let task = spawn(task);
+            let writer = stream.get_writer();
+            settle().await;
+            let running = begin(writer.write(1));
+            settle().await;
+            probe.error("boom");
+            settle().await;
+            let aborted = begin(writer.abort(Some("enough".into())));
+            settle().await;
+
+            task.abort();
+
+            assert_eq!(outcome(timeout(aborted).await), failed("boom"));
+            assert_eq!(outcome(timeout(running).await), failed("boom"));
+        });
+    }
+
+    #[test]
+    fn calls_made_after_the_task_died_get_the_error_that_failed_the_stream() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+            let task = spawn(task);
+            let writer = stream.get_writer();
+            settle().await;
+            probe.error("boom");
+            task.abort();
+            settle().await;
+
+            assert_eq!(outcome(timeout(writer.write(1)).await), failed("boom"));
+            assert_eq!(outcome(timeout(writer.flush()).await), failed("boom"));
+            assert_eq!(outcome(timeout(writer.close()).await), failed("boom"));
+            assert_eq!(outcome(timeout(writer.abort(None)).await), failed("boom"));
+        });
+    }
+
+    #[test]
+    fn an_abort_the_task_never_took_in_gets_the_earlier_error() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+            let task = spawn(task);
+            let writer = stream.get_writer();
+            settle().await;
+            probe.error("boom");
+            let aborted = begin(writer.abort(Some("enough".into())));
+
+            task.abort();
+
+            assert_eq!(outcome(timeout(aborted).await), failed("boom"));
+        });
+    }
+
+    /// Never returns from `write()`, and hands out its controller.
+    struct StuckWrite(Arc<Mutex<Option<WritableStreamDefaultController>>>);
+
+    impl WritableSink<Vec<u8>> for StuckWrite {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn an_async_write_wait_gets_the_error_and_its_kind_when_the_task_dies() {
+        run(|| async {
+            for close in [false, true] {
+                let controller = Arc::default();
+                let sink = StuckWrite(Arc::clone(&controller));
+                let (mut stream, task) = WritableStream::builder(sink).prepare();
+                let task = spawn(task);
+                settle().await;
+                timeout(stream.write_all(b"chunk")).await.unwrap();
+                let mut waiting = if close {
+                    AsyncWriteExt::close(&mut stream).left_future()
+                } else {
+                    AsyncWriteExt::flush(&mut stream).right_future()
+                };
+                assert!((&mut waiting).now_or_never().is_none(), "close: {close}");
+
+                let controller = controller.lock().unwrap().take().expect("set in start");
+                controller.error(io::Error::new(io::ErrorKind::NotFound, "gone").into());
+                task.abort();
+
+                let error = timeout(waiting).await.expect_err("the stream has failed");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound, "close: {close}");
+                assert_eq!(error.to_string(), "gone", "close: {close}");
+            }
+        });
+    }
+
+    /// The sink never reports on the abort, so its caller is not handed its own reason back.
+    #[test]
+    fn an_abort_that_failed_the_stream_gets_task_dropped_when_the_task_dies() {
+        run(|| async {
+            let probe = Probe::holding(&["write"]);
+            let (stream, task) = WritableStream::builder(HeldSink(probe.clone())).prepare();
+            let task = spawn(task);
+            let writer = stream.get_writer();
+            settle().await;
+            let running = begin(writer.write(1));
+            settle().await;
+            let aborted = begin(writer.abort(Some("enough".into())));
+            let joined = begin(writer.abort(None));
+            settle().await;
+
+            task.abort();
+
+            assert_eq!(timeout(aborted).await, Err(StreamError::TaskDropped));
+            assert_eq!(outcome(timeout(joined).await), failed("enough"));
+            assert_eq!(outcome(timeout(running).await), failed("enough"));
         });
     }
 }

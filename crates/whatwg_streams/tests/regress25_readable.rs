@@ -222,6 +222,35 @@ mod iteration {
         });
     }
 
+    struct ErrorsThenPanics;
+
+    impl ReadableByteSource for ErrorsThenPanics {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            controller.error("source broke".into());
+            panic!("the source panics")
+        }
+    }
+
+    #[test]
+    fn a_cancel_after_the_task_died_gets_the_error_of_a_byte_stream() {
+        run(|| async {
+            let stream = ReadableStream::builder_bytes(ErrorsThenPanics).spawn(spawn);
+            let reader = stream.get_reader();
+            let read = timeout(reader.read()).await.map_err(|e| e.to_string());
+            assert_eq!(read, Err("source broke".into()));
+            settle().await;
+
+            let cancelled = timeout(reader.cancel(None)).await;
+            assert_eq!(
+                cancelled.map_err(|e| e.to_string()),
+                Err("source broke".into())
+            );
+        });
+    }
+
     /// The end belongs to the iteration, and the stream stays errored for everyone else.
     #[test]
     fn a_reader_still_gets_the_error_after_iteration_ended() {
@@ -505,6 +534,41 @@ mod sizes {
             assert_eq!(timeout(read).await, Ok(None));
             assert_eq!(timeout(reader.read()).await, Ok(None));
         });
+    }
+
+    #[test]
+    fn a_read_that_follows_an_end_inside_size_gets_that_end() {
+        run(|| async {
+            let ends: [(End, Result<Option<u32>, String>); 2] = [
+                (|reader| drop(reader.cancel(None)), Ok(None)),
+                (
+                    |_| {
+                        SOURCE
+                            .take()
+                            .expect("set with the reader")
+                            .error("boom".into())
+                    },
+                    Err("boom".into()),
+                ),
+            ];
+            END.set(None);
+            for (end, expected) in ends {
+                END.set(Some(end));
+                let _reader = while_measuring(|reader| {
+                    END.take().expect("set before")(reader);
+                    STARTED.set(Some(Box::pin(reader.read())));
+                })
+                .await;
+                let read = STARTED.take().expect("size() started one");
+                assert_eq!(timeout(read).await.map_err(|e| e.to_string()), expected);
+            }
+        });
+    }
+
+    type End = fn(&Reader);
+
+    thread_local! {
+        static END: RefCell<Option<End>> = const { RefCell::new(None) };
     }
 
     #[test]

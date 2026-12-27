@@ -61,18 +61,23 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
     ) -> impl Future<Output = StreamResult<()>> + use<T, K> {
         let (completion, result) = oneshot::channel();
         let request = CancelRequest { reason, completion };
+        // Of a byte stream that had failed before, whose task may be gone.
+        let mut failed_with = None;
         let requested = match self.default_controller() {
             Some(controller) => controller.shared.request_cancel(request),
             None => {
                 let ended = self.byte_stream().cancel();
+                failed_with = ended.clone().and_then(Result::err);
                 self.command_tx
                     .unbounded_send(CancelBytes { ended, request })
-                    .map_err(|_| StreamError::TaskDropped)
+                    .map_err(|_| failed_with.clone().unwrap_or(StreamError::TaskDropped))
             }
         };
         async move {
             requested?;
-            result.await.unwrap_or(Err(StreamError::TaskDropped))
+            result
+                .await
+                .unwrap_or_else(|_| Err(failed_with.unwrap_or(StreamError::TaskDropped)))
         }
     }
 
