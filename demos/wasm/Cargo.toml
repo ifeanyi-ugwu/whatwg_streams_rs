@@ -2,13 +2,12 @@
 resolver = "2"
 members = [
     "interop",
-    "append-child",
+    "gallery",
     "streaming-element",
     "streaming-element-backpressure",
     "streaming-fetch-progress",
     "service-worker-stream",
     "grayscale-png",
-    "invert-canvas",
     "png-chunks",
 ]
 
@@ -27,3 +26,5 @@ whatwg_streams = { path = "../../crates/whatwg_streams", default-features = fals
 # so native release builds keep the default opt-level = 3.
 [profile.release]
 opt-level = "z"
+lto = true
+codegen-units = 1

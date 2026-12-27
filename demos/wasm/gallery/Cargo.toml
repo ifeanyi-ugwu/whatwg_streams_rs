@@ -1,0 +1,39 @@
+[package]
+name = "gallery"
+version = "0.0.0"
+edition = "2024"
+description = "The wasm demos of whatwg_streams, one module each"
+license = "MIT AND BSD-3-Clause"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortSignal",
+    "CustomEvent",
+    "CustomEventInit",
+    "Document",
+    "Element",
+    "EventTarget",
+    "HtmlElement",
+    "Node",
+    "ReadableStream",
+    "RequestInit",
+    "Response",
+    "TextDecodeOptions",
+    "TextDecoder",
+    "Window",
+    "console",
+] }
+whatwg_streams = { workspace = true, features = ["local"] }
+whatwg_streams_web = { path = "../interop" }

@@ -1,0 +1,11 @@
+[
+  {
+    "id": "append-child",
+    "run": "append_child",
+    "source": "append_child.rs",
+    "title": "Append child",
+    "from": "WHATWG",
+    "upstream": "https://streams.spec.whatwg.org/demos/append-child.html",
+    "summary": "JSON lines become table rows, appended by a custom sink."
+  }
+]

@@ -1,2 +1,5 @@
 /target
+# Built by build.sh
+/gallery/www/pkg
+/gallery/www/src
 .DS_Store

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>whatwg_streams demos</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <h1>whatwg_streams demos</h1>
+    <p>
+      The official Streams demos, rebuilt in Rust and compiled to WebAssembly. Each page does what
+      its original does, with the data carried by the streams of the
+      <a href="https://github.com/ifeanyi-ugwu/whatwg_streams_rs">whatwg_streams</a> crate.
+    </p>
+    <ul id="demos"></ul>
+    <p><a href="../../index.html">Demos not rebuilt yet</a></p>
+    <p><a href="assets/NOTICE.md">Material from the originals, and its licences</a></p>
+    <script type="module">
+      const list = document.getElementById('demos');
+      const item = (...children) => {
+        const node = document.createElement('li');
+        node.append(...children);
+        list.append(node);
+      };
+      try {
+        const response = await fetch('demos.json');
+        if (!response.ok) throw new Error(`demos.json: HTTP ${response.status}`);
+        for (const demo of await response.json()) {
+          const link = document.createElement('a');
+          link.href = `${demo.id}/`;
+          link.textContent = demo.title;
+          item(link, ` (${demo.from}): ${demo.summary}`);
+        }
+      } catch (error) {
+        item(`Failed to load the list: ${error.message}`);
+      }
+    </script>
+  </body>
+</html>

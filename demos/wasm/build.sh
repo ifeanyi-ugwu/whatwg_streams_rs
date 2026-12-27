@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build every demo crate to its own pkg/ with wasm-pack.
+# Build the gallery and the demos outside it with wasm-pack.
 set -euo pipefail
 
 # VS Code's Run button (and other non-login shells) don't source the shell
@@ -11,7 +11,14 @@ command -v wasm-pack >/dev/null || {
 }
 
 cd "$(dirname "$0")"
-for demo in invert-canvas grayscale-png png-chunks append-child streaming-element \
+echo "==> gallery"
+wasm-pack build gallery --target web --out-dir www/pkg --no-typescript
+# Each demo page shows the source of its module.
+rm -rf gallery/www/src
+cp -R gallery/src gallery/www/src
+
+# Demos not yet part of the gallery, one crate each.
+for demo in grayscale-png png-chunks streaming-element \
             streaming-element-backpressure streaming-fetch-progress service-worker-stream; do
   echo "==> $demo"
   (cd "$demo" && wasm-pack build --target web)

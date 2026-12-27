@@ -1,0 +1,13 @@
+body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+nav { display: flex; gap: 1rem; }
+.controls { display: flex; gap: 0.5rem; }
+button { font: inherit; padding: 0.25rem 1rem; }
+#status { font-weight: 600; }
+#status[data-state="done"] { color: #176b2c; }
+#status[data-state="failed"], #status[data-state="crashed"] { color: #b3261e; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0.15rem 0.4rem; vertical-align: top; }
+tr:nth-child(even) { background: #f6f6f6; }
+td:first-child { font-family: ui-monospace, Consolas, monospace; }
+td:nth-child(2) { white-space: nowrap; }
+pre { overflow: auto; background: #f6f6f6; padding: 1rem; }
