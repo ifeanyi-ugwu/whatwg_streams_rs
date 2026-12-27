@@ -2,6 +2,7 @@
 // Set CHROME_PATH to use a browser other than the installed Google Chrome.
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
@@ -528,6 +529,31 @@ const checks = {
     await workers.send('ServiceWorker.stopAllWorkers');
     overrides.set(WASM, response => response.writeHead(503).end());
     await again();
+
+    // A kept copy that the browser has thrown away is fetched again, and again after that fails.
+    await page.evaluate(async () =>
+      Promise.all((await caches.keys()).map(name => caches.delete(name))));
+    await workers.send('ServiceWorker.stopAllWorkers');
+    await page.click('#reset');
+    await status(page, 'ready');
+    await page.click('#start');
+    assert.match(await status(page, 'failed'), /did not load|ended early/);
+    overrides.clear();
+    await again();
+
+    // The stamp that tells the browser of a rebuild.
+    const built = createHash('sha256')
+      .update(await readFile(join(root, '/pkg/gallery.js')))
+      .update(await readFile(join(root, '/pkg/gallery_bg.wasm')))
+      .digest('hex');
+    assert.equal(await readFile(join(root, '/pkg/build.js'), 'utf8'),
+      `export const BUILD = '${built.slice(0, 16)}';\n`);
+
+    // Nothing is kept now, until a worker is installed again.
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).unregister());
+    await open();
+    await page.click('#start');
+    await status(page, 'done');
 
     // A rebuild: the page's next run waits for the new worker, which drops the old one's wasm.
     overrides.clear();
