@@ -21,3 +21,5 @@ From [mdn/dom-examples](https://github.com/mdn/dom-examples) at commit `482bdd4`
 |---|---|
 | `assets/goethe-faust-1.txt` | `streams/strings-transform-stream/goethe-faust-1.txt`, unmodified |
 | `src/strings_transform_stream.rs` | ported from `streams/strings-transform-stream/` |
+| `assets/tortoise.png` | `streams/simple-pump/tortoise.png`, unmodified |
+| `src/simple_pump.rs`, `src/simple_random_stream.rs`, `src/simple_tee_example.rs`, `src/simple_writer.rs` | ported from the `streams/` directories of the same names |

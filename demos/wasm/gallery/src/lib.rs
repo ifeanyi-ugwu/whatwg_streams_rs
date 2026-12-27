@@ -3,6 +3,10 @@
 
 mod append_child;
 mod page;
+mod simple_pump;
+mod simple_random_stream;
+mod simple_tee_example;
+mod simple_writer;
 mod streaming_element;
 mod streaming_element_backpressure;
 mod strings_transform_stream;
