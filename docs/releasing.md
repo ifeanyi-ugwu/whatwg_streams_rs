@@ -35,8 +35,8 @@ Publishing is run by hand from `main`, not by CI, so that pushing a tag cannot p
 publishing, so a tag always means that the version is on crates.io.
 
 ```sh
-OLD=0.1.0-alpha.12   # the latest release
-V=0.1.0-alpha.13     # the one being made
+OLD=0.1.0-alpha.N    # the latest release
+V=0.1.0-alpha.M      # the one being made, M = N + 1
 ```
 
 1. Update `main`, check that its CI passed, and create a branch.
