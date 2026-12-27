@@ -1,6 +1,6 @@
 use super::super::platform::{MaybeSend, PlatformBoxFutureStatic, SharedPtr};
 use super::super::shared::{REQUESTS_PER_POLL, StreamResult};
-use super::state::SharedState;
+use super::state::{SharedState, TaskView};
 use super::{CancelBytes, CancelRequest, ReadableSource, ReadableStreamDefaultController};
 use futures::{
     channel::{mpsc::UnboundedReceiver, oneshot},
@@ -88,29 +88,39 @@ where
         if !self.handles_dropped && matches!(self.handles.poll_next_unpin(cx), Poll::Ready(None)) {
             self.handles_dropped = true;
         }
-        if self.is_abandoned() {
+        let mut view = self.shared.view();
+        if self.is_abandoned(view) {
             return self.finish();
         }
 
-        let mut measured = 0;
-        while measured < REQUESTS_PER_POLL && self.shared.measure_returned() {
-            measured += 1;
-        }
-        if measured == REQUESTS_PER_POLL {
-            cx.waker().wake_by_ref();
+        if view.returned {
+            let mut measured = 0;
+            while measured < REQUESTS_PER_POLL && self.shared.measure_returned() {
+                measured += 1;
+            }
+            if measured == REQUESTS_PER_POLL {
+                cx.waker().wake_by_ref();
+            }
+            view = self.shared.view();
         }
 
-        self.poll_source_call(cx);
-        if self.source_failed && !self.shared.is_readable() && !self.shared.is_cancelling() {
+        // What runs here is the source's own code, which can cancel, close or fail the stream.
+        if self.poll_source_call(cx, view.cancelling) {
+            view = self.shared.view();
+        }
+        if self.source_failed && !view.readable && !view.cancelling {
             self.source = None;
         }
-        self.poll_cancel(cx);
-        if self.is_abandoned() {
+        if view.cancel_pending || self.cancel_call.is_some() {
+            self.poll_cancel(cx);
+            view = self.shared.view();
+        }
+        if self.is_abandoned(view) {
             return self.finish();
         }
 
         if self.start_pull_if_needed() {
-            self.poll_source_call(cx);
+            self.poll_source_call(cx, false);
             if self.source_call.is_none() {
                 // The pull settled at once. Yield before the next one, so that a source which is
                 // always ready does not starve the executor.
@@ -121,8 +131,8 @@ where
     }
 
     /// Nobody can read any more. A cancel that was requested first still runs to its end.
-    fn is_abandoned(&self) -> bool {
-        self.handles_dropped && !self.shared.is_cancelling()
+    fn is_abandoned(&self, view: TaskView) -> bool {
+        self.handles_dropped && !view.cancelling
     }
 
     /// Ends the task, which drops the source. Closing tells a controller kept outside it.
@@ -131,13 +141,14 @@ where
         Poll::Ready(())
     }
 
-    fn poll_source_call(&mut self, cx: &mut Context<'_>) {
+    /// Returns whether the source had a call to run.
+    fn poll_source_call(&mut self, cx: &mut Context<'_>, cancelling: bool) -> bool {
         // A cancel stops the call in progress before it can run any further.
-        if self.shared.is_cancelling() {
+        if cancelling {
             self.source_call_guard = None;
         }
         let Some(call) = self.source_call.as_mut() else {
-            return;
+            return false;
         };
         if let Poll::Ready((source, result)) = call.as_mut().poll(cx) {
             self.source_call = None;
@@ -148,6 +159,7 @@ where
                 self.controller.error(err);
             }
         }
+        true
     }
 
     fn poll_cancel(&mut self, cx: &mut Context<'_>) {
