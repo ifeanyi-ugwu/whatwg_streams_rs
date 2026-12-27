@@ -15,14 +15,14 @@ use whatwg_streams::local::{
 use whatwg_streams_web::{ReadableStreamExt, abort_signal, from_js, js_value, stream_error};
 
 #[derive(serde::Deserialize)]
-struct Commit {
-    hash: String,
-    date: String,
-    author: String,
-    subject: String,
+pub struct Commit {
+    pub hash: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
 }
 
-struct ParseCommit;
+pub struct ParseCommit;
 
 impl Transformer<String, Commit> for ParseCommit {
     async fn transform(

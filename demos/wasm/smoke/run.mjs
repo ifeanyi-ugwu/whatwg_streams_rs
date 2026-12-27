@@ -2,6 +2,7 @@
 // Set CHROME_PATH to use a browser other than the installed Google Chrome.
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
@@ -31,7 +32,8 @@ const server = createServer(async (request, response) => {
     const override = overrides.get(path.replace(base, ''));
     const type = { 'content-type': types[extname(path)] ?? 'application/octet-stream' };
     if (override) return override(response, body, type);
-    response.writeHead(200, type).end(body);
+    // With its length, as a real server sends a file.
+    response.writeHead(200, { ...type, 'content-length': body.length }).end(body);
   } catch {
     response.writeHead(404).end();
   }
@@ -41,7 +43,7 @@ const origin = `http://127.0.0.1:${server.address().port}${base}`;
 
 /** Sends `body` in pieces of `size` bytes, `delay` ms apart. `state.closedEarly` counts hang-ups. */
 const inPieces = (size, delay, state = {}) => (response, body, type) => {
-  response.writeHead(200, type);
+  response.writeHead(200, { ...type, 'content-length': body.length });
   let sent = 0;
   const timer = setInterval(() => {
     if (sent >= body.length) return response.end();
@@ -352,7 +354,303 @@ const badPngs = [
   ['bytes after the end', png => Buffer.concat([png, Buffer.from('more')]), /after the end/],
 ];
 
+/** A body of `total` bytes, sent as fast as it is taken. `state.sent` counts what has left. */
+const endless = (total, state) => (response, _, type) => {
+  const piece = Buffer.alloc(64 * 1024);
+  response.writeHead(200, { ...type, 'content-length': total, 'cache-control': 'no-store' });
+  const send = () => {
+    while (state.sent < total) {
+      state.sent += piece.length;
+      if (!response.write(piece)) return response.once('drain', send);
+    }
+    response.end();
+  };
+  send();
+  response.on('close', () => { state.closed = true; });
+};
+
+/** Waits until the server has stopped sending, and gives how much left it. */
+const settled = async state => {
+  let before;
+  do {
+    before = state.sent;
+    await wait(1000);
+  } while (state.sent !== before);
+  return state.sent;
+};
+
 const checks = {
+  async 'fetch-progress'(page, open) {
+    const data = '/assets/png-logo.png';
+    const { length } = await readFile(join(root, data));
+    const picture = page.locator('#output img');
+    const bar = () => page.locator('#output progress').evaluate(bar =>
+      ({ known: bar.hasAttribute('value'), value: bar.value, max: bar.max }));
+    const full = async () => {
+      assert.deepEqual(await bar(), { known: true, value: length, max: length });
+      assert.equal(await page.locator('#output p').textContent(), `${length} of ${length} bytes`);
+      assert.equal(await picture.evaluate(image => image.naturalWidth), 1280);
+    };
+    // Polled on a timer: frames do not come often enough in a headless page.
+    const partway = () => page.waitForFunction(() =>
+      document.querySelector('#output progress')?.value > 0, undefined, { polling: 50 });
+    const run = async (state, slow = false) => {
+      await open();
+      if (!slow) await page.uncheck('#slow');
+      await page.click('#start');
+      return status(page, state);
+    };
+
+    await open();
+    assert.ok(await page.isChecked('#slow'));
+    await page.click('#start');
+    await partway();
+    const early = await bar();
+    assert.ok(early.value < early.max && early.max === length, JSON.stringify(early));
+    await status(page, 'done');
+    await full();
+    await run('done');
+    await full();
+
+    // Without a length, the bar says that the end is not known.
+    overrides.set(data, (response, body, type) => {
+      response.writeHead(200, type);
+      response.write(body.subarray(0, 5000));
+      setTimeout(() => response.end(body.subarray(5000)), 1000);
+    });
+    await open();
+    await page.uncheck('#slow');
+    await page.click('#start');
+    await page.locator('#output p', { hasText: 'bytes' }).waitFor();
+    assert.equal((await bar()).known, false);
+    await status(page, 'done');
+    await full();
+
+    const fails = async (override, message) => {
+      overrides.set(data, override);
+      assert.match(await run('failed'), message);
+      const { value, max } = await bar();
+      assert.ok(value < max, `the bar of a failed download shows ${value} of ${max}`);
+      assert.equal(await picture.count(), 0);
+    };
+    await fails((response, body, type) => {
+      response.writeHead(200, { ...type, 'content-length': body.length });
+      response.write(body.subarray(0, 100_000));
+      setTimeout(() => response.destroy(), 200);
+    }, /^Failed: /);
+    // Every byte arrives, and they are not a picture.
+    await fails((response, body, type) => response
+      .writeHead(200, { ...type, 'content-length': 5000 }).end(Buffer.alloc(5000)),
+      /not a picture/);
+
+    overrides.set(data, response => response.writeHead(404).end('not here'));
+    assert.match(await run('failed'), /HTTP 404/);
+    assert.equal(await page.locator('#output progress').count(), 0);
+
+    const cancelled = async () => {
+      await open();
+      await page.click('#start');
+      await partway();
+      await page.click('#cancel');
+      await status(page, 'cancelled');
+      const stopped = await bar();
+      await wait(500);
+      assert.deepEqual(await bar(), stopped, 'the bar stays after a cancel');
+      assert.ok(stopped.value < stopped.max);
+      assert.equal(await picture.count(), 0);
+    };
+    // The whole file has left the server, and the slow network is still passing it on.
+    overrides.clear();
+    await cancelled();
+    const server = {};
+    overrides.set(data, inPieces(4000, 50, server));
+    await cancelled();
+    assert.equal(server.closedEarly, 1, 'the download is closed');
+
+    // The slow network must hold the server back.
+    const held = { sent: 0 };
+    const total = 100 * 1024 * 1024;
+    overrides.set(data, endless(total, held));
+    await open();
+    await page.click('#start');
+    assert.ok(await settled({ get sent() { return Math.floor(held.sent / (8 << 20)); } }) * (8 << 20)
+      < total / 2, `the page took ${held.sent} bytes`);
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    await wait(300);
+    assert.ok(held.closed, 'the download is closed');
+  },
+
+  async 'service-worker'(page, open) {
+    const data = '/assets/commits.json';
+    const file = await readFile(join(root, data), 'utf8');
+    const expected = file.split('\n').filter(Boolean).map(line => {
+      const { hash, date, author, subject } = JSON.parse(line);
+      return [hash, date, author, subject];
+    });
+    const frame = page.frameLocator('#output iframe');
+    const rows = () => frame.locator('tr td:first-child').count();
+    const table = () => frame.locator('tr').evaluateAll(rows =>
+      rows.slice(1).map(row => [...row.cells].map(cell => cell.textContent)));
+    const run = async (state, slow = false) => {
+      await open();
+      if (!slow) await page.uncheck('#slow');
+      await page.click('#start');
+      return status(page, state);
+    };
+    const whole = async () => {
+      assert.deepEqual(await table(), expected);
+      assert.equal(await frame.locator('#end').textContent(), `${expected.length} commits`);
+    };
+
+    // A worker that cannot load its wasm fails the run, and the next run tries again.
+    const WASM = '/pkg/gallery_bg.wasm';
+    overrides.set(WASM, (response, body, type) => response.req.url.includes('?')
+      ? response.writeHead(503).end()
+      : response.writeHead(200, type).end(body));
+    assert.match(await run('failed'), /did not install/);
+    overrides.clear();
+
+    await run('done');
+    await whole();
+    assert.ok(await page.evaluate(() => !!navigator.serviceWorker.controller));
+    const again = async () => {
+      await page.click('#reset');
+      await status(page, 'ready');
+      await page.click('#start');
+      await status(page, 'done');
+      await whole();
+    };
+
+    // The browser stops an idle worker. It starts again with the wasm it was installed with,
+    // also when the server has another build's by then.
+    const workers = await page.context().newCDPSession(page);
+    await workers.send('ServiceWorker.enable');
+    await workers.send('ServiceWorker.stopAllWorkers');
+    overrides.set(WASM, response => response.writeHead(503).end());
+    await again();
+
+    // A kept copy that the browser has thrown away is fetched again, and again after that fails.
+    await page.evaluate(async () =>
+      Promise.all((await caches.keys()).map(name => caches.delete(name))));
+    await workers.send('ServiceWorker.stopAllWorkers');
+    await page.click('#reset');
+    await status(page, 'ready');
+    await page.click('#start');
+    assert.match(await status(page, 'failed'), /did not load|ended early/);
+    overrides.clear();
+    await again();
+
+    // The stamp that tells the browser of a rebuild.
+    const built = createHash('sha256')
+      .update(await readFile(join(root, '/pkg/gallery.js')))
+      .update(await readFile(join(root, '/pkg/gallery_bg.wasm')))
+      .digest('hex');
+    assert.equal(await readFile(join(root, '/pkg/build.js'), 'utf8'),
+      `export const BUILD = '${built.slice(0, 16)}';\n`);
+
+    // Nothing is kept now, until a worker is installed again.
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).unregister());
+    await open();
+    await page.click('#start');
+    await status(page, 'done');
+
+    // A rebuild: the page's next run waits for the new worker, which drops the old one's wasm.
+    overrides.clear();
+    const kept = () => page.evaluate(() => caches.keys());
+    const first = await kept();
+    assert.equal(first.length, 1);
+    overrides.set('/pkg/build.js', changed(() => "export const BUILD = 'next';"));
+    await again();
+    assert.deepEqual(await kept(), ['service-worker-demo-next']);
+    overrides.clear();
+
+    // Cancel does not wait for a slow registration.
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).unregister());
+    overrides.set('/service-worker/sw.js', (response, body, type) =>
+      setTimeout(() => response.writeHead(200, type).end(body), 6000));
+    await open();
+    await page.click('#start');
+    await wait(500);
+    const began = Date.now();
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    assert.ok(Date.now() - began < 2000, 'Cancel waited for the registration');
+    assert.equal(await page.locator('#output > *').count(), 0);
+    overrides.clear();
+
+    // A hard reload leaves the page without a worker, and the frame still has one.
+    const session = await page.context().newCDPSession(page);
+    const loaded = page.waitForEvent('load');
+    await session.send('Page.reload', { ignoreCache: true });
+    await loaded;
+    await status(page, 'ready');
+    assert.ok(await page.evaluate(() => !navigator.serviceWorker.controller), 'reloaded hard');
+    await page.click('#start');
+    await status(page, 'done');
+    await whole();
+
+    await open();
+    await page.click('#start');
+    await frame.locator('td').first().waitFor();
+    const early = await rows();
+    assert.ok(early < expected.length, `${early} rows showed at first`);
+    await status(page, 'done');
+    await whole();
+
+    const slowly = async () => {
+      const server = {};
+      overrides.set(data, inPieces(2000, 50, server));
+      await open();
+      await page.click('#start');
+      await frame.locator('td').first().waitFor();
+      return server;
+    };
+    let server = await slowly();
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    const shown = await rows();
+    assert.ok(shown > 0 && shown < expected.length, `cancelled with ${shown} rows`);
+    await wait(500);
+    assert.equal(await rows(), shown, 'no row arrives after a cancel');
+    assert.equal(server.closedEarly, 1, 'Cancel closes the download');
+
+    server = await slowly();
+    await page.click('#reset');
+    await status(page, 'ready');
+    await wait(500);
+    assert.equal(await page.locator('#output > *').count(), 0, 'Reset empties a run');
+    assert.equal(server.closedEarly, 1, 'Reset closes the download');
+
+    server = await slowly();
+    await page.goto('about:blank');
+    await wait(1000);
+    assert.equal(server.closedEarly, 1, 'leaving the page closes the download');
+
+    const fails = async (override, message) => {
+      overrides.set(data, override);
+      const said = await run('failed');
+      assert.match(said, message, said);
+      assert.equal(await frame.locator('#end').count(), 0);
+    };
+    await fails(response => response.writeHead(404).end('not here'), /HTTP 404/);
+    await fails((response, body, type) => response.writeHead(200, type)
+      .end(`${body.subarray(0, body.indexOf('\n') + 1)}{oops\n`), /line 1 column/);
+    assert.equal(await rows(), 1, 'rows that arrived are kept');
+    await fails((response, body, type) => {
+      response.writeHead(200, { ...type, 'content-length': body.length });
+      response.write(body.subarray(0, body.indexOf('\n', 5000) + 1));
+      setTimeout(() => response.destroy(), 200);
+    }, /^Failed: /);
+    assert.ok(await rows() > 0);
+
+    const sly = { hash: '<img src=x onerror=alert(1)>', date: '&lt;', author: '</table>', subject: 'é' };
+    overrides.set(data, changed(() => Buffer.from(JSON.stringify(sly))));
+    await run('done');
+    assert.deepEqual(await table(), [Object.values(sly)]);
+    assert.equal(await frame.locator('img').count(), 0);
+  },
+
   async 'png-transform-stream'(page, open) {
     const data = '/assets/png-logo.png';
     const file = await readFile(join(root, data));

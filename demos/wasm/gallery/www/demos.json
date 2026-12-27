@@ -88,5 +88,23 @@
     "from": "MDN",
     "upstream": "https://mdn.github.io/dom-examples/streams/grayscale-png/",
     "summary": "A PNG is turned to gray by transforms, a row of pixels at a time."
+  },
+  {
+    "id": "fetch-progress",
+    "run": "fetch_progress",
+    "source": "fetch_progress.rs",
+    "title": "Fetch with a progress bar",
+    "from": "WHATWG-linked",
+    "upstream": "https://tejasq.github.io/basically-streams/examples/fetch",
+    "summary": "A download fills a bar as its chunks are read, over a network that can be slowed."
+  },
+  {
+    "id": "service-worker",
+    "run": "service_worker",
+    "source": "service_worker.rs",
+    "title": "Service worker response",
+    "from": "WHATWG-linked",
+    "upstream": "https://github.com/TejasQ/basically-streams/tree/master/examples/streaming-pwa",
+    "summary": "A service worker streams a page of table rows, which shows as it arrives."
   }
 ]

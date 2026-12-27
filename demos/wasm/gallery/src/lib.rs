@@ -2,10 +2,12 @@
 //! `(output, signal) -> Result<(), JsValue>`, which `www/shell.js` runs.
 
 mod append_child;
+mod fetch_progress;
 mod grayscale_png;
 mod page;
 mod png;
 mod png_transform_stream;
+mod service_worker;
 mod simple_pump;
 mod simple_random_stream;
 mod simple_tee_example;
@@ -24,7 +26,8 @@ pub fn crash() {
     panic!("a panic asked for");
 }
 
-/// A panic stops the wasm program, so the run's promise never settles. The page is told here.
+/// A panic stops the wasm program, so the run's promise never settles. The page is told here. A
+/// panic in the service worker reaches only the worker's console.
 #[wasm_bindgen(start)]
 fn report_panics() {
     std::panic::set_hook(Box::new(|info| {
