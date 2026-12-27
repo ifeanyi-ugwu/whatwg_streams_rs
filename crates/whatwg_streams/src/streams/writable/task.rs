@@ -420,7 +420,7 @@ where
         self.failures_handled += 1;
         self.start_operation_requested_by(message.after, cx);
         match message.failure {
-            Failure::Error(error) => self.fail(error),
+            Failure::Error(error) | Failure::SizePanicked(error) => self.fail(error),
             Failure::Abort { reason, completion } => self.abort(reason, completion),
         }
     }

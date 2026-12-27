@@ -967,3 +967,289 @@ mod the_task_dies_under_a_call {
         });
     }
 }
+
+/// The writable side of a transform whose strategy panics, which the standard fails without a word
+/// to the readable side.
+mod writable_size_panic {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tokio::sync::Semaphore;
+    use whatwg_streams::{
+        QueuingStrategy, ReadableStreamDefaultReader, WritableStreamDefaultWriter,
+    };
+
+    const POISON: u32 = 0;
+
+    struct PanicsOnPoison;
+
+    impl QueuingStrategy<u32> for PanicsOnPoison {
+        fn size(&self, chunk: &u32) -> usize {
+            assert_ne!(*chunk, POISON, "no size");
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            8
+        }
+    }
+
+    /// Enqueues each chunk once a permit lets it, and records the calls to `cancel()`.
+    struct Gated {
+        transform: Arc<Semaphore>,
+        flush: Arc<Semaphore>,
+        cancels: Arc<Mutex<u32>>,
+        terminates: bool,
+    }
+
+    impl Transformer<u32, u32> for Gated {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            self.transform
+                .acquire()
+                .await
+                .expect("never closed")
+                .forget();
+            controller.enqueue(chunk)?;
+            if self.terminates {
+                controller.terminate();
+            }
+            Ok(())
+        }
+
+        async fn flush(&mut self, _controller: &mut Controller) -> StreamResult<()> {
+            self.flush.acquire().await.expect("never closed").forget();
+            Ok(())
+        }
+
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
+            *self.cancels.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    struct Handles {
+        reader: ReadableStreamDefaultReader<u32>,
+        writer: WritableStreamDefaultWriter<u32>,
+        transform: Arc<Semaphore>,
+        flush: Arc<Semaphore>,
+        cancels: Arc<Mutex<u32>>,
+    }
+
+    fn start(joined: bool, terminates: bool) -> Handles {
+        let transform = Arc::new(Semaphore::new(0));
+        let flush = Arc::new(Semaphore::new(0));
+        let cancels = Arc::default();
+        let transformer = Gated {
+            transform: transform.clone(),
+            flush: flush.clone(),
+            cancels: Arc::clone(&cancels),
+            terminates,
+        };
+        let builder = TransformStream::builder(transformer)
+            .writable_strategy(PanicsOnPoison)
+            .readable_strategy(CountQueuingStrategy::new(8));
+        let stream = if joined {
+            builder.spawn(spawn)
+        } else {
+            builder.spawn_parts(spawn, spawn, spawn)
+        };
+        let (readable, writable) = stream.split();
+        Handles {
+            reader: readable.get_reader(),
+            writer: writable.get_writer(),
+            transform,
+            flush,
+            cancels,
+        }
+    }
+
+    fn poison(writer: &WritableStreamDefaultWriter<u32>) {
+        let caught = catch_unwind(AssertUnwindSafe(|| drop(writer.write(POISON))));
+        assert!(caught.is_err(), "size() panics");
+    }
+
+    /// The error that `closed()` on the writer reports for the panic.
+    async fn size_error(writer: &WritableStreamDefaultWriter<u32>) -> StreamError {
+        let error = timeout(writer.closed()).await.expect_err("errored");
+        assert_ne!(error, StreamError::WritableDropped);
+        error
+    }
+
+    #[test]
+    fn a_waiting_read_and_both_sides_get_the_same_error() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+                let read = handles.reader.read();
+                settle().await;
+
+                poison(&handles.writer);
+
+                let error = size_error(&handles.writer).await;
+                assert_eq!(timeout(read).await, Err(error.clone()), "{joined}");
+                assert_eq!(timeout(handles.reader.closed()).await, Err(error));
+                assert_eq!(*handles.cancels.lock().unwrap(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn what_is_queued_is_read_first_also_without_the_writer() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+                handles.transform.add_permits(1);
+                timeout(handles.writer.write(1)).await.unwrap();
+
+                poison(&handles.writer);
+                let error = size_error(&handles.writer).await;
+                drop(handles.writer);
+                settle().await;
+
+                assert_eq!(
+                    timeout(handles.reader.read()).await,
+                    Ok(Some(1)),
+                    "{joined}"
+                );
+                assert_eq!(timeout(handles.reader.read()).await, Err(error), "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_running_transform_finishes_and_its_chunk_comes_before_the_error() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+                let running = handles.writer.write(1);
+                settle().await;
+
+                poison(&handles.writer);
+                handles.transform.add_permits(1);
+
+                assert_eq!(timeout(running).await, Ok(()), "{joined}");
+                let error = size_error(&handles.writer).await;
+                assert_eq!(
+                    timeout(handles.reader.read()).await,
+                    Ok(Some(1)),
+                    "{joined}"
+                );
+                assert_eq!(timeout(handles.reader.read()).await, Err(error), "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_readable_side_that_ended_first_stays_as_it_ended() {
+        run(|| async {
+            for joined in [true, false] {
+                // terminate() closes it from a call that was running at the panic.
+                let handles = start(joined, true);
+                let running = handles.writer.write(1);
+                settle().await;
+
+                poison(&handles.writer);
+                handles.transform.add_permits(1);
+
+                assert_eq!(timeout(running).await, Ok(()), "{joined}");
+                assert_eq!(
+                    timeout(handles.reader.read()).await,
+                    Ok(Some(1)),
+                    "{joined}"
+                );
+                assert_eq!(timeout(handles.reader.read()).await, Ok(None), "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_panic_after_a_close_leaves_the_output_alone() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+                handles.transform.add_permits(1);
+                handles.flush.add_permits(1);
+                timeout(handles.writer.write(1)).await.unwrap();
+                timeout(handles.writer.close()).await.unwrap();
+
+                poison(&handles.writer);
+                settle().await;
+
+                assert_eq!(
+                    timeout(handles.reader.read()).await,
+                    Ok(Some(1)),
+                    "{joined}"
+                );
+                assert_eq!(timeout(handles.reader.read()).await, Ok(None), "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_running_flush_finishes_and_the_close_stands() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+                let closing = handles.writer.close();
+                settle().await;
+
+                poison(&handles.writer);
+                handles.flush.add_permits(1);
+
+                assert_eq!(timeout(closing).await, Ok(()), "{joined}");
+                assert_eq!(timeout(handles.reader.read()).await, Ok(None), "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn whichever_of_an_abort_and_the_panic_came_first_is_the_error() {
+        run(|| async {
+            for joined in [true, false] {
+                let aborted = start(joined, false);
+                let abort = aborted.writer.abort(Some("why".into()));
+                poison(&aborted.writer);
+                assert_eq!(timeout(abort).await, Ok(()), "{joined}");
+                assert_eq!(message(timeout(aborted.reader.read()).await), "why");
+                assert_eq!(*aborted.cancels.lock().unwrap(), 1, "{joined}");
+
+                let panicked = start(joined, false);
+                poison(&panicked.writer);
+                let abort = panicked.writer.abort(Some("why".into()));
+                let error = size_error(&panicked.writer).await;
+                let _ = timeout(abort).await;
+                assert_eq!(
+                    timeout(panicked.reader.read()).await,
+                    Err(error),
+                    "{joined}"
+                );
+                assert_eq!(*panicked.cancels.lock().unwrap(), 0, "{joined}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_reader_past_a_pipe_through_gets_the_error() {
+        run(|| async {
+            let transformer = Gated {
+                transform: Arc::new(Semaphore::new(8)),
+                flush: Arc::new(Semaphore::new(8)),
+                cancels: Arc::default(),
+                terminates: false,
+            };
+            let transform = TransformStream::builder(transformer)
+                .writable_strategy(PanicsOnPoison)
+                .spawn(spawn);
+            let output = ReadableStream::from_vec(vec![POISON])
+                .spawn(spawn)
+                .pipe_through(transform, None)
+                .spawn(spawn);
+
+            let error = message(timeout(output.get_reader().read()).await);
+            assert_eq!(error, "the queuing strategy's size() panicked");
+        });
+    }
+}
