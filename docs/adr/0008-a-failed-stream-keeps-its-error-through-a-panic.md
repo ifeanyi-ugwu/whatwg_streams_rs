@@ -76,3 +76,5 @@ Costs:
 - `a_chunk_that_cannot_be_sent_comes_back_with_the_streams_error` and
   `a_command_that_cannot_be_sent_fails_with_the_writable_sides_error`, unit tests for a send to a task that has gone.
 - `a_panic_in_the_readable_size_fails_a_write_that_waits`, in `tests/regress25_transform.rs`.
+- `tests/regress25_transform.rs`, `writable_size_panic`: what a transform's reader gets after its writable `size()`
+  panics.

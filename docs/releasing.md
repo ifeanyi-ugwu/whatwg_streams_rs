@@ -22,8 +22,8 @@ Release when `[Unreleased]` holds something a user needs. A hang, lost data or a
 its fix is merged. Breaking changes are collected into one release, so users migrate once. A change to a lockfile alone
 needs no release, because a dependent resolves its own versions.
 
-- The next release is `0.1.0` if no further breaking change is planned, and otherwise the next alpha. There are no
-  beta or release candidate versions.
+- The next release is the next alpha. Moving to `0.1.0` is a decision of its own, made by the maintainer. There are
+  no beta or release candidate versions.
 - A requirement of `"0.1.0-alpha.12"` accepts later alphas and `0.1.0`, so a breaking change in either reaches its
   users through `cargo update`. The changelog and the guide say so.
 - From `0.1.0`, a breaking change is the next minor version, and a fix or an addition is a patch version.

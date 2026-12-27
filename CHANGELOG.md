@@ -8,16 +8,18 @@ alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Break
 
 ## [Unreleased]
 
+## [0.1.0-alpha.13] - 2026-12-27
+
 ### Changed
 
 - The source of a teed byte stream is lent the buffer of a branch's `read_owned`, so `byob_request()` can
   return `Some` under a tee. What the source writes there reaches that branch without a copy, and the other
   branch gets a copy no longer than the buffer.
 - Cancelling a byte tee branch while the source holds its buffer returns an empty buffer to that read.
-- A default stream hands a chunk to a waiting read inside `enqueue()`. It does not call `size()` for it,
+- **Breaking:** a default stream hands a chunk to a waiting read inside `enqueue()`. It does not call `size()` for it,
   and `desired_size()` does not count it. A `while desired_size() > Some(0)` loop goes on while a reader
   on another thread keeps up.
-- A read of a default stream takes a queued chunk when `read()` is called, so an `error()` that follows
+- **Breaking:** a read of a default stream takes a queued chunk when `read()` is called, so an `error()` that follows
   no longer takes it away, and its first poll can be ready. `close()`, `error()` and `cancel()` settle
   the waiting reads before they return.
 - A panic in `size()` errors the stream, and still comes out of the call that measured. It used to leave the
@@ -92,5 +94,6 @@ has the code to change and
 `0.1.0-alpha.1` to `0.1.0-alpha.11` have no entries. The
 [tags](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/tags) mark their commits.
 
-[Unreleased]: https://github.com/ifeanyi-ugwu/whatwg_streams_rs/compare/v0.1.0-alpha.12...HEAD
+[Unreleased]: https://github.com/ifeanyi-ugwu/whatwg_streams_rs/compare/v0.1.0-alpha.13...HEAD
+[0.1.0-alpha.13]: https://github.com/ifeanyi-ugwu/whatwg_streams_rs/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/ifeanyi-ugwu/whatwg_streams_rs/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
