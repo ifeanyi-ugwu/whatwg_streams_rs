@@ -3,7 +3,7 @@ name = "gallery"
 version = "0.0.0"
 edition = "2024"
 description = "The wasm demos of whatwg_streams, one module each"
-license = "MIT AND BSD-3-Clause"
+license = "MIT AND BSD-3-Clause AND Apache-2.0"
 publish = false
 
 [lib]
@@ -21,12 +21,16 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "AbortSignal",
     "CustomEvent",
+    "CssStyleDeclaration",
     "CustomEventInit",
     "Document",
     "Element",
     "EventTarget",
+    "HtmlDocument",
     "HtmlElement",
+    "HtmlIFrameElement",
     "Node",
+    "Performance",
     "ReadableStream",
     "RequestInit",
     "Response",

@@ -3,8 +3,6 @@ resolver = "2"
 members = [
     "interop",
     "gallery",
-    "streaming-element",
-    "streaming-element-backpressure",
     "streaming-fetch-progress",
     "service-worker-stream",
     "grayscale-png",

@@ -1,4 +1,4 @@
-//! What demos ask of the page: the document and its data files.
+//! What demos ask of the page: the document, its data files and its frames.
 
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
@@ -28,4 +28,23 @@ pub fn body(response: &web_sys::Response) -> Result<web_sys::ReadableStream, JsV
     response
         .body()
         .ok_or_else(|| js_sys::Error::new("the response has no body").into())
+}
+
+/// Resolves before the browser next paints.
+pub fn next_frame() -> Result<js_sys::Promise, JsValue> {
+    let window = web_sys::window().ok_or_else(|| js_sys::Error::new("there is no window"))?;
+    let mut failure = Ok(0);
+    let frame = js_sys::Promise::new(&mut |resolve, _| {
+        failure = window.request_animation_frame(&resolve);
+    });
+    failure?;
+    Ok(frame)
+}
+
+/// Milliseconds since the page started to load.
+pub fn now() -> Result<f64, JsValue> {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map(|performance| performance.now())
+        .ok_or_else(|| js_sys::Error::new("there is no clock").into())
 }

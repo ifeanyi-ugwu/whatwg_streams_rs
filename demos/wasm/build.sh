@@ -21,8 +21,7 @@ cp -R gallery/src gallery/www/src
 [ "${1:-}" = gallery ] && exit 0
 
 # Demos not yet part of the gallery, one crate each.
-for demo in grayscale-png png-chunks streaming-element \
-            streaming-element-backpressure streaming-fetch-progress service-worker-stream; do
+for demo in grayscale-png png-chunks streaming-fetch-progress service-worker-stream; do
   echo "==> $demo"
   (cd "$demo" && wasm-pack build --target web)
 done
