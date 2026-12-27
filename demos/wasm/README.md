@@ -9,8 +9,13 @@ gallery — runnable live at
 reimplemented in Rust.
 
 This gallery is its own Cargo workspace, separate from the root, because `.cargo/config.toml` builds
-everything in it for wasm32. Each demo is an isolated crate under `<name>/` with its own `index.html`
-harness; `index.html` here is a landing page linking to all of them.
+everything in it for wasm32. It holds:
+
+- [`gallery/`](gallery/): one crate with a module per demo, and the site under `gallery/www/`.
+- [`interop/`](interop/): the bridge between browser streams and the crate's.
+- [`smoke/`](smoke/): a test that drives every gallery demo in Chrome.
+- one crate per demo that is not part of the gallery, under `<name>/`, linked from `index.html`
+  here.
 
 All commands below run from this directory (`demos/wasm/`).
 
@@ -23,17 +28,17 @@ cargo install wasm-pack      # or: brew install wasm-pack
 
 ## Build
 
-One demo:
+The gallery and every other demo:
+
+```bash
+./build.sh
+```
+
+One demo outside the gallery:
 
 ```bash
 cd <name>
 wasm-pack build --target web     # outputs ./pkg/
-```
-
-All of them:
-
-```bash
-./build.sh
 ```
 
 ## Browser stream bridge
@@ -52,7 +57,8 @@ workers do not work over `file://`):
 
 ```bash
 python3 -m http.server 8080
-# open http://localhost:8080/
+# gallery: http://localhost:8080/gallery/www/
+# others:  http://localhost:8080/
 ```
 
 Open the site at `http://localhost:8080/` (or `http://127.0.0.1:8080/`), **not** the
@@ -61,14 +67,39 @@ features are only enabled on `localhost` / `127.0.0.1` / `[::1]`, not the `[::]`
 address — the `service-worker-stream` demo will report "Service Workers not supported"
 otherwise.
 
+## Test
+
+After `./build.sh`, with Node and Google Chrome installed:
+
+```bash
+cd smoke
+npm ci
+npm test
+```
+
+## Adding a gallery demo
+
+1. A module in `gallery/src/`, exporting `(output, signal) -> Result<(), JsValue>`.
+2. A page at `gallery/www/<id>/index.html`, copied from another demo's.
+3. An entry in `gallery/www/demos.json`, which the index, the page heading and the test read.
+4. A check in `smoke/run.mjs`. A demo without one fails the test.
+
+Material copied or ported from the originals is listed in `gallery/www/assets/NOTICE.md`.
+
 ## Demos
+
+In the gallery:
+
+| Demo | Original | Shows |
+|------|----------|-------|
+| `append-child` | WHATWG | JSON lines through four transforms into a `WritableStream` that appends table rows |
+
+Outside it:
 
 | Demo | Shows |
 |------|-------|
-| `invert-canvas` | Invert a canvas's pixels through a `TransformStream` |
 | `grayscale-png` | Decode a PNG in Rust, grayscale it through a `TransformStream` |
 | `png-chunks` | Stream a PNG over fetch and parse its chunk structure through a `TransformStream` |
-| `append-child` | A `WritableStream` sink that appends a `<div>` per chunk |
 | `streaming-element` | The same sink, triggered against a target element |
 | `streaming-element-backpressure` | The sink throttled, with a queue high-water mark of 1 |
 | `streaming-fetch-progress` | Wrap a fetch body reader as a `ReadableSource` and count bytes |

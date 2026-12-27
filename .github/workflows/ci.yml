@@ -114,7 +114,7 @@ jobs:
           cd demos/wasm
           cargo fmt --all --check
           cargo check --locked --workspace
-          cargo clippy --locked -p whatwg_streams_web --all-targets -- -D warnings
+          cargo clippy --locked -p whatwg_streams_web -p gallery --all-targets -- -D warnings
 
       - name: Install wasm-pack
         if: steps.changes.outputs.untested == 'true'

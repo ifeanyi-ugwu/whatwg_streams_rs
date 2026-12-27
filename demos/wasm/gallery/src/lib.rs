@@ -1,0 +1,32 @@
+//! Every demo of the gallery. Each demo module exports one function,
+//! `(output, signal) -> Result<(), JsValue>`, which `www/shell.js` runs.
+
+mod append_child;
+mod page;
+mod text;
+
+use wasm_bindgen::prelude::*;
+
+/// Panics on purpose, for the browser test to see what the page says.
+#[wasm_bindgen]
+#[allow(clippy::panic)]
+pub fn crash() {
+    panic!("a panic asked for");
+}
+
+/// A panic stops the wasm program, so the run's promise never settles. The page is told here.
+#[wasm_bindgen(start)]
+fn report_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = JsValue::from_str(&info.to_string());
+        web_sys::console::error_1(&message);
+        let init = web_sys::CustomEventInit::new();
+        init.set_detail(&message);
+        if let (Some(window), Ok(event)) = (
+            web_sys::window(),
+            web_sys::CustomEvent::new_with_event_init_dict("gallery-panic", &init),
+        ) {
+            let _ = window.dispatch_event(&event);
+        }
+    }));
+}
