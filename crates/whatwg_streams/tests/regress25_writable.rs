@@ -2,9 +2,10 @@
 
 mod support;
 
-use futures::FutureExt;
+use futures::{AsyncWriteExt, FutureExt};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -569,6 +570,55 @@ mod erroring {
             task.abort();
 
             assert_eq!(outcome(timeout(aborted).await), failed("boom"));
+        });
+    }
+
+    /// Never returns from `write()`, and hands out its controller.
+    struct StuckWrite(Arc<Mutex<Option<WritableStreamDefaultController>>>);
+
+    impl WritableSink<Vec<u8>> for StuckWrite {
+        async fn start(
+            &mut self,
+            controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            _chunk: Vec<u8>,
+            _controller: &mut WritableStreamDefaultController,
+        ) -> StreamResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn an_async_write_wait_gets_the_error_and_its_kind_when_the_task_dies() {
+        run(|| async {
+            for close in [false, true] {
+                let controller = Arc::default();
+                let sink = StuckWrite(Arc::clone(&controller));
+                let (mut stream, task) = WritableStream::builder(sink).prepare();
+                let task = spawn(task);
+                settle().await;
+                timeout(stream.write_all(b"chunk")).await.unwrap();
+                let mut waiting = if close {
+                    AsyncWriteExt::close(&mut stream).left_future()
+                } else {
+                    AsyncWriteExt::flush(&mut stream).right_future()
+                };
+                assert!((&mut waiting).now_or_never().is_none(), "close: {close}");
+
+                let controller = controller.lock().unwrap().take().expect("set in start");
+                controller.error(io::Error::new(io::ErrorKind::NotFound, "gone").into());
+                task.abort();
+
+                let error = timeout(waiting).await.expect_err("the stream has failed");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound, "close: {close}");
+                assert_eq!(error.to_string(), "gone", "close: {close}");
+            }
         });
     }
 
