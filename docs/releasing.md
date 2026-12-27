@@ -41,8 +41,9 @@ OLD=0.1.0-alpha.N
 V=0.1.0-alpha.M
 ```
 
-1. Update `main`, check that the last CI run on it passed (a merge that changes only docs has none), and create a
-   branch.
+1. Update `main`, check that the last `CI` run and the last `Gallery` run on it passed, and create a branch. A merge
+   that changes only docs has neither, one that changes only the wasm demos has no `CI` run, and one that leaves the
+   demos and the crate alone has no `Gallery` run.
 2. Read `git log --first-parent v$OLD..` for changes that have no changelog line. Rename `[Unreleased]` to
    `[<version>] - <date>`, add an empty `[Unreleased]` above it, and update the links at the foot of the file. Write a
    migration guide if one is needed.

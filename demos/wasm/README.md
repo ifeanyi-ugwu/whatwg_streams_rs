@@ -77,6 +77,9 @@ npm ci
 npm test
 ```
 
+`./build.sh gallery` is enough for the test. `.github/workflows/gallery.yml` runs both, with the
+bridge's tests, on a change to the demos or the crate.
+
 ## Adding a gallery demo
 
 1. A module in `gallery/src/`, exporting `(output, signal) -> Result<(), JsValue>`.

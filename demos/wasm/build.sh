@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build the gallery and the demos outside it with wasm-pack.
+# `./build.sh gallery` builds the gallery alone.
 set -euo pipefail
 
 # VS Code's Run button (and other non-login shells) don't source the shell
@@ -16,6 +17,8 @@ wasm-pack build gallery --target web --out-dir www/pkg --no-typescript
 # Each demo page shows the source of its module.
 rm -rf gallery/www/src
 cp -R gallery/src gallery/www/src
+
+[ "${1:-}" = gallery ] && exit 0
 
 # Demos not yet part of the gallery, one crate each.
 for demo in grayscale-png png-chunks streaming-element \
