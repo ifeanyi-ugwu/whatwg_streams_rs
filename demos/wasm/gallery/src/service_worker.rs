@@ -112,27 +112,26 @@ pub fn commits_page(upstream: web_sys::Response, slow: bool) -> Result<web_sys::
     web_sys::Response::new_with_opt_readable_stream_and_init(Some(&into_js(html)?), &init)
 }
 
-/// Registers `sw.js` beside the page, and resolves once it can answer.
-async fn register() -> Result<(), JsValue> {
-    let window = web_sys::window().ok_or_else(|| js_sys::Error::new("there is no window"))?;
-    let navigator = window.navigator();
-    // It is missing on a page served neither over HTTPS nor from this machine.
-    if !js_sys::Reflect::has(&navigator, &"serviceWorker".into())? {
-        return Err(js_sys::Error::new("this page cannot have a service worker").into());
-    }
-    let container = navigator.service_worker();
-    let options = web_sys::RegistrationOptions::new();
-    options.set_type("module");
-    JsFuture::from(container.register_with_options("sw.js", &options))
-        .await
-        .map_err(|error| {
-            let error = String::from(js_sys::Object::from(error).to_string());
-            js_sys::Error::new(&format!(
-                "the service worker did not register, which needs module workers: {error}"
-            ))
-        })?;
-    JsFuture::from(container.ready()?).await?;
-    Ok(())
+// Defined by `register.js` of the page. The worker, which has no window, never calls it.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = readyWorker, catch)]
+    fn ready_worker() -> Result<js_sys::Promise, JsValue>;
+}
+
+/// Resolves when `signal` fires, or at once if it has.
+fn aborted(signal: &web_sys::AbortSignal) -> Result<js_sys::Promise, JsValue> {
+    let mut listening = Ok(());
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        // A signal that has already fired sends no event.
+        if signal.aborted() {
+            listening = resolve.call0(&JsValue::NULL).map(drop);
+        } else {
+            listening = signal.add_event_listener_with_callback("abort", &resolve);
+        }
+    });
+    listening?;
+    Ok(promise)
 }
 
 #[wasm_bindgen]
@@ -144,7 +143,9 @@ pub async fn service_worker(
         .get_element_by_id("slow")
         .ok_or_else(|| js_sys::Error::new("the page has no slow network switch"))?
         .dyn_into()?;
-    register().await?;
+    // The install cannot be stopped, but the run does not wait for it.
+    let registered = js_sys::Array::of2(&ready_worker()?.into(), &aborted(&signal)?.into());
+    JsFuture::from(js_sys::Promise::race(&registered)).await?;
     if signal.aborted() {
         return Err(signal.reason());
     }

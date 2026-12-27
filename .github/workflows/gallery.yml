@@ -93,7 +93,7 @@ jobs:
 
       - name: Build the gallery
         if: steps.changes.outputs.untested == 'true'
-        run: demos/wasm/build.sh gallery
+        run: demos/wasm/build.sh
 
       # Drives the Chrome that the runner image has.
       - name: Test the gallery in Chrome

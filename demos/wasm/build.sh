@@ -12,6 +12,10 @@ command -v wasm-pack >/dev/null || {
 
 cd "$(dirname "$0")"
 wasm-pack build gallery --target web --out-dir www/pkg --no-typescript
+# The service worker imports this. A browser installs a new worker when a script of its own has
+# changed, and the wasm is not one.
+build=$(cat gallery/www/pkg/gallery.js gallery/www/pkg/gallery_bg.wasm | shasum -a 256 | cut -c1-16)
+echo "export const BUILD = '$build';" > gallery/www/pkg/build.js
 # Each demo page shows the source of its module.
 rm -rf gallery/www/src
 cp -R gallery/src gallery/www/src

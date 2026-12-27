@@ -502,9 +502,56 @@ const checks = {
       assert.equal(await frame.locator('#end').textContent(), `${expected.length} commits`);
     };
 
+    // A worker that cannot load its wasm fails the run, and the next run tries again.
+    const WASM = '/pkg/gallery_bg.wasm';
+    overrides.set(WASM, (response, body, type) => response.req.url.includes('?')
+      ? response.writeHead(503).end()
+      : response.writeHead(200, type).end(body));
+    assert.match(await run('failed'), /did not install/);
+    overrides.clear();
+
     await run('done');
     await whole();
     assert.ok(await page.evaluate(() => !!navigator.serviceWorker.controller));
+    const again = async () => {
+      await page.click('#reset');
+      await status(page, 'ready');
+      await page.click('#start');
+      await status(page, 'done');
+      await whole();
+    };
+
+    // The browser stops an idle worker. It starts again with the wasm it was installed with,
+    // also when the server has another build's by then.
+    const workers = await page.context().newCDPSession(page);
+    await workers.send('ServiceWorker.enable');
+    await workers.send('ServiceWorker.stopAllWorkers');
+    overrides.set(WASM, response => response.writeHead(503).end());
+    await again();
+
+    // A rebuild: the page's next run waits for the new worker, which drops the old one's wasm.
+    overrides.clear();
+    const kept = () => page.evaluate(() => caches.keys());
+    const first = await kept();
+    assert.equal(first.length, 1);
+    overrides.set('/pkg/build.js', changed(() => "export const BUILD = 'next';"));
+    await again();
+    assert.deepEqual(await kept(), ['service-worker-demo-next']);
+    overrides.clear();
+
+    // Cancel does not wait for a slow registration.
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).unregister());
+    overrides.set('/service-worker/sw.js', (response, body, type) =>
+      setTimeout(() => response.writeHead(200, type).end(body), 6000));
+    await open();
+    await page.click('#start');
+    await wait(500);
+    const began = Date.now();
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    assert.ok(Date.now() - began < 2000, 'Cancel waited for the registration');
+    assert.equal(await page.locator('#output > *').count(), 0);
+    overrides.clear();
 
     // A hard reload leaves the page without a worker, and the frame still has one.
     const session = await page.context().newCDPSession(page);
