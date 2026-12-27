@@ -21,7 +21,8 @@ alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Break
   no longer takes it away, and its first poll can be ready. `close()`, `error()` and `cancel()` settle
   the waiting reads before they return.
 - A panic in `size()` errors the stream, and still comes out of the call that measured. It used to leave the
-  stream open or, inside a source or sink call, end it with `TaskDropped`.
+  stream open or, inside a source or sink call, end it with `TaskDropped`. On a transform's readable
+  side it errors both sides.
 
 ## [0.1.0-alpha.12] - 2026-12-26
 

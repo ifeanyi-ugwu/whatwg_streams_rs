@@ -142,6 +142,14 @@ impl<T> Inner<T> {
             || self.cancel_requested
     }
 
+    /// What a call that needs the task gets once it is gone.
+    fn error_without_task(&self) -> StreamError {
+        match &self.state {
+            State::Errored(error) => error.clone(),
+            State::Readable | State::Closed => StreamError::TaskDropped,
+        }
+    }
+
     /// Which end the stream has come to or is coming to, as a refused controller call reports it.
     fn refusal(&self) -> Option<StreamError> {
         match self.state {
@@ -504,10 +512,7 @@ impl<T> SharedState<T> {
         let (completion, outcome) = oneshot::channel();
         let yields = self.update(|inner, effects| {
             if inner.task_gone {
-                return Err(match &inner.state {
-                    State::Errored(error) => error.clone(),
-                    State::Readable | State::Closed => StreamError::TaskDropped,
-                });
+                return Err(inner.error_without_task());
             }
             // Reads that time out during a long pull would otherwise pile up until it ends. Checked
             // only when the list is about to grow, which keeps the cost per read low.
@@ -579,7 +584,7 @@ impl<T> SharedState<T> {
         self.update(|inner, effects| {
             if inner.task_gone {
                 effects.errors.extend(request.reason);
-                return Err(StreamError::TaskDropped);
+                return Err(inner.error_without_task());
             }
             inner.cancel_requested = true;
             // Even a closed stream can hold a chunk that an abandoned read gave back, or get one
