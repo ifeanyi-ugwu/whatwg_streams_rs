@@ -4,16 +4,23 @@
 mod support;
 
 use futures::{Stream, StreamExt, stream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
+};
+use std::{
+    cell::RefCell,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Wake, Waker},
 };
 use support::{run, spawn, timeout};
 use tokio::task::yield_now;
 use whatwg_streams::{
     BackpressureMode, CountQueuingStrategy, QueuingStrategy, ReadableByteSource,
     ReadableByteStreamController, ReadableSource, ReadableStream, ReadableStreamDefaultController,
-    StreamError, StreamResult, StreamTypeMarker,
+    ReadableStreamDefaultReader, StreamError, StreamResult, StreamTypeMarker,
 };
 
 type Controller = ReadableStreamDefaultController<u32>;
@@ -295,37 +302,261 @@ mod sizes {
         });
     }
 
-    /// The divergence recorded in `spec-divergences.md`: the spec does not measure this chunk.
-    #[test]
-    fn a_chunk_for_a_waiting_read_is_measured() {
-        struct Counting(Arc<AtomicUsize>);
-        impl QueuingStrategy<u32> for Counting {
-            fn size(&self, _chunk: &u32) -> usize {
-                self.0.fetch_add(1, SeqCst);
-                1
-            }
+    #[derive(Clone, Default)]
+    struct Counting(Arc<AtomicUsize>);
 
-            fn high_water_mark(&self) -> usize {
-                0
-            }
+    impl QueuingStrategy<u32> for Counting {
+        fn size(&self, _chunk: &u32) -> usize {
+            self.0.fetch_add(1, SeqCst);
+            1
         }
+
+        fn high_water_mark(&self) -> usize {
+            0
+        }
+    }
+
+    fn counted() -> (Push, Counting, ReadableStream<u32>) {
+        let (source, strategy) = (Push::default(), Counting::default());
+        let stream = ReadableStream::builder(source.clone())
+            .strategy(strategy.clone())
+            .spawn(spawn);
+        (source, strategy, stream)
+    }
+
+    #[test]
+    fn a_chunk_for_a_waiting_read_is_not_measured() {
         run(|| async {
-            let measured = Arc::new(AtomicUsize::new(0));
-            let source = Push::default();
-            let stream = ReadableStream::builder(source.clone())
-                .strategy(Counting(measured.clone()))
-                .spawn(spawn);
+            let (source, strategy, stream) = counted();
             let reader = stream.get_reader();
-            let mut read = Box::pin(reader.read());
-            assert!(futures::poll!(&mut read).is_pending());
             settle().await;
+            let read = reader.read();
 
             let controller = source.controller();
             controller.enqueue(7).unwrap();
-            assert_eq!(measured.load(SeqCst), 1);
-            assert_eq!(controller.desired_size(), Some(-1));
-            assert_eq!(timeout(read).await.unwrap(), Some(7));
+            assert_eq!(strategy.0.load(SeqCst), 0);
             assert_eq!(controller.desired_size(), Some(0));
+            assert_eq!(timeout(read).await.unwrap(), Some(7));
+        });
+    }
+
+    #[test]
+    fn a_read_counts_as_waiting_from_the_call() {
+        run(|| async {
+            let (source, strategy, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            // Neither polled nor seen by the stream's task.
+            let (first, second) = (reader.read(), reader.read());
+            let controller = source.controller();
+            controller.enqueue(1).unwrap();
+            controller.enqueue(2).unwrap();
+            controller.enqueue(3).unwrap();
+            assert_eq!(strategy.0.load(SeqCst), 1, "only the chunk that was queued");
+            assert_eq!(timeout(second).await.unwrap(), Some(2));
+            assert_eq!(timeout(first).await.unwrap(), Some(1));
+        });
+    }
+
+    #[test]
+    fn a_chunk_that_a_dropped_read_gives_back_is_measured_by_the_task() {
+        run(|| async {
+            let (source, strategy, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            let read = reader.read();
+            let controller = source.controller();
+            controller.enqueue(1).unwrap();
+            drop(read);
+            assert_eq!(strategy.0.load(SeqCst), 0, "not from the drop");
+            controller.enqueue(2).unwrap();
+            settle().await;
+            assert_eq!(strategy.0.load(SeqCst), 2);
+            assert_eq!(controller.desired_size(), Some(-2));
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(1));
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(2));
+        });
+    }
+
+    /// A chunk given back waits for the task to measure it. A read does not wait for that.
+    #[test]
+    fn a_read_takes_a_chunk_that_has_yet_to_be_measured() {
+        run(|| async {
+            let (source, strategy, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            let read = reader.read();
+            source.controller().enqueue(1).unwrap();
+            drop(read);
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(1));
+            assert_eq!(strategy.0.load(SeqCst), 0);
+        });
+    }
+
+    struct Panics;
+
+    impl QueuingStrategy<u32> for Panics {
+        fn size(&self, _chunk: &u32) -> usize {
+            panic!("no size")
+        }
+
+        fn high_water_mark(&self) -> usize {
+            1
+        }
+    }
+
+    const PANICKED: &str = "the queuing strategy's size() panicked";
+
+    /// Starts a read from inside `size()`.
+    struct ReadsFromSize;
+
+    type Reader = ReadableStreamDefaultReader<u32>;
+    type Read = Pin<Box<dyn Future<Output = StreamResult<Option<u32>>>>>;
+
+    // A strategy has to be `Send`, and the reader of a stream of `local` and its reads are not.
+    thread_local! {
+        static READER: RefCell<Option<Rc<Reader>>> = const { RefCell::new(None) };
+        static STARTED: RefCell<Option<Read>> = const { RefCell::new(None) };
+    }
+
+    impl QueuingStrategy<u32> for ReadsFromSize {
+        fn size(&self, _chunk: &u32) -> usize {
+            let reader = READER.take().expect("set before the enqueue");
+            STARTED.set(Some(Box::pin(reader.read())));
+            READER.set(Some(reader));
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn a_read_that_starts_inside_size_gets_the_chunk() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(ReadsFromSize)
+                .spawn(spawn);
+            READER.set(Some(Rc::new(stream.get_reader())));
+            settle().await;
+            let controller = source.controller();
+            controller.enqueue(1).unwrap();
+            assert_eq!(controller.desired_size(), Some(0));
+            let read = STARTED.take().expect("size() started one");
+            assert_eq!(timeout(read).await.unwrap(), Some(1));
+            drop(READER.take());
+        });
+    }
+
+    /// Starts a read and then cancels, from inside the `size()` that the stream's task calls for a
+    /// returned chunk.
+    struct CancelsFromSize;
+
+    impl QueuingStrategy<u32> for CancelsFromSize {
+        fn size(&self, _chunk: &u32) -> usize {
+            let reader = READER.take().expect("set before the drop");
+            STARTED.set(Some(Box::pin(reader.read())));
+            drop(reader.cancel(None));
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn a_cancel_while_a_returned_chunk_is_measured_ends_the_read_behind_it() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(CancelsFromSize)
+                .spawn(spawn);
+            let reader = Rc::new(stream.get_reader());
+            settle().await;
+            let first = reader.read();
+            let controller = source.controller();
+            controller.enqueue(1).unwrap();
+            controller.close().unwrap();
+            READER.set(Some(reader.clone()));
+            drop(first);
+            settle().await;
+            let read = STARTED.take().expect("size() started one");
+            assert_eq!(timeout(read).await, Ok(None));
+        });
+    }
+
+    // A waker has to be `Send`, which a controller of `local` is not.
+    thread_local! {
+        static WOKEN: RefCell<Option<Controller>> = const { RefCell::new(None) };
+    }
+
+    /// Enqueues from inside the wake of the read that the chunk before went to.
+    struct EnqueuesOnWake;
+
+    impl Wake for EnqueuesOnWake {
+        fn wake(self: Arc<Self>) {
+            let controller = WOKEN.take().expect("woken once");
+            controller.enqueue(2).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_waker_that_an_enqueue_runs_can_enqueue() {
+        run(|| async {
+            let (source, strategy, stream) = counted();
+            settle().await;
+            let reader = stream.get_reader();
+            let mut read = Box::pin(reader.read());
+            let controller = source.controller();
+            WOKEN.set(Some(controller.clone()));
+            let waker = Waker::from(Arc::new(EnqueuesOnWake));
+            let mut cx = Context::from_waker(&waker);
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+
+            controller.enqueue(1).unwrap();
+            assert_eq!(strategy.0.load(SeqCst), 1);
+            assert_eq!(timeout(read).await.unwrap(), Some(1));
+            assert_eq!(timeout(reader.read()).await.unwrap(), Some(2));
+        });
+    }
+
+    #[test]
+    fn a_panic_in_size_fails_the_stream_and_leaves_enqueue() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(Panics)
+                .spawn(spawn);
+            let reader = stream.get_reader();
+            settle().await;
+            let controller = source.controller();
+            let enqueue = AssertUnwindSafe(|| controller.enqueue(1));
+            assert!(catch_unwind(enqueue).is_err());
+
+            let error = timeout(reader.read()).await.unwrap_err();
+            assert_eq!(error.to_string(), PANICKED);
+            assert_eq!(timeout(reader.closed()).await, Err(error));
+            assert_eq!(controller.desired_size(), None);
+        });
+    }
+
+    #[test]
+    fn a_panic_in_size_for_a_returned_chunk_fails_the_stream() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone())
+                .strategy(Panics)
+                .spawn(spawn);
+            let reader = stream.get_reader();
+            settle().await;
+            let read = reader.read();
+            source.controller().enqueue(1).unwrap();
+            drop(read);
+            let error = timeout(reader.closed()).await.unwrap_err();
+            assert_eq!(error.to_string(), PANICKED);
         });
     }
 }
@@ -618,29 +849,6 @@ mod ready {
 #[cfg(feature = "send")]
 mod cancel_order {
     use super::*;
-    use std::{
-        future::Future,
-        pin::Pin,
-        task::{Context, Wake, Waker},
-    };
-
-    type Cancel = Pin<Box<dyn Future<Output = StreamResult<()>> + Send>>;
-
-    /// Runs `call` and then starts the cancel, from inside the task's poll that wakes it.
-    struct CallThenCancel {
-        controller: Controller,
-        call: fn(&Controller),
-        cancel: Mutex<Cancel>,
-    }
-
-    impl Wake for CallThenCancel {
-        fn wake(self: Arc<Self>) {
-            (self.call)(&self.controller);
-            let mut cancel = self.cancel.lock().unwrap();
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(cancel.as_mut().poll(&mut cx).is_pending());
-        }
-    }
 
     /// Returns the outcome of the cancel, and how often the source was cancelled. `queued` chunks
     /// are left in the queue when `call` runs.
@@ -651,27 +859,10 @@ mod cancel_order {
         for chunk in 0..=queued {
             source.controller().enqueue(chunk).unwrap();
         }
-        settle().await;
         let reader = stream.get_reader();
-        let reader = Arc::new(reader);
-        let canceller = reader.clone();
-        let waker = Arc::new(CallThenCancel {
-            controller: source.controller(),
-            call,
-            cancel: Mutex::new(Box::pin(async move { canceller.cancel(None).await })),
-        });
-        {
-            let task_waker = Waker::from(waker.clone());
-            let mut cx = Context::from_waker(&task_waker);
-            let mut read = Box::pin(reader.read());
-            assert!(read.as_mut().poll(&mut cx).is_pending());
-            settle().await;
-            assert_eq!(timeout(read).await.unwrap(), Some(0));
-        }
-        let outcome = timeout(std::future::poll_fn(|cx| {
-            waker.cancel.lock().unwrap().as_mut().poll(cx)
-        }))
-        .await;
+        assert_eq!(timeout(reader.read()).await.unwrap(), Some(0));
+        call(&source.controller());
+        let outcome = timeout(reader.cancel(None)).await;
         (outcome, source.cancels.load(SeqCst))
     }
 

@@ -13,10 +13,16 @@ use std::{rc::Rc, sync::Arc};
 /// A strategy that is chosen at run time goes in a `Box<dyn QueuingStrategy<T> + Send + Sync>`. An `Arc` or
 /// an `Rc` gives one strategy, with its state, to several streams.
 pub trait QueuingStrategy<T> {
-    /// The size of a chunk. Called when the chunk is enqueued, and again if a read or a pipe that was
-    /// given up puts it back.
+    /// The size of a chunk that is about to be queued. A writable stream queues every chunk. A readable
+    /// stream does not queue, or measure, one that goes straight to a waiting read, unless that read is
+    /// dropped and no other takes the chunk.
     ///
-    /// It may use the stream that the chunk is for, or another one.
+    /// It only measures: how often it is called depends on the readers, so it must give a chunk the
+    /// same size each time and have no side effects. It may use the stream that the chunk is for, or
+    /// another one.
+    ///
+    /// A panic in it errors the stream. It comes out of the call that was measuring, such as
+    /// `enqueue()` or `write()`, or ends the stream's task if that was.
     fn size(&self, chunk: &T) -> usize;
     /// The queued size at which the stream asks for no more. Read once, when the stream is built.
     fn high_water_mark(&self) -> usize;

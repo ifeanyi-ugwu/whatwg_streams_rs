@@ -146,8 +146,7 @@ mod readers_and_controllers {
             controller.enqueue(7).unwrap();
             settle().await;
 
-            let mut read = Box::pin(reader.read());
-            assert!(read.as_mut().now_or_never().is_none());
+            let read = reader.read();
             controller.error("late".into());
 
             assert_eq!(timeout(read).await, Ok(Some(7)));
@@ -266,40 +265,16 @@ mod fairness {
     }
 
     #[test]
-    fn a_readable_task_yields_within_a_backlog() {
-        run(|| async {
-            let (stream, controller, _, mut task) = started_stream();
-            let reader = stream.get_reader();
-            for chunk in 0..BACKLOG {
-                controller.enqueue(chunk).unwrap();
-            }
-            controller.error("boom".into());
-
-            let mut closed = Box::pin(reader.closed());
-            poll_once(&mut task);
-            assert!(
-                closed.as_mut().now_or_never().is_none(),
-                "one poll went through {BACKLOG} chunks"
-            );
-
-            spawn_local(task);
-            assert_eq!(timeout(closed).await.unwrap_err().to_string(), "boom");
-        });
-    }
-
-    #[test]
     fn a_read_does_not_wait_for_a_backlog() {
         run(|| async {
-            let (stream, controller, _, mut task) = started_stream();
+            let (stream, controller, _, task) = started_stream();
             let reader = stream.get_reader();
             for chunk in 0..BACKLOG {
                 controller.enqueue(chunk).unwrap();
             }
 
-            let mut read = Box::pin(reader.read());
-            assert!(read.as_mut().now_or_never().is_none());
-            poll_once(&mut task);
-            assert_eq!(read.now_or_never(), Some(Ok(Some(0))));
+            // Without a turn of the task.
+            assert_eq!(reader.read().now_or_never(), Some(Ok(Some(0))));
 
             spawn_local(task);
             controller.close().unwrap();
@@ -432,8 +407,7 @@ mod fairness {
             poll_once(&mut task);
 
             controller.error("boom".into());
-            let mut read = Box::pin(reader.read());
-            assert!(read.as_mut().now_or_never().is_none());
+            let read = reader.read();
 
             spawn_local(task);
             assert_eq!(timeout(read).await.unwrap_err().to_string(), "boom");

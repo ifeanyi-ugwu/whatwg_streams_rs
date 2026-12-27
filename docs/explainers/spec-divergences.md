@@ -228,42 +228,31 @@ item already taken would wait for it. It would also advance the iterator ahead o
 `a_tee_branch_reaches_the_end_before_the_other_starts` and
 `an_end_that_takes_a_pull_to_find_waits_for_room`.
 
-## 8. Default streams: a chunk for a waiting read is still measured
+## 8. Default streams: a reader on another thread can keep a fill loop going
 
-A `read()` is waiting, and the source enqueues a chunk for it. **Does the chunk count towards the
-queue?**
+A source pushes with `while controller.desired_size() > Some(0) { enqueue }`, and another thread reads.
+**Does the loop end?**
 
-| | `size()` | `desired_size()` right after `enqueue()` |
-| --- | --- | --- |
-| Spec | not called | unchanged |
-| This impl | called | lower by the chunk's size, until the stream's task hands the chunk over |
+A chunk that goes to a waiting read is not queued, not measured and not counted, as in the spec. In the
+spec no read can begin while such a loop runs, so the loop passes the reads that were waiting, fills the
+queue and ends.
 
-**Why the spec does not measure it:** `enqueue()` sees the waiting reads and gives the chunk to the
-first one on the spot, so the chunk never enters the queue.
+| | reads that begin during the loop |
+| --- | --- |
+| Spec | none, unless the loop awaits |
+| This impl | any that another thread makes |
 
-**Why this impl does:** the reads of a default stream wait inside its task, and a controller can be on
-another thread. `enqueue()` cannot tell whether a read will take the chunk. One may have been sent that
-the task has not seen yet, and one that the task has seen may have been dropped since. Counting the
-chunk until the task decides keeps `while desired_size() > Some(0) { enqueue }` from running past the
-mark. Byte streams keep their waiting reads beside the queue, behind one lock, and follow the spec.
-A default stream would need the same structure.
+**What it means for a source:** the loop goes on for as long as the reader keeps up. The queue gets no
+fuller than the mark, and the loop ends when the reader slows, cancels or goes. A source that reads from something
+fast should do a limited amount in each `pull()`, or `.await` now and then, so that it does not hold its
+thread. Byte streams behave the same.
 
-**What it means for a source:** once the chunk has been handed over its size comes off again, and the
-source is pulled as in the spec. Until then `desired_size()` can be lower than in the spec, for example
-`Some(-1)` at a mark of 0. A `size()` with side effects sees more calls.
+**A read can be dropped**, which the spec has no word for. Its chunk goes back to the queue, and if it
+had been handed over unmeasured, the stream's task measures it then.
 
-**What else is possible:**
-
-| option | effect | cost |
-| --- | --- | --- |
-| Keep the reads in the task (current) | `size()` runs, and `desired_size()` can be low for a moment | none |
-| Keep a count of waiting reads where `enqueue()` can see it | still wrong for a read that was dropped after it was counted | a second record of the reads, kept in step with the task's |
-| Put the queue and the waiting reads behind one lock, as byte streams do | follows the spec | most of the default stream's controller and task rewritten |
-
-**Verdict:** no chunk is lost, delayed or reordered, and the difference ends when the task runs. That
-does not pay for the rewrite. It is worth another look if a source needs an exact `desired_size()`, if
-a `size()` is costly or has side effects, or if the default stream's task is being restructured anyway.
-Pinned by `a_chunk_for_a_waiting_read_is_measured`.
+**Verdict:** this follows from the spec's rule and Rust's threads. Stopping the loop at the mark would
+count chunks that are not queued. Pinned by `a_chunk_for_a_waiting_read_is_not_measured` and
+`a_chunk_that_a_dropped_read_gives_back_is_measured_by_the_task`.
 
 ## 9. Transforms: cancelling the readable side stops the call in progress
 

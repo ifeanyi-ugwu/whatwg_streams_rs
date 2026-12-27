@@ -2,11 +2,11 @@ use super::super::byte_state::ByteRead;
 use super::super::platform::{MaybeSend, SharedPtr};
 use super::super::shared::{Release, StreamResult};
 use super::{
-    ByteStreamState, CancelRequest, ReadableStreamDefaultController, StreamCommand, StreamError,
+    ByteStreamState, CancelBytes, CancelRequest, ReadableStreamDefaultController, StreamError,
     StreamTypeMarker,
     byte::ByteStreamHandle,
-    controller::SharedState,
     reader::{PendingRead, ReadyState, ReadyWait, TaskRead},
+    state::SharedState,
 };
 use bytes::Bytes;
 use futures::{
@@ -17,7 +17,7 @@ use std::{future::Future, ops::Deref};
 
 /// The link to a stream's task and state that a stream, its reader and a pipe all act through.
 pub(super) struct ReadableHandle<T: MaybeSend + 'static, K: StreamTypeMarker> {
-    pub(super) command_tx: UnboundedSender<StreamCommand<T>>,
+    pub(super) command_tx: UnboundedSender<CancelBytes>,
     pub(super) controller: SharedPtr<K::Controller<T>>,
     /// Set for byte streams only.
     pub(super) byte_state: Option<ByteStreamHandle<T>>,
@@ -66,7 +66,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
             None => {
                 let ended = self.byte_stream().cancel();
                 self.command_tx
-                    .unbounded_send(StreamCommand::CancelBytes { ended, request })
+                    .unbounded_send(CancelBytes { ended, request })
                     .map_err(|_| StreamError::TaskDropped)
             }
         };
@@ -95,7 +95,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
             let read = ByteRead::chunk(byte_state.state().clone());
             return Ok(byte_state.pending(read));
         }
-        TaskRead::begin(&self.command_tx, self.default_shared()).map(PendingRead::Default)
+        TaskRead::begin(self.default_shared()).map(PendingRead::Default)
     }
 
     /// Reads when it is first polled. A pipe and a tee check first whether they still want a chunk, and a
@@ -119,7 +119,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
     pub(super) fn unread(&self, chunk: T) {
         match &self.byte_state {
             Some(byte_state) => byte_state.unread(chunk),
-            None => self.default_shared().unread(chunk, None),
+            None => self.default_shared().unread(chunk),
         }
     }
 
@@ -127,13 +127,7 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
     fn release_reads(&self, reader: &Release) {
         match &self.byte_state {
             Some(byte_state) => byte_state.state().release_reads(reader),
-            None => {
-                let after = self.default_shared().posted();
-                let reader = reader.clone();
-                let _task_gone = self
-                    .command_tx
-                    .unbounded_send(StreamCommand::ReleaseReads { after, reader });
-            }
+            None => self.default_shared().release_reads(reader),
         }
     }
 }

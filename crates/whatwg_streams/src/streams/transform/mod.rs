@@ -296,8 +296,8 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// readable strategy's sizes. Negative when it is over, `Some(0)` once closed, and `None`
     /// once errored.
     ///
-    /// A chunk counts from the moment [`enqueue`](Self::enqueue) returns. A chunk meant for a
-    /// `read()` that is already waiting counts too, until the readable side delivers it.
+    /// Only queued chunks count, and one that goes to a `read()` that is already waiting is not
+    /// queued.
     pub fn desired_size(&self) -> Option<isize> {
         self.readable_controller.desired_size()
     }

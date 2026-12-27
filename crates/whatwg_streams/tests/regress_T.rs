@@ -644,11 +644,7 @@ mod dropped_side {
             timeout(writer.write(7)).await.unwrap();
             drop(writer);
             settle().await;
-            {
-                let mut read = Box::pin(reader.read());
-                assert!(futures::poll!(&mut read).is_pending());
-                settle().await;
-            }
+            drop(reader.read());
             settle().await;
             assert_eq!(timeout(reader.ready()).await, Ok(()));
             assert_eq!(timeout(reader.read()).await, Ok(Some(7)));
