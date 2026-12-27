@@ -12,7 +12,7 @@ use whatwg_streams::Bytes;
 use whatwg_streams::local::{
     StreamResult, WritableSink, WritableStream, WritableStreamDefaultController,
 };
-use whatwg_streams_web::{ReadableStreamExt, abort_signal, from_js, js_value, stream_error};
+use whatwg_streams_web::{ReadableStreamExt, from_js, js_value, stream_error};
 
 /// What the table says a chunk is.
 trait Describe {
@@ -102,14 +102,10 @@ pub async fn png_transform_stream(
 
     let mut byte_log = WritableStream::builder(log("Fetch response stream")).spawn(spawn_local);
     let mut chunk_log = WritableStream::builder(log("PNG chunk stream")).spawn(spawn_local);
-    let options = || {
-        abort_signal(&signal)
-            .map(|signal| whatwg_streams::local::StreamPipeOptions::new().signal(signal))
-    };
     // Both are read to their ends: a bad PNG stops the parsing, and the download is still logged.
     let (bytes, chunks) = futures::join!(
-        bytes.pipe_to(&mut byte_log, Some(options()?)),
-        chunks.pipe_to(&mut chunk_log, Some(options()?)),
+        bytes.pipe_to(&mut byte_log, None),
+        chunks.pipe_to(&mut chunk_log, None),
     );
     bytes.and(chunks).map_err(js_value)
 }
