@@ -88,7 +88,10 @@ struct Inner<T> {
 /// What a change leaves to do once the lock is released. A waker or a destructor can come back to
 /// the stream.
 struct Effects<T> {
-    deliveries: Vec<(ReadCompletion<T>, ReadResult<T>)>,
+    /// The first of these has a place of its own: it is nearly always the only one, and a `Vec`
+    /// would allocate for every chunk.
+    delivery: Option<(ReadCompletion<T>, ReadResult<T>)>,
+    more_deliveries: Vec<(ReadCompletion<T>, ReadResult<T>)>,
     abandoned_reads: Vec<ReadCompletion<T>>,
     dropped: Vec<T>,
     /// Errors that the stream did not keep. An error is user code, and so is its destructor.
@@ -103,7 +106,8 @@ struct Effects<T> {
 impl<T> Default for Effects<T> {
     fn default() -> Self {
         Self {
-            deliveries: Vec::new(),
+            delivery: None,
+            more_deliveries: Vec::new(),
             abandoned_reads: Vec::new(),
             dropped: Vec::new(),
             errors: Vec::new(),
@@ -112,6 +116,15 @@ impl<T> Default for Effects<T> {
             wake_ready: false,
             wake_closed: false,
             shrank: false,
+        }
+    }
+}
+
+impl<T> Effects<T> {
+    fn send(&mut self, read: ReadCompletion<T>, result: ReadResult<T>) {
+        match self.delivery {
+            None => self.delivery = Some((read, result)),
+            Some(_) => self.more_deliveries.push((read, result)),
         }
     }
 }
@@ -127,6 +140,14 @@ impl<T> Inner<T> {
         !matches!(self.state, State::Readable)
             || self.pending_end.is_some()
             || self.cancel_requested
+    }
+
+    /// What a call that needs the task gets once it is gone.
+    fn error_without_task(&self) -> StreamError {
+        match &self.state {
+            State::Errored(error) => error.clone(),
+            State::Readable | State::Closed => StreamError::TaskDropped,
+        }
     }
 
     /// Which end the stream has come to or is coming to, as a refused controller call reports it.
@@ -148,6 +169,10 @@ impl<T> Inner<T> {
 
     /// Takes every dropped read out of the line.
     fn purge_all_abandoned_reads(&mut self, effects: &mut Effects<T>) {
+        // Rebuilding the line allocates, and there is rarely anything to take out.
+        if !self.reads.iter().any(|read| read.is_canceled()) {
+            return;
+        }
         for read in mem::take(&mut self.reads) {
             if read.is_canceled() {
                 effects.abandoned_reads.push(read);
@@ -186,7 +211,7 @@ impl<T> Inner<T> {
         // A read's pull steps ask for more, as an enqueue does (spec PullSteps).
         self.needs_pull = true;
         effects.wake_task = true;
-        effects.deliveries.push((read, Ok(Some(chunk))));
+        effects.send(read, Ok(Some(chunk)));
     }
 
     /// Hands chunks to waiting reads, oldest first, and ends a stream that has drained.
@@ -223,7 +248,7 @@ impl<T> Inner<T> {
                 State::Errored(error) => Err(error.clone()),
                 State::Readable | State::Closed => Ok(None),
             };
-            effects.deliveries.push((read, end));
+            effects.send(read, end);
         }
     }
 
@@ -296,6 +321,17 @@ impl<T> Inner<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TaskView {
+    pub(super) readable: bool,
+    /// The source's `cancel()` is to be run, or is running.
+    pub(super) cancelling: bool,
+    /// The task has yet to take the request.
+    pub(super) cancel_pending: bool,
+    /// A read gave a chunk back that is to be measured.
+    pub(super) returned: bool,
+}
+
 /// What the stream task, the controllers and the readers of one default stream share. Every call
 /// takes effect here, under one lock, when it is made. The task only drives the source.
 pub(super) struct SharedState<T> {
@@ -363,7 +399,8 @@ impl<T> SharedState<T> {
         loop {
             // A read that went away between the choice and the delivery gives its chunk back.
             let mut returned = Vec::new();
-            for (read, outcome) in effects.deliveries.drain(..) {
+            let first = effects.delivery.take().into_iter();
+            for (read, outcome) in first.chain(effects.more_deliveries.drain(..)) {
                 if let Err(Ok(Some(chunk))) = read.send(outcome) {
                     returned.push(chunk);
                 }
@@ -441,6 +478,9 @@ impl<T> SharedState<T> {
 
     /// Measures one chunk that a read gave back unmeasured. Returns whether there was one.
     pub(super) fn measure_returned(&self) -> bool {
+        if self.inner.lock().unmeasured.is_empty() {
+            return false;
+        }
         let taken = self.update(|inner, _| {
             // Once the stream has ended no size matters, and reads take the chunk as it is.
             if !matches!(inner.state, State::Readable) {
@@ -472,10 +512,7 @@ impl<T> SharedState<T> {
         let (completion, outcome) = oneshot::channel();
         let yields = self.update(|inner, effects| {
             if inner.task_gone {
-                return Err(match &inner.state {
-                    State::Errored(error) => error.clone(),
-                    State::Readable | State::Closed => StreamError::TaskDropped,
-                });
+                return Err(inner.error_without_task());
             }
             // Reads that time out during a long pull would otherwise pile up until it ends. Checked
             // only when the list is about to grow, which keeps the cost per read low.
@@ -547,7 +584,7 @@ impl<T> SharedState<T> {
         self.update(|inner, effects| {
             if inner.task_gone {
                 effects.errors.extend(request.reason);
-                return Err(StreamError::TaskDropped);
+                return Err(inner.error_without_task());
             }
             inner.cancel_requested = true;
             // Even a closed stream can hold a chunk that an abandoned read gave back, or get one
@@ -576,17 +613,23 @@ impl<T> SharedState<T> {
         })
     }
 
+    /// What the task has to know before it drives the source.
+    pub(super) fn view(&self) -> TaskView {
+        let inner = self.inner.lock();
+        TaskView {
+            readable: matches!(inner.state, State::Readable),
+            cancelling: inner.cancelling,
+            cancel_pending: inner.cancel_request.is_some(),
+            returned: !inner.unmeasured.is_empty(),
+        }
+    }
+
     pub(super) fn take_cancel_request(&self) -> Option<CancelRequest> {
         self.inner.lock().cancel_request.take()
     }
 
     pub(super) fn finish_cancel(&self) {
         self.inner.lock().cancelling = false;
-    }
-
-    /// Whether the source's `cancel()` is to be run, or is running.
-    pub(super) fn is_cancelling(&self) -> bool {
-        self.inner.lock().cancelling
     }
 
     /// Whether `cancel()` has been called.
@@ -601,7 +644,7 @@ impl<T> SharedState<T> {
             }
             for read in inner.reads.drain(..) {
                 let released = Err(StreamError::ReaderReleased);
-                effects.deliveries.push((read, released));
+                effects.send(read, released);
             }
         });
         reader.wake();
@@ -620,10 +663,6 @@ impl<T> SharedState<T> {
                 !inner.reads.is_empty() || (!inner.holds_chunks() && inner.ready_waiting > 0);
             has_room || is_awaited
         })
-    }
-
-    pub(super) fn is_readable(&self) -> bool {
-        matches!(self.inner.lock().state, State::Readable)
     }
 
     /// Closes a stream that nobody is left to read.

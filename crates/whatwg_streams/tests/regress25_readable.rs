@@ -734,7 +734,8 @@ mod sizes {
             drop(read);
             let error = timeout(reader.closed()).await.unwrap_err();
             assert_eq!(error.to_string(), PANICKED);
-            assert_eq!(timeout(reader.read()).await, Err(error));
+            assert_eq!(timeout(reader.read()).await, Err(error.clone()));
+            assert_eq!(timeout(reader.cancel(None)).await, Err(error));
         });
     }
 
