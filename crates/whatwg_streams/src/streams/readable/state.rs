@@ -514,8 +514,9 @@ impl<T> SharedState<T> {
             if inner.task_gone {
                 return Err(inner.error_without_task());
             }
-            // Reads that time out during a long pull would otherwise pile up until it ends. Checked
-            // only when the list is about to grow, which keeps the cost per read low.
+            // `serve` takes dropped reads off the front only. Behind one that still waits, reads that
+            // time out would pile up until the pull ends. Checked when the list is about to grow,
+            // which keeps the cost per read low.
             if inner.reads.len() == inner.reads.capacity() {
                 inner.purge_all_abandoned_reads(effects);
             }
@@ -777,5 +778,23 @@ impl<T> SharedState<T> {
             State::Closed => Some(0),
             State::Readable => Some(remaining_capacity(self.high_water_mark, inner.queued_size)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::CountQueuingStrategy;
+
+    /// The oldest read still waits, so nothing takes the dropped ones off the front of the line.
+    #[test]
+    fn dropped_reads_do_not_pile_up_behind_one_that_waits() {
+        let state = SharedState::<u32>::new(Box::new(CountQueuingStrategy::new(0)));
+        let _waiting = state.read().unwrap();
+        for _ in 0..1_000 {
+            drop(state.read().unwrap());
+        }
+        let in_line = state.inner.lock().reads.len();
+        assert!(in_line < 100, "{in_line} reads in line");
     }
 }

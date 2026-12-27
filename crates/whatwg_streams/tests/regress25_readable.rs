@@ -537,6 +537,41 @@ mod sizes {
     }
 
     #[test]
+    fn a_read_that_follows_an_end_inside_size_gets_that_end() {
+        run(|| async {
+            let ends: [(End, Result<Option<u32>, String>); 2] = [
+                (|reader| drop(reader.cancel(None)), Ok(None)),
+                (
+                    |_| {
+                        SOURCE
+                            .take()
+                            .expect("set with the reader")
+                            .error("boom".into())
+                    },
+                    Err("boom".into()),
+                ),
+            ];
+            END.set(None);
+            for (end, expected) in ends {
+                END.set(Some(end));
+                let _reader = while_measuring(|reader| {
+                    END.take().expect("set before")(reader);
+                    STARTED.set(Some(Box::pin(reader.read())));
+                })
+                .await;
+                let read = STARTED.take().expect("size() started one");
+                assert_eq!(timeout(read).await.map_err(|e| e.to_string()), expected);
+            }
+        });
+    }
+
+    type End = fn(&Reader);
+
+    thread_local! {
+        static END: RefCell<Option<End>> = const { RefCell::new(None) };
+    }
+
+    #[test]
     fn no_later_chunk_passes_one_that_is_being_measured() {
         run(|| async {
             let reader = while_measuring(|reader| {
