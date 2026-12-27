@@ -81,6 +81,11 @@ pub fn stop_button(
         })
         .into_js_value();
         let stop: &js_sys::Function = stop.unchecked_ref();
+        // A signal that has already fired sends no event.
+        if signal.aborted() {
+            listening = stop.call0(&JsValue::NULL).map(drop);
+            return;
+        }
         listening = button
             .add_event_listener_with_callback("click", stop)
             .and_then(|()| signal.add_event_listener_with_callback("abort", stop));

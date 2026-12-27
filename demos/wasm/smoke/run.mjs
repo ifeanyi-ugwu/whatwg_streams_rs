@@ -179,6 +179,29 @@ async function cancelledRandom(page, open, afterwards) {
   assert.equal(await lists(), shown, `no string is made after ${afterwards}`);
 }
 
+/** Reset during a run, a Cancel in the same task as Start, and a second whole run. */
+async function restartsRandom(page, open) {
+  await generate(page, open, 1);
+  await page.click('#reset');
+  await status(page, 'ready');
+  assert.equal(await page.locator('#output > *').count(), 0);
+
+  await page.evaluate(() => {
+    document.getElementById('start').click();
+    document.getElementById('cancel').click();
+  });
+  await status(page, 'cancelled');
+  await page.click('#reset');
+  await status(page, 'ready');
+
+  const began = Date.now();
+  await page.click('#start');
+  await page.locator('#output ul').first().locator('li').nth(1).waitFor();
+  assert.ok(Date.now() - began >= 1800, 'a string a second');
+  await page.getByRole('button', { name: 'Stop string generation' }).click();
+  await status(page, 'done');
+}
+
 const checks = {
   async 'simple-pump'(page, open) {
     const data = '/assets/tortoise.png';
@@ -186,9 +209,13 @@ const checks = {
     await open();
     await page.click('#start');
     await status(page, 'done');
-    const original = await page.locator('#output img').first().evaluate(pixels);
+    const first = page.locator('#output img').first();
+    await first.evaluate(image => image.decode());
+    const original = await first.evaluate(pixels);
     assert.ok(original[0] > 0, 'the original loaded');
     assert.deepEqual(await copy.evaluate(pixels), original);
+    assert.equal(await copy.evaluate(image => fetch(image.src).then(() => 'kept', () => 'revoked')),
+      'revoked');
 
     // Only the `fetch` that is pumped, not the request for the original picture.
     const onFetch = override => overrides.set(data, (response, body, type) =>
@@ -218,6 +245,7 @@ const checks = {
     await wait(500);
     await page.click('#cancel');
     await status(page, 'cancelled');
+    await wait(300);
     assert.equal(server.closedEarly, 1, 'the download is closed');
     assert.equal(await copy.count(), 0);
   },
@@ -241,18 +269,31 @@ const checks = {
 
     await cancelledRandom(page, open, 'Cancel');
     assert.equal(await read.locator('li').count(), 0);
+    await restartsRandom(page, open);
   },
 
   async 'simple-tee-example'(page, open) {
     const list = index => page.locator('#output ul').nth(index);
     await generate(page, open, 2);
+    // Which branch each line went to, in the order the lines were added.
+    await page.evaluate(() => {
+      window.order = [];
+      const [, ...branches] = document.querySelectorAll('#output ul');
+      branches.forEach((branch, index) => new MutationObserver(records =>
+        records.forEach(() => window.order.push(index)))
+        .observe(branch, { childList: true }));
+    });
     await page.getByRole('button', { name: 'Stop string generation' }).click();
     await status(page, 'done');
+    const order = await page.evaluate(() => window.order);
+    assert.ok(order.indexOf(1) < order.lastIndexOf(0) && order.indexOf(0) < order.lastIndexOf(1),
+      `the branches were read one after the other: ${order}`);
     const made = await texts(list(0));
     assert.deepEqual(await texts(list(1)), readLines(made));
     assert.deepEqual(await texts(list(2)), readLines(made));
 
     await cancelledRandom(page, open, 'Cancel');
+    await restartsRandom(page, open);
   },
 
   async 'simple-writer'(page, open) {

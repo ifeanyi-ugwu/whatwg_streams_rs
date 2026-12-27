@@ -52,20 +52,16 @@ wasm-pack test --node interop
 
 ## Run
 
-Serve this directory (a static server is required — ES module imports and service
-workers do not work over `file://`):
+The demos need a server: ES module imports and service workers do not work over `file://`.
 
 ```bash
-python3 -m http.server 8080
+./serve.py          # or ./serve.py 8081
 # gallery: http://localhost:8080/gallery/www/
 # others:  http://localhost:8080/
 ```
 
-Open the site at `http://localhost:8080/` (or `http://127.0.0.1:8080/`), **not** the
-`http://[::]:8080/` address the server may print. Service Workers and other secure-context
-features are only enabled on `localhost` / `127.0.0.1` / `[::1]`, not the `[::]` wildcard
-address — the `service-worker-stream` demo will report "Service Workers not supported"
-otherwise.
+It tells the browser not to reuse a file without asking, so a rebuild shows on the next load.
+Another static server works if it does the same.
 
 ## Test
 

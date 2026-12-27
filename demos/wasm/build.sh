@@ -25,4 +25,4 @@ for demo in grayscale-png png-chunks streaming-fetch-progress service-worker-str
   echo "==> $demo"
   (cd "$demo" && wasm-pack build --target web)
 done
-echo "Done. Serve from here with: python3 -m http.server 8080"
+echo "Done. Serve with: ./serve.py"
