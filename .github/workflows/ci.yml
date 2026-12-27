@@ -6,6 +6,8 @@ on:
       - "**"
       - "!docs/**"
       - "!**/*.md"
+      # A separate workspace, checked by gallery.yml.
+      - "!demos/wasm/**"
       # The crate README is the crates.io front page and holds the usage examples.
       - "crates/whatwg_streams/README.md"
   push:
@@ -14,6 +16,8 @@ on:
       - "**"
       - "!docs/**"
       - "!**/*.md"
+      # A separate workspace, checked by gallery.yml.
+      - "!demos/wasm/**"
       # The crate README is the crates.io front page and holds the usage examples.
       - "crates/whatwg_streams/README.md"
   workflow_dispatch:
@@ -61,14 +65,10 @@ jobs:
         if: steps.changes.outputs.untested == 'true'
         run: >-
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          --component rustfmt,clippy --target wasm32-unknown-unknown
+          --component rustfmt,clippy
 
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.untested == 'true'
-        with:
-          workspaces: |
-            .
-            demos/wasm
 
       - name: Format
         if: steps.changes.outputs.untested == 'true'
@@ -106,26 +106,6 @@ jobs:
       - name: Check the native demos
         if: steps.changes.outputs.untested == 'true'
         run: cargo check --locked --workspace --all-targets
-
-      # Run from demos/wasm, whose cargo config selects wasm32.
-      - name: Check the wasm demos
-        if: steps.changes.outputs.untested == 'true'
-        run: |
-          cd demos/wasm
-          cargo fmt --all --check
-          cargo check --locked --workspace
-          cargo clippy --locked -p whatwg_streams_web -p gallery --all-targets -- -D warnings
-
-      - name: Install wasm-pack
-        if: steps.changes.outputs.untested == 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack
-
-      # wasm-pack fetches the wasm-bindgen test runner that matches Cargo.lock.
-      - name: Test the browser stream bridge
-        if: steps.changes.outputs.untested == 'true'
-        run: (cd demos/wasm && wasm-pack test --node interop --locked)
 
       - name: Docs
         if: steps.changes.outputs.untested == 'true'
