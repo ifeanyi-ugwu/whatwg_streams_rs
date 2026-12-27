@@ -13,7 +13,7 @@ The entries are not generated from commit messages. A commit message describes o
 generated entry lists fixes to unreleased code and misses a breaking change whose commit has no `!`.
 
 A migration guide exists when a line or two per break is not enough to change code by. It is
-`docs/migrating-from-<the version being left>.md`, one for each breaking release. Once the release is out the guide is
+`docs/migrating-from-<the version being left>.md`. Once the release is out the guide is
 not renamed or deleted, because the README published on crates.io links to it.
 
 ## When to release, and the number
@@ -34,12 +34,15 @@ needs no release, because a dependent resolves its own versions.
 Publishing is run by hand from `main`, not by CI, so that pushing a tag cannot publish anything. The tag comes after
 publishing, so a tag always means that the version is on crates.io.
 
+Set `OLD` to the latest release and `V` to the one being made, where `M` is `N + 1`:
+
 ```sh
-OLD=0.1.0-alpha.N    # the latest release
-V=0.1.0-alpha.M      # the one being made, M = N + 1
+OLD=0.1.0-alpha.N
+V=0.1.0-alpha.M
 ```
 
-1. Update `main`, check that its CI passed, and create a branch.
+1. Update `main`, check that the last CI run on it passed (a merge that changes only docs has none), and create a
+   branch.
 2. Read `git log --first-parent v$OLD..` for changes that have no changelog line. Rename `[Unreleased]` to
    `[<version>] - <date>`, add an empty `[Unreleased]` above it, and update the links at the foot of the file. Write a
    migration guide if one is needed.
@@ -76,10 +79,12 @@ V=0.1.0-alpha.M      # the one being made, M = N + 1
    git tag -a "v$V" "$SHA" -m "whatwg_streams $V" && git push origin "v$V"
    ```
 
-9. Create the GitHub release. Leave out `--prerelease` from `0.1.0` on.
+9. Create the GitHub release. GitHub breaks a line wherever the notes do, so `perl` joins the wrapped lines. Leave
+   out `--prerelease` from `0.1.0` on.
 
    ```sh
    awk -v v="$V" 'index($0,"## [" v "]")==1{on=1;next} /^## /||/^\[[^]]+\]: /{on=0} on' CHANGELOG.md \
+     | perl -0pe 's/(?<=\S)\n(?!\n|#|- ) *(?=\S)/ /g' \
      | gh release create "v$V" --verify-tag --prerelease --title "$V" --notes-file -
    ```
 
