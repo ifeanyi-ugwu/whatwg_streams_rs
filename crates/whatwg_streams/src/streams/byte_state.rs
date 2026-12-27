@@ -19,6 +19,9 @@ use std::{
 ///
 /// No waker is woken and no chunk is dropped under that lock. Either can run user code that calls
 /// back into the stream.
+///
+/// The one other lock taken under it is that of a tee branch of this stream, to borrow a buffer and to
+/// give it back. A branch never takes its source's lock under its own.
 pub(crate) struct ByteStreamState {
     inner: Mutex<ByteInner>,
     ready_wakers: WakerSet,
@@ -122,14 +125,34 @@ enum ReadBuffer {
     Held(BytesMut),
     /// The source is filling it, through a `ByobRequest`.
     Lent,
+    /// The read is a byte tee's, which has no buffer of its own: the source is lent that of a read
+    /// waiting on a branch, when it asks.
+    Tee {
+        branches: [SharedPtr<ByteStreamState>; 2],
+        /// Whose buffer the source has.
+        loan: Option<Loan>,
+    },
+}
+
+/// A buffer of a tee branch's read.
+#[derive(Clone, Copy)]
+pub(crate) struct Loan {
+    /// 0 or 1, in the order that `tee()` returned the branches.
+    pub(crate) branch: usize,
+    pub(crate) read: u64,
 }
 
 impl ReadBuffer {
     fn held(self) -> Option<BytesMut> {
         match self {
             Self::Held(buffer) => Some(buffer),
-            Self::None | Self::Lent => None,
+            Self::None | Self::Lent | Self::Tee { .. } => None,
         }
+    }
+
+    /// Whether the source has the buffer, which the read then waits to get back.
+    fn is_lent(&self) -> bool {
+        matches!(self, Self::Lent | Self::Tee { loan: Some(_), .. })
     }
 }
 
@@ -141,11 +164,13 @@ enum Delivery {
         more: Vec<Chunk>,
         buffer: Option<BytesMut>,
     },
-    /// The buffer of the read `id`, with the first `len` bytes filled by the source.
+    /// The buffer that the source was lent for the read `id`, with the first `len` bytes filled.
     Filled {
         id: u64,
         buffer: BytesMut,
         len: usize,
+        /// Set if the buffer is a tee branch's.
+        loan: Option<Loan>,
     },
 }
 
@@ -157,6 +182,7 @@ impl Delivery {
                 id,
                 mut buffer,
                 len,
+                ..
             } => {
                 let bytes = buffer.split_to(len).freeze();
                 let place = Some((id, 0));
@@ -174,8 +200,16 @@ struct Effects {
     /// Wakers to drop without waking.
     spent: Vec<Waker>,
     discarded: Vec<Bytes>,
+    /// What giving a buffer back to a tee branch left to do, which also waits for this lock.
+    branches: Vec<(SharedPtr<ByteStreamState>, Changed)>,
     ready: bool,
     closed: bool,
+}
+
+/// What a change to one stream left to do.
+struct Changed {
+    effects: Effects,
+    shrank: bool,
 }
 
 /// How a read ended.
@@ -195,7 +229,7 @@ impl ByteInner {
         match self.state {
             State::Readable | State::Closing => false,
             // A read whose buffer is with the source waits to get it back.
-            State::Closed => self.queue.is_empty() && !matches!(read.buffer, ReadBuffer::Lent),
+            State::Closed => self.queue.is_empty() && !read.buffer.is_lent(),
             State::Errored(_) => true,
         }
     }
@@ -270,7 +304,7 @@ impl ByteInner {
             };
             let read = oldest.get_mut();
             // It cannot take bytes without its buffer, and no later read may overtake it.
-            if matches!(read.buffer, ReadBuffer::Lent) {
+            if read.buffer.is_lent() {
                 break;
             }
             let max = read.extent.max();
@@ -346,15 +380,34 @@ impl ByteInner {
         self.serve(effects);
     }
 
-    /// Gives a read back the buffer it lent to the source.
-    fn return_buffer(&mut self, id: u64, buffer: BytesMut, effects: &mut Effects) {
-        if let Some(read) = self.waiting.get_mut(&id)
-            && matches!(read.buffer, ReadBuffer::Lent)
-        {
-            read.buffer = ReadBuffer::Held(buffer);
-            if self.serve(effects) {
-                self.request_pull(effects);
+    /// Gives a read back the buffer it lent to the source. With `None` the read goes on without one.
+    ///
+    /// A tee branch's buffer is back with the branch before this returns. A later `lend_buffer` would
+    /// otherwise pass over the branch's read, and lend that of a read behind it.
+    fn return_buffer(&mut self, id: u64, buffer: Option<BytesMut>, effects: &mut Effects) {
+        let Some(read) = self.waiting.get_mut(&id) else {
+            return;
+        };
+        match &mut read.buffer {
+            ReadBuffer::Lent => {
+                read.buffer = buffer.map_or(ReadBuffer::None, ReadBuffer::Held);
             }
+            ReadBuffer::Tee { branches, loan } => {
+                let Some(Loan {
+                    branch,
+                    read: lender,
+                }) = loan.take()
+                else {
+                    return;
+                };
+                let branch = branches[branch].clone();
+                let changed = branch.take_back(lender, buffer);
+                effects.branches.push((branch, changed));
+            }
+            ReadBuffer::None | ReadBuffer::Held(_) => return,
+        }
+        if self.serve(effects) {
+            self.request_pull(effects);
         }
     }
 
@@ -421,12 +474,26 @@ impl ByteStreamState {
     }
 
     fn update<R>(&self, change: impl FnOnce(&mut ByteInner, &mut Effects) -> R) -> R {
+        let (result, changed) = self.change(change);
+        self.finish(changed);
+        result
+    }
+
+    /// Makes a change under the lock, and returns what is left to do once no lock is held.
+    fn change<R>(&self, change: impl FnOnce(&mut ByteInner, &mut Effects) -> R) -> (R, Changed) {
         let mut effects = Effects::default();
         let mut inner = self.inner.lock();
         let queued = inner.queued;
         let result = change(&mut inner, &mut effects);
         let shrank = inner.queued < queued;
         drop(inner);
+        (result, Changed { effects, shrank })
+    }
+
+    fn finish(&self, Changed { effects, shrank }: Changed) {
+        for (branch, changed) in effects.branches {
+            branch.finish(changed);
+        }
         if shrank {
             self.shrink_waker.wake();
         }
@@ -439,7 +506,6 @@ impl ByteStreamState {
         for waker in effects.wakers {
             waker.wake();
         }
-        result
     }
 
     pub(crate) fn desired_size(&self) -> Option<isize> {
@@ -518,7 +584,8 @@ impl ByteStreamState {
         });
     }
 
-    /// The buffer of the oldest waiting read whose buffer is not lent already, if it has one.
+    /// The buffer of the oldest waiting read whose buffer is not lent already, if it has one, along
+    /// with the id of that read.
     pub(crate) fn lend_buffer(&self) -> Option<(u64, BytesMut)> {
         let mut inner = self.inner.lock();
         // Bytes that are already queued come before any the source would write into the buffer.
@@ -526,17 +593,38 @@ impl ByteStreamState {
             return None;
         }
         let mut reads = inner.waiting.iter_mut();
-        let (id, read) = reads.find(|(_, read)| !matches!(read.buffer, ReadBuffer::Lent))?;
-        let ReadBuffer::Held(buffer) = &mut read.buffer else {
-            return None;
+        let (id, read) = reads.find(|(_, read)| !read.buffer.is_lent())?;
+        let buffer = match &mut read.buffer {
+            ReadBuffer::Held(buffer) => {
+                let buffer = mem::take(buffer);
+                read.buffer = ReadBuffer::Lent;
+                buffer
+            }
+            ReadBuffer::Tee { branches, loan } => {
+                let (branch, (lender, buffer)) = (0..)
+                    .zip(branches)
+                    .find_map(|(branch, state)| Some((branch, state.lend_buffer()?)))?;
+                *loan = Some(Loan {
+                    branch,
+                    read: lender,
+                });
+                buffer
+            }
+            ReadBuffer::None | ReadBuffer::Lent => return None,
         };
-        let buffer = mem::take(buffer);
-        read.buffer = ReadBuffer::Lent;
         Some((*id, buffer))
     }
 
+    /// Not generic, so that a return that leads to another, under a tee of a tee, compiles.
+    fn take_back(&self, id: u64, buffer: Option<BytesMut>) -> Changed {
+        let change = |inner: &mut ByteInner, effects: &mut Effects| {
+            inner.return_buffer(id, buffer, effects);
+        };
+        self.change(change).1
+    }
+
     pub(crate) fn return_buffer(&self, id: u64, buffer: BytesMut) {
-        self.update(|inner, effects| inner.return_buffer(id, buffer, effects));
+        self.update(|inner, effects| inner.return_buffer(id, Some(buffer), effects));
     }
 
     /// Spec ReadableByteStreamControllerRespond. A refused response leaves the read waiting.
@@ -555,8 +643,18 @@ impl ByteStreamState {
                     "respond() byte count exceeds the request buffer",
                 )),
                 _ => {
-                    let delivery = Delivery::Filled { id, buffer, len };
-                    if let Some(read) = inner.waiting.remove(&id) {
+                    let read = inner.waiting.remove(&id);
+                    let loan = match read.as_ref().map(|read| &read.buffer) {
+                        Some(ReadBuffer::Tee { loan, .. }) => *loan,
+                        _ => None,
+                    };
+                    let delivery = Delivery::Filled {
+                        id,
+                        buffer,
+                        len,
+                        loan,
+                    };
+                    if let Some(read) = read {
                         effects.wakers.extend(read.waker);
                         inner.delivered.insert(id, delivery);
                         inner.serve(effects);
@@ -567,7 +665,7 @@ impl ByteStreamState {
                     return Ok(());
                 }
             };
-            inner.return_buffer(id, buffer, effects);
+            inner.return_buffer(id, Some(buffer), effects);
             result
         })
     }
@@ -646,11 +744,12 @@ impl ByteStreamState {
     /// Lets the reads whose buffers the source still has go on without them.
     pub(crate) fn give_up_lent_buffers(&self) {
         self.update(|inner, effects| {
-            for read in inner.waiting.values_mut() {
-                if matches!(read.buffer, ReadBuffer::Lent) {
-                    read.buffer = ReadBuffer::None;
-                    effects.wakers.extend(read.waker.take());
-                }
+            let lent = inner
+                .waiting
+                .iter()
+                .filter(|(_, read)| read.buffer.is_lent());
+            for id in lent.map(|(id, _)| *id).collect::<Vec<_>>() {
+                inner.return_buffer(id, None, effects);
             }
             inner.serve(effects);
         });
@@ -712,6 +811,18 @@ impl ByteStreamState {
     }
 }
 
+/// What a [`ByteRead::for_tee`] read got.
+pub(crate) enum TeeRead {
+    /// The source wrote the first `len` bytes of a branch's buffer.
+    Filled {
+        loan: Loan,
+        buffer: BytesMut,
+        len: usize,
+    },
+    Chunk(Bytes),
+    End,
+}
+
 /// One read of a byte stream.
 ///
 /// It takes what is queued, or its place in line, when it is made. Dropping it gives that place up,
@@ -735,44 +846,78 @@ enum Progress {
 impl ByteRead {
     /// Reads one chunk.
     pub(crate) fn chunk(stream: SharedPtr<ByteStreamState>) -> Self {
-        Self::begin(stream, Extent::Chunk, None)
+        Self::begin(stream, Extent::Chunk, ReadBuffer::None)
     }
 
     /// Reads up to `max` bytes, for a buffer that is there when the read is polled.
     pub(crate) fn bytes(stream: SharedPtr<ByteStreamState>, max: usize) -> Self {
-        Self::begin(stream, Extent::Bytes(max), None)
+        Self::begin(stream, Extent::Bytes(max), ReadBuffer::None)
     }
 
     /// Reads into a buffer that the source may be lent.
     pub(crate) fn owned(stream: SharedPtr<ByteStreamState>, buffer: BytesMut) -> Self {
-        Self::begin(stream, Extent::Bytes(buffer.len()), Some(buffer))
+        Self::begin(
+            stream,
+            Extent::Bytes(buffer.len()),
+            ReadBuffer::Held(buffer),
+        )
     }
 
-    fn begin(
+    /// Reads one chunk for a tee, whose source can instead fill the buffer of a read that waits on
+    /// one of `branches`.
+    pub(crate) fn for_tee(
         stream: SharedPtr<ByteStreamState>,
-        extent: Extent,
-        mut buffer: Option<BytesMut>,
+        branches: [SharedPtr<ByteStreamState>; 2],
     ) -> Self {
+        let buffer = ReadBuffer::Tee {
+            branches,
+            loan: None,
+        };
+        Self::begin(stream, Extent::Chunk, buffer)
+    }
+
+    pub(crate) fn poll_tee(&mut self, cx: &mut Context<'_>) -> Poll<StreamResult<TeeRead>> {
+        Poll::Ready(Ok(match ready!(self.poll(cx))? {
+            Arrival::Delivered(Delivery::Filled {
+                buffer,
+                len,
+                loan: Some(loan),
+                ..
+            }) => TeeRead::Filled { loan, buffer, len },
+            Arrival::Delivered(delivery) => {
+                let chunk = delivery.into_chunks().next();
+                chunk.map_or(TeeRead::End, |chunk| TeeRead::Chunk(chunk.bytes))
+            }
+            Arrival::Eof(_) => TeeRead::End,
+        }))
+    }
+
+    fn begin(stream: SharedPtr<ByteStreamState>, extent: Extent, buffer: ReadBuffer) -> Self {
         let mut yields = false;
         let progress = stream.update(|inner, effects| {
+            let mut buffer = buffer;
             if let State::Errored(err) = &inner.state {
                 return Progress::Settled(Err(err.clone()));
             }
             if inner.queue.is_empty() && matches!(inner.state, State::Closed) {
-                return Progress::Settled(Ok(Arrival::Eof(buffer.take())));
+                return Progress::Settled(Ok(Arrival::Eof(buffer.held())));
             }
             let id = inner.next_read;
             inner.next_read += 1;
-            let progress = if inner.waiting.is_empty()
-                && let Some(delivery) = inner.take(id, extent, &mut buffer)
-            {
+            let at_once = inner.waiting.is_empty() && !inner.queue.is_empty();
+            let progress = if at_once
+                && let Some(delivery) = inner.take(
+                    id,
+                    extent,
+                    &mut mem::replace(&mut buffer, ReadBuffer::None).held(),
+                ) {
                 inner.close_if_drained(effects);
                 yields = inner.has_to_yield();
                 Progress::Settled(Ok(Arrival::Delivered(delivery)))
             } else {
                 let read = WaitingRead {
                     extent,
-                    buffer: buffer.take().map_or(ReadBuffer::None, ReadBuffer::Held),
+                    buffer,
                     waker: None,
                 };
                 inner.waiting.insert(id, read);

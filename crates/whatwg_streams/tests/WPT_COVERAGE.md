@@ -444,7 +444,7 @@ solely to satisfy them.
 branch and read into their own buffer — pinned by `byte_tee_branch_supports_byob_reader`.
 The branches default to a high-water mark of 0, as in the spec, so the source is read only while a branch
 is (`byte_tee_reads_nothing_before_a_branch_is_read`).
-Both branches drain the full content independently (they share each chunk as a `Bytes`), cancel-one
+Both branches drain the full content independently (they share each enqueued chunk as a `Bytes`), cancel-one
 keeps the other live, and canceling both fires the source's `cancel()` exactly once —
 covered by the byte-tee tests plus the generic tee suite in `readable/tee.rs` (the
 coordinator is shared between default and byte tee; it enqueues directly into each
@@ -452,7 +452,8 @@ branch's controller, which serves a parked read at once).
 
 The `TeeBuilder` terminal methods are split by pinning `K` to a concrete type (`DefaultStream` vs
 `ByteStream`), so no specialization is needed. The spec copies each chunk for the second branch
-(`CloneAsUint8Array`), because a BYOB read detaches its buffer. A `Bytes` is immutable, so the branches share it.
+(`CloneAsUint8Array`), because a BYOB read detaches its buffer. A `Bytes` is immutable, so the branches share an enqueued chunk, and copy
+only what the source wrote into a branch's buffer.
 The only untranslatable part is the JS-level buffer-aliasing assertions.
 
 ### `piping/pipe-through.any.js`
@@ -519,9 +520,9 @@ Each carries only the fact and the test here; the reasoning and illustrations li
 - **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
   counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
   `a_chunk_for_a_waiting_read_is_measured`.
-- **A byte `tee` does not lend a branch's BYOB buffer to the source.** The spec does. Here the source
-  sees no `byob_request()`, and the branches share one chunk. Pinned by
-  `a_byte_tee_lends_its_source_no_buffer`.
+- **A byte `tee` gives the other branch an enqueued chunk whole**, even when a smaller read is waiting. The
+  spec gives it the pieces that the waiting read's buffer took. Pinned by
+  `a_lent_buffer_does_not_cut_a_chunk_that_the_source_enqueues`.
 - **Dropping a writer rejects its waiting `ready()` and `closed()`.** In the spec only `releaseLock()` does, with a
   `TypeError` where `release_lock()` gives `StreamError::WriterReleased`. Pinned by `a_wait_fails_with_its_writer`.
 - **Dropping a reader rejects its waiting reads and ends the stream.** In the spec only `releaseLock()`

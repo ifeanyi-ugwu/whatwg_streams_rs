@@ -39,6 +39,10 @@ impl<T> ByteStreamHandle<T> {
         PendingRead::Byte(read, self.into_chunk)
     }
 
+    pub(super) fn chunk(&self, bytes: Bytes) -> T {
+        (self.into_chunk)(bytes)
+    }
+
     pub(super) fn unread(&self, chunk: T) {
         self.state.unread((self.into_bytes)(chunk));
     }
@@ -105,6 +109,10 @@ impl ReadableByteStreamController {
     /// the source to fill directly. Filling it and calling [`ByobRequest::respond`] delivers the
     /// bytes to the reader with no queue copy. Returns `None` when no such read is next in line, and
     /// the source should then [`enqueue`](Self::enqueue) as usual.
+    ///
+    /// Under a [`tee`](ReadableStream::tee) the buffer is that of a `read_owned` waiting on one of the
+    /// branches, while the tee is asking the source for bytes. A source cannot count on getting one,
+    /// and has to handle `None`.
     pub fn byob_request(&self) -> Option<ByobRequest> {
         let (read, buffer) = self.byte_state.lend_buffer()?;
         Some(ByobRequest {
@@ -219,8 +227,8 @@ impl ReadableStreamBYOBReader {
 
     /// Resolves when the next read does not have to wait for the source, as
     /// [`ReadableStreamDefaultReader::ready`](super::ReadableStreamDefaultReader::ready) does.
-    /// Waiting here asks the source for bytes, but lends it no buffer to fill:
-    /// [`byob_request`](ReadableByteStreamController::byob_request) returns `None`.
+    /// Waiting here asks the source for bytes, but lends it no buffer to fill, so it gives
+    /// [`byob_request`](ReadableByteStreamController::byob_request) nothing to return.
     pub fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<> {
         self.0.ready()
     }
@@ -309,7 +317,8 @@ impl ReadableStreamBYOBReader {
     ///
     /// If the reader cancels the stream while the source is still holding the buffer outside
     /// `pull`, an empty buffer comes back in its place, whether or not the stream had already
-    /// closed.
+    /// closed. A [`tee`](ReadableStream::tee) branch that is cancelled while the source holds its
+    /// buffer gets an empty one back even from inside `pull`.
     pub fn read_owned(
         &self,
         buf: BytesMut,

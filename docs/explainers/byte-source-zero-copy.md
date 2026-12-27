@@ -185,7 +185,7 @@ and picks per situation:
 | --- | --- |
 | No reader waiting | `byobRequest` is `null`; the source enqueues, bytes go in the queue. Fallback. |
 | Default reader | Dequeue from the queue (or, with `autoAllocateChunkSize`, the controller allocates the buffer). Queue is the backstop. |
-| tee (two readers) | `ReadableByteStreamTee` reads one chunk and `CloneAsUint8Array`s it for the second branch, then feeds each branch's own queue. A `Bytes` is immutable, so here both branches hold the same chunk. |
+| tee (two readers) | `ReadableByteStreamTee` reads one chunk and `CloneAsUint8Array`s it for the second branch, then feeds each branch's own queue. A `Bytes` is immutable, so here both branches hold a chunk that the source enqueued, and only one written into a lent buffer is copied. |
 | Backpressure | The queue + `desiredSize` — the same mechanism this library uses. |
 
 BYOB-direct (true source-to-consumer zero-copy) fires in one narrow situation:
@@ -200,10 +200,12 @@ on top.
 
 ## Does this library's fast path match JavaScript's?
 
-For `read_owned` on a stream that is not teed, yes. Split the behavior in two.
+For `read_owned`, yes, apart from
+[when a tee takes a branch's buffer](spec-divergences.md#11-byte-tees-a-branchs-buffer-leaves-it-only-when-the-source-asks).
+Split the behavior in two.
 
 The **fallback (queue) behavior matches** the spec. In every non-fast-path case
-(no reader, default reader, tee, backpressure), both are queue-mediated and both
+(no reader, default reader, backpressure), both are queue-mediated and both
 pay one copy on a BYOB read, copying from the queue into the consumer's buffer.
 That is what `read(&mut [u8])` does from `VecDeque<Bytes>` into the caller's slice.
 
@@ -212,16 +214,16 @@ same limitations — because the limitations are intrinsic to the problem, not t
 the implementation:
 
 - It serves only one BYOB consumer. The same bytes cannot be written directly into
-  two buffers at once. A tee here therefore lends its source no buffer. (The
-  single reader is guaranteed by `get_byob_reader(self)`, which consumes the stream.)
+  two buffers at once. A tee therefore lends its source the buffer of one branch
+  and copies for the other. (The single reader is guaranteed by
+  `get_byob_reader(self)`, which consumes the stream.)
 - It requires the queue to be empty. FIFO ordering means already-queued bytes
   must be delivered before freshly-pulled ones; if anything is queued, even a
   BYOB reader drains it first (copy), and only then can a fresh pull go direct.
 
 Neither the spec nor this implementation can escape those. This library uses the
-fast path in fewer places than the spec. `read(&mut [u8])` never lends its buffer, and
-a tee does not pass on the buffer of a branch
-([section 11 of the divergences](spec-divergences.md#11-byte-tees-a-branchs-byob-buffer-does-not-reach-the-source)).
+fast path in fewer places than the spec: `read(&mut [u8])` never lends its buffer, so neither does a
+tee branch that reads that way.
 A source that enqueues while its request is out also sees a different result
 ([section 4](spec-divergences.md#4-byte-streams-an-enqueue-does-not-take-a-lent-buffer-back)).
 The fast path is purely additive — the one situation where a copy is saved.
