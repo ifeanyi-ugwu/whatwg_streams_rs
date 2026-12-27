@@ -36,6 +36,15 @@ All of them:
 ./build.sh
 ```
 
+## Browser stream bridge
+
+[`interop/`](interop/) is the unpublished crate `whatwg_streams_web`. It converts browser streams
+to and from the streams of `whatwg_streams::local`. Its tests run in Node:
+
+```bash
+wasm-pack test --node interop
+```
+
 ## Run
 
 Serve this directory (a static server is required — ES module imports and service

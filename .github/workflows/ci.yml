@@ -110,7 +110,22 @@ jobs:
       # Run from demos/wasm, whose cargo config selects wasm32.
       - name: Check the wasm demos
         if: steps.changes.outputs.untested == 'true'
-        run: (cd demos/wasm && cargo fmt --all --check && cargo check --locked --workspace)
+        run: |
+          cd demos/wasm
+          cargo fmt --all --check
+          cargo check --locked --workspace
+          cargo clippy --locked -p whatwg_streams_web --all-targets -- -D warnings
+
+      - name: Install wasm-pack
+        if: steps.changes.outputs.untested == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      # wasm-pack fetches the wasm-bindgen test runner that matches Cargo.lock.
+      - name: Test the browser stream bridge
+        if: steps.changes.outputs.untested == 'true'
+        run: (cd demos/wasm && wasm-pack test --node interop --locked)
 
       - name: Docs
         if: steps.changes.outputs.untested == 'true'
