@@ -13,9 +13,7 @@ everything in it for wasm32. It holds:
 
 - [`gallery/`](gallery/): one crate with a module per demo, and the site under `gallery/www/`.
 - [`interop/`](interop/): the bridge between browser streams and the crate's.
-- [`smoke/`](smoke/): a test that drives every gallery demo in Chrome.
-- one crate per demo that is not part of the gallery, under `<name>/`, linked from `index.html`
-  here.
+- [`smoke/`](smoke/): a test that drives every demo in Chrome.
 
 All commands below run from this directory (`demos/wasm/`).
 
@@ -28,17 +26,8 @@ cargo install wasm-pack      # or: brew install wasm-pack
 
 ## Build
 
-The gallery and every other demo:
-
 ```bash
 ./build.sh
-```
-
-One demo outside the gallery:
-
-```bash
-cd <name>
-wasm-pack build --target web     # outputs ./pkg/
 ```
 
 ## Browser stream bridge
@@ -56,8 +45,7 @@ The demos need a server: ES module imports and service workers do not work over 
 
 ```bash
 ./serve.py          # or ./serve.py 8081
-# gallery: http://localhost:8080/gallery/www/
-# others:  http://localhost:8080/
+# open http://localhost:8080/
 ```
 
 It tells the browser not to reuse a file without asking, so a rebuild shows on the next load.
@@ -73,10 +61,10 @@ npm ci
 npm test
 ```
 
-`./build.sh gallery` is enough for the test. `.github/workflows/gallery.yml` runs both, with the
+`.github/workflows/gallery.yml` runs both, with the
 bridge's tests, on a change to the demos or the crate.
 
-## Adding a gallery demo
+## Adding a demo
 
 1. A module in `gallery/src/`, exporting `(output, signal) -> Result<(), JsValue>`.
 2. A page at `gallery/www/<id>/index.html`, copied from another demo's.
@@ -86,8 +74,6 @@ bridge's tests, on a change to the demos or the crate.
 Material copied or ported from the originals is listed in `gallery/www/assets/NOTICE.md`.
 
 ## Demos
-
-In the gallery:
 
 | Demo | Original | Shows |
 |------|----------|-------|
@@ -101,13 +87,8 @@ In the gallery:
 | `simple-writer` | MDN | A writer that waits on `ready()` before each byte |
 | `png-transform-stream` | MDN | `tee()`, and a transform from bytes to PNG chunks |
 | `grayscale-png` | MDN | A transform from a colour PNG to a gray one, a row at a time |
-
-Outside it:
-
-| Demo | Shows |
-|------|-------|
-| `streaming-fetch-progress` | Wrap a fetch body reader as a `ReadableSource` and count bytes |
-| `service-worker-stream` | A service worker streams a response; a Rust sink writes it to the DOM |
+| `fetch-progress` | WHATWG-linked | A download read chunk by chunk, with a slow transform that holds it back |
+| `service-worker` | WHATWG-linked | A custom source in a service worker, streaming a page |
 
 ## Notes
 

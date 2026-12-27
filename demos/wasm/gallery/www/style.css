@@ -16,4 +16,6 @@ td:nth-child(2) { white-space: nowrap; }
 .columns { display: flex; flex-wrap: wrap; gap: 2rem; }
 .columns > div { flex: 1; min-width: 16rem; }
 #output > button { margin-top: 1rem; }
+progress { display: block; width: 100%; }
+iframe { width: 100%; height: 24rem; border: 1px solid #ccc; }
 pre { overflow: auto; background: #f6f6f6; padding: 1rem; }

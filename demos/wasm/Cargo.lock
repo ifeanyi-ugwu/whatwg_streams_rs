@@ -75,17 +75,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fetch_progress_demo"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "whatwg_streams",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -439,16 +428,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "service_worker_stream"
-version = "0.1.0"
-dependencies = [
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "whatwg_streams",
 ]
 
 [[package]]

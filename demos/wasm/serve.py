@@ -18,6 +18,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".wasm": "application/wasm",
     }
 
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/gallery/www/")
+            self.end_headers()
+        else:
+            super().do_GET()
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
@@ -32,8 +40,7 @@ def handler(*args):
 
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
-    print(f"gallery: http://localhost:{port}/gallery/www/")
-    print(f"others:  http://localhost:{port}/")
+    print(f"gallery: http://localhost:{port}/")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

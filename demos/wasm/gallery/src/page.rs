@@ -62,13 +62,18 @@ pub fn append(
     Ok(element)
 }
 
+// The global function, which a window and a service worker both have.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = setTimeout, catch)]
+    fn set_timeout(callback: &js_sys::Function, milliseconds: i32) -> Result<JsValue, JsValue>;
+}
+
 /// Resolves, with nothing, after `milliseconds`.
 pub fn sleep(milliseconds: i32) -> Result<js_sys::Promise, JsValue> {
-    let window = web_sys::window().ok_or_else(|| js_sys::Error::new("there is no window"))?;
-    let mut failure = Ok(0);
+    let mut failure = Ok(JsValue::UNDEFINED);
     let woken = js_sys::Promise::new(&mut |resolve, _| {
-        failure =
-            window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, milliseconds);
+        failure = set_timeout(&resolve, milliseconds);
     });
     failure?;
     Ok(woken)

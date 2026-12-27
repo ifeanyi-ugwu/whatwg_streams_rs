@@ -2,10 +2,12 @@
 //! `(output, signal) -> Result<(), JsValue>`, which `www/shell.js` runs.
 
 mod append_child;
+mod fetch_progress;
 mod grayscale_png;
 mod page;
 mod png;
 mod png_transform_stream;
+mod service_worker;
 mod simple_pump;
 mod simple_random_stream;
 mod simple_tee_example;
