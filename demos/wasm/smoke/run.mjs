@@ -8,7 +8,11 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
-const root = fileURLToPath(new URL('../gallery/www', import.meta.url));
+// Served from demos/wasm, as the README says to, so that a path which climbs out of the
+// gallery's folder fails here too.
+const served = fileURLToPath(new URL('..', import.meta.url));
+const base = '/gallery/www';
+const root = join(served, base);
 const types = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
   '.wasm': 'application/wasm', '.json': 'application/json', '.rs': 'text/plain; charset=utf-8',
@@ -22,8 +26,8 @@ const server = createServer(async (request, response) => {
   let path = normalize(decodeURIComponent(new URL(request.url, 'http://localhost').pathname));
   if (path.endsWith('/')) path += 'index.html';
   try {
-    const body = await readFile(join(root, path));
-    const override = overrides.get(path);
+    const body = await readFile(join(served, path));
+    const override = overrides.get(path.replace(base, ''));
     const type = { 'content-type': types[extname(path)] ?? 'application/octet-stream' };
     if (override) return override(response, body, type);
     response.writeHead(200, type).end(body);
@@ -32,7 +36,7 @@ const server = createServer(async (request, response) => {
   }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const origin = `http://127.0.0.1:${server.address().port}`;
+const origin = `http://127.0.0.1:${server.address().port}${base}`;
 
 /** Sends `body` in pieces of `size` bytes, `delay` ms apart. `state.closedEarly` counts hang-ups. */
 const inPieces = (size, delay, state = {}) => (response, body, type) => {
