@@ -109,11 +109,11 @@ the spec's `[[pullAgain]]`.
 (`read_succeeds_when_dequeue_triggers_throwing_pull`): a read served from the committed queue
 resolves with that chunk even though the follow-up `pull()` it triggers throws — the error
 surfaces only via `closed()`, never retroactively failing the already-dequeued read. Already
-correct (the Read command sends the chunk before the pull gate fires); kept as a regression test.
+correct (the read takes the chunk at the call); kept as a regression test.
 
 `desiredSize` at the terminal transitions is covered and was fixed: closing an empty queue reports
 `0` (not `null`) and erroring reports `null`, read synchronously from inside `start()` — `close()`
-and `error()` set their request flags synchronously, so `desired_size()` reflects the transition in
+and `error()` take effect at the call, so `desired_size()` reflects the transition in
 the same frame (`default_controller_desired_size_when_closed_and_errored`). A close whose queue is
 still draining stays `readable`, keeping `HWM − queue` until it empties. `desired_size()` previously
 collapsed closed to `None`, the same divergence fixed for byte streams.
@@ -121,8 +121,8 @@ collapsed closed to `None`, the same divergence fixed for byte streams.
 `desired_size` drops with each `controller.enqueue()` and goes negative past the high-water mark
 (WPT `count-queuing-strategy-integration.any.js`), pinned by
 `desired_size_drops_with_each_enqueue` and `fill_to_desired_size_terminates` in
-`regress_R.rs`. A chunk meant for a `read()` that is already waiting is counted too, which is an
-accepted divergence, listed below. `floating-point-total-queue-size.any.js` is untranslatable for the same integer
+`regress_R.rs`. A chunk meant for a `read()` that is already waiting is neither measured nor
+counted (`a_chunk_for_a_waiting_read_is_not_measured` in `regress25_readable.rs`). `floating-point-total-queue-size.any.js` is untranslatable for the same integer
 reason: `QueuingStrategy::size(&T)` returns a `usize` and the queue total is wide enough to stay exact
 (`the_queue_total_does_not_wrap` in `regress25_readable.rs`), so the f64 precision drift and
 clamp-to-zero it exercises cannot arise. `constructor.any.js` is JS
@@ -517,9 +517,6 @@ Each carries only the fact and the test here; the reasoning and illustrations li
   `a_known_last_item_closes_the_stream_with_it`.
 - **`piping` aborts at once when its signal fires.** The spec first writes every chunk the pipe has
   read. Here the chunks still queued are rejected. Pinned by `a_signal_rejects_queued_writes_at_once`.
-- **`size()` runs for a chunk that goes to a waiting read of a default stream**, and `desired_size()`
-  counts the chunk until the stream's task hands it over. The spec does neither. Pinned by
-  `a_chunk_for_a_waiting_read_is_measured`.
 - **A byte `tee` gives the other branch an enqueued chunk whole**, even when a smaller read is waiting. The
   spec gives it the pieces that the waiting read's buffer took. Pinned by
   `a_lent_buffer_does_not_cut_a_chunk_that_the_source_enqueues`.

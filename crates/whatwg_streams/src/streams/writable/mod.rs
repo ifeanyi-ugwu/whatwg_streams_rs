@@ -10,12 +10,12 @@ pub use self::{
     writer::{TryEnqueueError, WritableStreamDefaultWriter},
 };
 
-use self::controller::Requests;
+use self::controller::{Failure, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
 use super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
 use super::shared::{
-    Release, StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
+    Release, SizePanicked, StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
 };
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
@@ -23,6 +23,7 @@ use futures::future::{self, poll_fn};
 use parking_lot::Mutex;
 use pin_project::pin_project;
 use std::future::Future;
+use std::mem;
 use std::task::{Context, Poll};
 
 type Completion = oneshot::Sender<StreamResult<()>>;
@@ -431,9 +432,26 @@ impl<T> WritableHandle<T> {
         Ok(settled(result))
     }
 
+    /// Calls `size()`. A panic in it errors the stream, and goes on.
+    fn measure(&self, chunk: &T) -> usize {
+        struct FailOnUnwind<'a>(&'a Requests);
+
+        impl Drop for FailOnUnwind<'_> {
+            fn drop(&mut self) {
+                let error = StreamError::other(SizePanicked);
+                let _task_gone = self.0.send(Failure::Error(error));
+            }
+        }
+
+        let guard = FailOnUnwind(&self.shared.requests);
+        let size = self.shared.strategy.size(chunk);
+        mem::forget(guard);
+        size
+    }
+
     /// Hands a chunk to the task, however full the queue is.
     fn submit_write(&self, chunk: T, completion: Option<Completion>) -> Result<(), Refused<T>> {
-        let size = self.shared.strategy.size(&chunk);
+        let size = self.measure(&chunk);
         let request = match self.shared.accept(size) {
             Ok(request) => request,
             Err(error) => return Err(Refused { chunk, error }),
@@ -449,7 +467,7 @@ impl<T> WritableHandle<T> {
     /// Hands a chunk to the task once the queue has any room. A caller that is woken and finds the room
     /// taken waits again.
     async fn enqueue_when_ready(&self, chunk: T) -> StreamResult<()> {
-        let size = self.shared.strategy.size(&chunk);
+        let size = self.measure(&chunk);
         let waiter = self.shared.ready_wakers.slot();
         let accept = || self.shared.accept_if_ready(size).transpose();
         let request = poll_fn(|cx| waiter.poll_until(cx, accept)).await?;
@@ -464,7 +482,7 @@ impl<T> WritableHandle<T> {
 
     /// Hands a chunk to the task if the queue has any room.
     fn try_enqueue(&self, chunk: T) -> Result<(), TryEnqueueError<T>> {
-        let size = self.shared.strategy.size(&chunk);
+        let size = self.measure(&chunk);
         let request = match self.shared.accept_if_ready(size) {
             Ok(Some(request)) => request,
             Ok(None) => return Err(TryEnqueueError::Full(chunk)),

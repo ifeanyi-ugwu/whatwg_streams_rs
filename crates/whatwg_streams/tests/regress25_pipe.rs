@@ -389,14 +389,17 @@ fn chunks_left_in_a_closed_source_still_wait_for_room() {
             let mut read = Box::pin(fast.read());
             assert_eq!(timeout(&mut read).await, Ok(Some(n)));
             let mut next = Box::pin(fast.read());
-            assert!(poll!(&mut next).is_pending());
-            settle().await;
-            let end = if n == 3 {
-                Poll::Ready(Ok(None))
+            // After the last chunk the end can be there already.
+            if n < 3 {
+                assert!(poll!(&mut next).is_pending());
+                settle().await;
+                assert!(
+                    poll!(&mut next).is_pending(),
+                    "the slow branch still holds {n}"
+                );
             } else {
-                Poll::Pending
-            };
-            assert_eq!(poll!(&mut next), end, "the slow branch still holds {n}");
+                assert_eq!(timeout(&mut next).await, Ok(None));
+            }
             drop(next);
             assert_eq!(timeout(slow.read()).await, Ok(Some(n)));
         }

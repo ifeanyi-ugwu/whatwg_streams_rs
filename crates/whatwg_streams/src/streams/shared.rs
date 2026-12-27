@@ -137,6 +137,18 @@ impl Release {
     }
 }
 
+/// What a stream fails with when its strategy's `size()` panics.
+#[derive(Debug)]
+pub(crate) struct SizePanicked;
+
+impl fmt::Display for SizePanicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the queuing strategy's size() panicked")
+    }
+}
+
+impl std::error::Error for SizePanicked {}
+
 /// Implements `Debug` with the name of the type alone. A derive would ask for `Debug` of the chunk, the
 /// source or the sink, and few of those have it.
 macro_rules! debug_by_name {

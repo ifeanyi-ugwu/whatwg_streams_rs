@@ -14,6 +14,14 @@ alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Break
   return `Some` under a tee. What the source writes there reaches that branch without a copy, and the other
   branch gets a copy no longer than the buffer.
 - Cancelling a byte tee branch while the source holds its buffer returns an empty buffer to that read.
+- A default stream hands a chunk to a waiting read inside `enqueue()`. It does not call `size()` for it,
+  and `desired_size()` does not count it. A `while desired_size() > Some(0)` loop goes on while a reader
+  on another thread keeps up.
+- A read of a default stream takes a queued chunk when `read()` is called, so an `error()` that follows
+  no longer takes it away, and its first poll can be ready. `close()`, `error()` and `cancel()` settle
+  the waiting reads before they return.
+- A panic in `size()` errors the stream, and still comes out of the call that measured. It used to leave the
+  stream open or, inside a source or sink call, end it with `TaskDropped`.
 
 ## [0.1.0-alpha.12] - 2026-12-26
 

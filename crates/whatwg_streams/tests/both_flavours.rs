@@ -299,7 +299,10 @@ fn two_branches_share_one_strategy() {
             .tee()
             .strategy(measured.clone())
             .spawn(tokio::spawn);
-        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        let one = one.get_reader();
+        // Queued, and so measured, before either branch is read.
+        assert_eq!(timeout(one.ready()).await, Ok(()));
+        assert_eq!(timeout(one.read()).await, Ok(Some(1)));
         assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
         assert_eq!(measured.0.load(Relaxed), 2);
 
@@ -309,7 +312,9 @@ fn two_branches_share_one_strategy() {
             .tee()
             .strategy(measured.clone())
             .spawn(spawn_local);
-        assert_eq!(timeout(one.get_reader().read()).await, Ok(Some(1)));
+        let one = one.get_reader();
+        assert_eq!(timeout(one.ready()).await, Ok(()));
+        assert_eq!(timeout(one.read()).await, Ok(Some(1)));
         assert_eq!(timeout(two.get_reader().read()).await, Ok(Some(1)));
         assert_eq!(measured.0.load(Relaxed), 2);
     });

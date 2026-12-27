@@ -413,6 +413,64 @@ mod readable {
     }
 }
 
+mod default_reads {
+    use super::*;
+    use futures::{channel::oneshot, executor::block_on};
+    use whatwg_streams::{ReadableSource, ReadableStream, ReadableStreamDefaultController};
+
+    struct Outside(Option<oneshot::Sender<ReadableStreamDefaultController<usize>>>);
+
+    impl ReadableSource<usize> for Outside {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableStreamDefaultController<usize>,
+        ) -> StreamResult<()> {
+            let _ = self.0.take().unwrap().send(controller.clone());
+            Ok(())
+        }
+    }
+
+    /// A read that is dropped as its chunk is handed to it gives the chunk back, and the next one
+    /// gets it before any later chunk.
+    #[test]
+    fn reads_dropped_as_chunks_arrive_lose_and_reorder_none() {
+        let (sender, controller) = oneshot::channel();
+        let (stream, task) = ReadableStream::builder(Outside(Some(sender))).prepare();
+        let task = thread::spawn(move || block_on(task));
+        let controller = block_on(controller).unwrap();
+        let producer = thread::spawn(move || {
+            for chunk in 0..ROUNDS {
+                controller.enqueue(chunk).unwrap();
+                spin_loop();
+            }
+            controller.close().unwrap();
+        });
+        let reader = stream.get_reader();
+        let mut next = 0;
+        for round in 0.. {
+            let mut read = Box::pin(reader.read());
+            // Every other read is polled once and dropped, whether or not its chunk has come.
+            let result = if round % 2 == 0 {
+                poll(&mut read)
+            } else {
+                Some(block_on(read))
+            };
+            match result.map(Result::unwrap) {
+                Some(Some(chunk)) => {
+                    assert_eq!(chunk, next);
+                    next += 1;
+                }
+                Some(None) => break,
+                None => {}
+            }
+        }
+        assert_eq!(next, ROUNDS);
+        producer.join().unwrap();
+        drop(reader);
+        task.join().unwrap();
+    }
+}
+
 mod byte_tee {
     use std::{
         hint::spin_loop,

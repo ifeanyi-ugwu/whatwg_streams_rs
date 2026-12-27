@@ -101,7 +101,7 @@ impl Requests {
         }
     }
 
-    fn send(&self, failure: Failure) -> StreamResult<()> {
+    pub(super) fn send(&self, failure: Failure) -> StreamResult<()> {
         let mut failures = self.0.failures.lock();
         if failures.task_gone {
             return Err(StreamError::TaskDropped);

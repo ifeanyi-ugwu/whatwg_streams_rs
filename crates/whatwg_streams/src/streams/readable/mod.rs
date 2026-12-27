@@ -5,6 +5,7 @@ mod handle;
 mod pipe;
 mod reader;
 mod sources;
+mod state;
 mod task;
 mod tee;
 
@@ -22,10 +23,10 @@ use super::{
 };
 
 use self::{
-    controller::SharedState, handle::ReadableHandle, reader::PendingRead, task::ReadableStreamTask,
+    handle::ReadableHandle, reader::PendingRead, state::SharedState, task::ReadableStreamTask,
 };
 use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, SharedPtr};
-use super::shared::{Release, StreamResult, debug_by_name};
+use super::shared::{StreamResult, debug_by_name};
 use crate::common::{ByteStream, DefaultStream};
 use futures::{
     channel::{mpsc::unbounded, oneshot},
@@ -38,13 +39,6 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamState {
-    Readable,
-    Closed,
-    Errored,
-}
 
 mod sealed {
     pub trait Sealed {}
@@ -129,30 +123,14 @@ pub trait ReadableSource<T: MaybeSend + 'static>: MaybeSend + 'static {
     }
 }
 
-/// What the handles ask of the stream's task. Only a default stream's reads go through it.
-enum StreamCommand<T> {
-    Read {
-        /// [`SharedState::posted`] when the read began.
-        after: u64,
-        completion: ReadCompletion<T>,
-    },
-    /// The reader is gone, and the reads it still had waiting go with it.
-    ReleaseReads {
-        /// [`SharedState::posted`] when it was released.
-        after: u64,
-        reader: Release,
-    },
-    /// For a byte stream, whose state has been cancelled already. That state says that the source is still
-    /// to be told, so nothing goes wrong if the task runs before this comes.
-    CancelBytes {
-        /// The outcome, if the stream had ended before. The source is not told then.
-        ended: Option<StreamResult<()>>,
-        request: CancelRequest,
-    },
+/// The one thing the handles send the stream's task: that a byte stream, whose state has been
+/// cancelled already, still has to tell its source. That state says so too, so nothing goes wrong if
+/// the task runs before this comes. A default stream only drops the sender.
+struct CancelBytes {
+    /// The outcome, if the stream had ended before. The source is not told then.
+    ended: Option<StreamResult<()>>,
+    request: CancelRequest,
 }
-
-/// A read of a default stream gets its chunk with the place that the chunk had among all of them.
-type ReadCompletion<T> = oneshot::Sender<StreamResult<Option<(T, u64)>>>;
 
 struct CancelRequest {
     reason: Option<StreamError>,

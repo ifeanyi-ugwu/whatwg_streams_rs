@@ -25,33 +25,14 @@ async fn transitions_to_closed_state_after_exhaustion() {
     let stream = ReadableStream::from_iterator(data.into_iter()).spawn(tokio::task::spawn_local);
     let reader = stream.get_reader();
 
-    assert!(
-        !reader
-            .0
-            .controller
-            .shared
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
-    assert!(
-        !reader
-            .0
-            .controller
-            .shared
-            .errored
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert_eq!(reader.0.controller.shared.ended(), None);
 
     while reader.read().await.unwrap().is_some() {}
 
     reader.closed().await.unwrap();
-    assert!(
-        reader
-            .0
-            .controller
-            .shared
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
+    assert_eq!(
+        reader.0.controller.shared.ended(),
+        Some(super::state::StreamEnd::Closed)
     );
 }
 
@@ -129,13 +110,9 @@ async fn propagates_source_errors() {
 
     let read_result = reader.read().await;
     assert!(read_result.is_err(), "Second read should propagate error");
-    assert!(
-        reader
-            .0
-            .controller
-            .shared
-            .errored
-            .load(std::sync::atomic::Ordering::Acquire)
+    assert_eq!(
+        reader.0.controller.shared.ended(),
+        Some(super::state::StreamEnd::Errored)
     );
 }
 

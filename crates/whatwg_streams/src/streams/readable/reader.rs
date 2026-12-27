@@ -2,12 +2,11 @@ use super::super::byte_state::ByteRead;
 use super::super::platform::{MaybeSend, SharedPtr};
 use super::super::shared::{StreamResult, WakerSlot, debug_by_name};
 use super::{
-    ByteStreamState, DefaultStream, ReadableStream, StreamCommand, StreamError, StreamTypeMarker,
-    controller::SharedState,
+    ByteStreamState, DefaultStream, ReadableStream, StreamError, StreamTypeMarker,
     handle::{LockedHandle, ReadableHandle},
+    state::{ReadOutcome, SharedState},
 };
 use bytes::Bytes;
-use futures::channel::{mpsc::UnboundedSender, oneshot};
 use std::{
     future::Future,
     mem,
@@ -18,7 +17,7 @@ use std::{
 /// A read in flight. Dropping it does not lose a chunk: one that has already reached this read goes
 /// back to its place in the queue, and one that has not stays there.
 pub(super) enum PendingRead<T> {
-    /// Served by the task of a default stream.
+    /// Of a default stream.
     Default(TaskRead<T>),
     /// Served from the state of a byte stream, whose chunks the function converts.
     Byte(ByteRead, fn(Bytes) -> T),
@@ -39,23 +38,19 @@ impl<T> Future for PendingRead<T> {
 
 /// It does not keep the stream alive, which goes with its last handle.
 pub(super) struct TaskRead<T> {
-    rx: oneshot::Receiver<StreamResult<Option<(T, u64)>>>,
+    outcome: ReadOutcome<T>,
     shared: SharedPtr<SharedState<T>>,
+    /// Its chunk is there, but it lets other tasks run at its first poll.
+    yields: bool,
 }
 
 impl<T> TaskRead<T> {
-    pub(super) fn begin(
-        command_tx: &UnboundedSender<StreamCommand<T>>,
-        shared: &SharedPtr<SharedState<T>>,
-    ) -> StreamResult<Self> {
-        let (completion, rx) = oneshot::channel();
-        let after = shared.posted();
-        command_tx
-            .unbounded_send(StreamCommand::Read { after, completion })
-            .map_err(|_| StreamError::TaskDropped)?;
+    pub(super) fn begin(shared: &SharedPtr<SharedState<T>>) -> StreamResult<Self> {
+        let (outcome, yields) = shared.read()?;
         Ok(Self {
-            rx,
+            outcome,
             shared: shared.clone(),
+            yields,
         })
     }
 }
@@ -64,9 +59,13 @@ impl<T> Future for TaskRead<T> {
     type Output = StreamResult<Option<T>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = ready!(Pin::new(&mut self.rx).poll(cx));
+        if mem::take(&mut self.yields) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let result = ready!(Pin::new(&mut self.outcome).poll(cx));
         let read = result.unwrap_or(Err(StreamError::TaskDropped))?;
-        Poll::Ready(Ok(read.map(|(chunk, _place)| chunk)))
+        Poll::Ready(Ok(read.map(|delivered| delivered.chunk)))
     }
 }
 
@@ -74,9 +73,9 @@ impl<T> Drop for TaskRead<T> {
     fn drop(&mut self) {
         // Closing first settles the race with a delivery: from here on the sender gets its chunk
         // back, unless the chunk is already in the channel.
-        self.rx.close();
-        if let Ok(Some(Ok(Some((chunk, place))))) = self.rx.try_recv() {
-            self.shared.unread(chunk, Some(place));
+        self.outcome.close();
+        if let Ok(Some(Ok(Some(chunk)))) = self.outcome.try_recv() {
+            self.shared.give_back(chunk);
         }
     }
 }

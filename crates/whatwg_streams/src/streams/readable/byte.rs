@@ -4,7 +4,7 @@ use super::super::shared::{REQUESTS_PER_POLL, StreamResult, debug_by_name};
 use super::handle::{LockedHandle, ReadableHandle};
 use super::reader::PendingRead;
 use super::{
-    ByteStream, ByteStreamState, CancelRequest, ReadableByteSource, ReadableStream, StreamCommand,
+    ByteStream, ByteStreamState, CancelBytes, CancelRequest, ReadableByteSource, ReadableStream,
     StreamError,
 };
 use bytes::{Bytes, BytesMut};
@@ -366,7 +366,7 @@ async fn unless_cancelled(
 /// they never wait for this task.
 struct ByteStreamTask<Source> {
     state: SharedPtr<ByteStreamState>,
-    command_rx: UnboundedReceiver<StreamCommand<Bytes>>,
+    command_rx: UnboundedReceiver<CancelBytes>,
 
     /// Absent while a `source_call` or the `cancel_call` has it, and once the stream has ended.
     source: Option<Source>,
@@ -384,7 +384,7 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
     fn new(
         mut source: Source,
         state: SharedPtr<ByteStreamState>,
-        command_rx: UnboundedReceiver<StreamCommand<Bytes>>,
+        command_rx: UnboundedReceiver<CancelBytes>,
     ) -> Self {
         let (guard, cancelled) = oneshot::channel();
         let mut controller = ReadableByteStreamController::new(state.clone());
@@ -448,7 +448,7 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                 return;
             }
             match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(StreamCommand::CancelBytes { ended, request })) => {
+                Poll::Ready(Some(CancelBytes { ended, request })) => {
                     match ended {
                         Some(result) => {
                             // The stream can end while a pull is still running. Dropping the pull
@@ -465,9 +465,6 @@ impl<Source: ReadableByteSource> ByteStreamTask<Source> {
                         }
                     }
                 }
-                Poll::Ready(Some(
-                    StreamCommand::Read { .. } | StreamCommand::ReleaseReads { .. },
-                )) => {}
                 Poll::Ready(None) => self.handles_dropped = true,
                 Poll::Pending => return,
             }

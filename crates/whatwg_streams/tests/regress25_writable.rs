@@ -5,6 +5,7 @@ mod support;
 use futures::FutureExt;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use support::{run, spawn, timeout};
@@ -632,5 +633,38 @@ mod order {
             let expected = if seen { Ok(()) } else { aborted() };
             assert_eq!(write, expected, "round {round}");
         }
+    }
+}
+
+/// A `size()` that panics errors the stream, and the panic comes out of the call that measured.
+#[test]
+fn a_panic_in_size_fails_the_stream_and_leaves_the_write() {
+    struct Panics;
+
+    impl whatwg_streams::QueuingStrategy<u32> for Panics {
+        fn size(&self, _chunk: &u32) -> usize {
+            panic!("no size")
+        }
+
+        fn high_water_mark(&self) -> usize {
+            1
+        }
+    }
+
+    let writes: [fn(&WritableStreamDefaultWriter<u32>); 3] = [
+        |writer| drop(writer.write(1)),
+        |writer| drop(writer.try_enqueue(1)),
+        |writer| drop(writer.enqueue_when_ready(1).now_or_never()),
+    ];
+    for write in writes {
+        run(move || async move {
+            let writer = WritableStream::builder(HeldSink(Probe::default()))
+                .strategy(Panics)
+                .spawn(spawn)
+                .get_writer();
+            assert!(catch_unwind(AssertUnwindSafe(|| write(&writer))).is_err());
+            let error = timeout(writer.closed()).await.unwrap_err();
+            assert_eq!(error.to_string(), "the queuing strategy's size() panicked");
+        });
     }
 }
