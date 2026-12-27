@@ -4,7 +4,7 @@ Changes to the `whatwg_streams` crate that its users can notice. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Alpha releases can contain breaking changes, and a requirement such as `"0.1.0-alpha.12"` also accepts later
-alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Breaking**.
+alphas and `0.1.0`. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Breaking**.
 
 ## [Unreleased]
 
@@ -18,18 +18,17 @@ alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Break
 - Cancelling a byte tee branch while the source holds its buffer returns an empty buffer to that read.
 - **Breaking:** a default stream hands a chunk to a waiting read inside `enqueue()`. It does not call `size()` for it,
   and `desired_size()` does not count it. A `while desired_size() > Some(0)` loop goes on while a reader
-  on another thread keeps up.
-- **Breaking:** a read of a default stream takes a queued chunk when `read()` is called, so an `error()` that follows
-  no longer takes it away, and its first poll can be ready. `close()`, `error()` and `cancel()` settle
-  the waiting reads before they return.
+  on another thread keeps up, so limit how much one `pull()` enqueues, or `.await` now and then.
+- A read of a default stream takes a queued chunk when `read()` is called, so its first poll can be ready.
+  `close()`, `error()` and `cancel()` settle the waiting reads before they return.
 - A panic in `size()` errors the stream, and still comes out of the call that measured. It used to leave the
   stream open or, inside a source or sink call, end it with `TaskDropped`. On a transform's readable
   side it errors both sides. On a transform's writable side the reads return what is queued and then fail
   with the same error, rather than with `WritableDropped`.
-- A writable or transform stream whose task ends early rejects waiting and later calls with the error that
-  had already failed the stream, such as from `controller.error()` or a `size()` that panicked, and so
-  does `cancel()` on a byte stream. They used to get `TaskDropped`, which they still get when nothing had
-  failed the stream.
+- **Breaking:** a stream whose task ends early rejects waiting and later calls with the error that had already
+  failed it, such as from `controller.error()` or a `size()` that panicked. On a byte stream only `cancel()`
+  changes. These calls used to get `TaskDropped`, which they still get when nothing had failed the stream, as
+  does the `abort()` whose reason failed it.
 
 ## [0.1.0-alpha.12] - 2026-12-26
 
