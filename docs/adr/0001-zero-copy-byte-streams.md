@@ -78,7 +78,7 @@ copy-everything `VecDeque<u8>` design was the *less* faithful part.
 | --- | --- | --- |
 | Default read granularity | Returns one queue entry per read | **More** faithful — the spec's `PullSteps` dequeues exactly one entry; the prior pool coalesced across enqueues |
 | BYOB read | Copies available bytes into caller's `&mut [u8]`, partial allowed | Unchanged — copy is intrinsic to a caller-owned destination |
-| `tee()` | Refcount-shares the same `Bytes` into both branches | Observably identical — see below |
+| `tee()` | Refcount-shares an enqueued `Bytes` into both branches, and copies what the source wrote into a lent buffer | Observably identical — see below |
 | Backpressure / desired size | `queueTotalSize = Σ chunk.len()`, `desiredSize = HWM − queueTotalSize` | Unchanged — byte-measured |
 | Source provides bytes | One enqueue-driven `pull`: enqueue chunks, `close()` for EOF | Spec's enqueue/transfer path; the auto-allocate path is redundant in Rust — see below |
 
@@ -92,6 +92,9 @@ is genuinely immutable shared memory, so refcount-sharing both branches yields
 the identical observable result — both see the same bytes, neither can corrupt
 the other — without the copy. The copy is elided because the type system
 guarantees what JS must enforce by copying.
+
+A buffer that a branch lent the source is a `BytesMut` that goes back to that
+branch's reader, so the other branch gets a copy, as in the spec.
 
 ### Pull: one enqueue-driven shape, not two
 
@@ -128,7 +131,7 @@ These invariants keep the implementation spec-compliant:
 
 Wins:
 
-- Enqueue, owned-chunk reads, and tee drop from 2–3 byte copies to zero
+- Enqueue, owned-chunk reads, and a tee of enqueued chunks drop from 2–3 byte copies to zero
   (move/refcount). Allocation churn (per-pull and per-read scratch `Vec`s) is
   eliminated on those paths.
 - Pipe-through is zero-copy without any writable-side change: `pipe_to` is
@@ -182,7 +185,7 @@ The WHATWG `ReadableByteStreamController` is itself a hybrid — a queue plus an
 opportunistic BYOB-direct path — and this implements both halves. The fast path's
 limits are intrinsic, not implementation choices, and hold here exactly as in the
 spec: it serves only one BYOB consumer (the same bytes cannot fill two buffers,
-which is why a tee lends its source none), and it requires an empty queue (FIFO). The single BYOB
+which is why a tee lends its source one branch's buffer and copies for the other), and it requires an empty queue (FIFO). The single BYOB
 reader is guaranteed by `get_byob_reader(self)`, which consumes the stream, so no extra gating is needed.
 
 `read_owned` supports pipelining: concurrent reads queue and are served in FIFO

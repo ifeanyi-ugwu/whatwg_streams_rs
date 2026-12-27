@@ -129,3 +129,8 @@ it to `Closed`. Nothing changes the state after `Closed` or `Errored`.
 A byte `tee` branch is a push source. Its `pull()` signals the coordinator and enqueues
 nothing, and the coordinator later enqueues into the branch from outside. That is the case
 described above as an idle source: one signal per request, then a wait.
+
+The coordinator's own read of the source has no buffer. When the source calls `byob_request()`, that
+read borrows one from a read waiting on a branch, and the buffer goes back to the branch's read if the
+request is dropped. Borrowing and giving back are the only places where one stream's lock is held
+while another's is taken, and the source's is always taken first.

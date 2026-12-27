@@ -8,6 +8,13 @@ alphas. `"=0.1.0-alpha.12"` holds them back. Breaking changes are marked **Break
 
 ## [Unreleased]
 
+### Changed
+
+- The source of a teed byte stream is lent the buffer of a branch's `read_owned`, so `byob_request()` can
+  return `Some` under a tee. What the source writes there reaches that branch without a copy, and the other
+  branch gets a copy no longer than the buffer.
+- Cancelling a byte tee branch while the source holds its buffer returns an empty buffer to that read.
+
 ## [0.1.0-alpha.12] - 2026-12-26
 
 Most programs written for `0.1.0-alpha.11` need changes, and some behaviour changes without a compiler error. The

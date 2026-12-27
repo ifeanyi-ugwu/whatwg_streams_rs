@@ -1,6 +1,7 @@
-//! A thread that finds a stream ended finds the call that ended it in place, whatever it does next.
+//! Calls on one stream from several threads.
 //!
-//! Each test makes that call on one thread. Another waits in a loop for its first visible effect, and then
+//! A thread that finds a stream ended finds the call that ended it in place, whatever it does next.
+//! Each test of that makes that call on one thread. Another waits in a loop for its first visible effect, and then
 //! acts and runs the stream's task, before the call has returned if it can.
 
 use futures::{FutureExt, future::BoxFuture};
@@ -409,5 +410,185 @@ mod readable {
                 },
             );
         }
+    }
+}
+
+mod byte_tee {
+    use std::{
+        hint::spin_loop,
+        sync::{
+            Arc, OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+    use whatwg_streams::{
+        BytesMut, ReadableByteSource, ReadableByteStreamController, ReadableStream,
+        ReadableStreamBYOBReader, StreamResult,
+    };
+
+    const BYTES: usize = 200_000;
+
+    fn byte(at: usize) -> u8 {
+        (at % 251) as u8
+    }
+
+    /// Sends `BYTES` bytes in turn through a lent buffer and as chunks of its own.
+    #[derive(Default)]
+    struct Source {
+        sent: usize,
+        pulls: usize,
+    }
+
+    impl ReadableByteSource for Source {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.pulls += 1;
+            let len = (1 + self.pulls % 13).min(BYTES - self.sent);
+            let request = (!self.pulls.is_multiple_of(3)).then(|| controller.byob_request());
+            let len = match request.flatten() {
+                Some(mut request) => {
+                    let len = len.min(request.len());
+                    for (at, slot) in request[..len].iter_mut().enumerate() {
+                        *slot = byte(self.sent + at);
+                    }
+                    request.respond(len)?;
+                    len
+                }
+                None => {
+                    let chunk: Vec<u8> = (self.sent..self.sent + len).map(byte).collect();
+                    controller.enqueue(chunk)?;
+                    len
+                }
+            };
+            self.sent += len;
+            if self.sent == BYTES {
+                controller.close()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Reads to the end, two reads at a time, dropping every seventh pair's second read before it is done.
+    async fn read_all(reader: ReadableStreamBYOBReader, size: usize) -> Vec<u8> {
+        let mut all = Vec::new();
+        for round in 0.. {
+            let buffer = |nth: usize| BytesMut::zeroed(1 + (round * size + nth) % 16);
+            let first = reader.read_owned(buffer(0));
+            let second = reader.read_owned(buffer(1));
+            let second = (round % 7 != 6).then_some(second);
+            let bytes = first.await.unwrap();
+            if bytes.is_empty() {
+                break;
+            }
+            all.extend_from_slice(&bytes);
+            if let Some(second) = second {
+                all.extend_from_slice(&second.await.unwrap());
+            }
+        }
+        all
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_byob_branches_get_every_byte_in_order() {
+        let expected: Vec<u8> = (0..BYTES).map(byte).collect();
+        for high_water_mark in [0, 1, 64] {
+            let (first, second) = ReadableStream::builder_bytes(Source::default())
+                .spawn(tokio::spawn)
+                .tee()
+                .high_water_mark(high_water_mark)
+                .spawn_parts(tokio::spawn, tokio::spawn, tokio::spawn);
+            let first = tokio::spawn(read_all(first.get_byob_reader(), 3));
+            let second = tokio::spawn(read_all(second.get_byob_reader(), 5));
+            let both = async { (first.await.unwrap(), second.await.unwrap()) };
+            let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+                .await
+                .unwrap_or_else(|_| panic!("stuck at {high_water_mark}"));
+            assert!(first == expected, "first branch at {high_water_mark}");
+            assert!(second == expected, "second branch at {high_water_mark}");
+        }
+    }
+
+    /// Keeps the controller, for threads of the test's own.
+    #[derive(Clone, Default)]
+    struct Handed(Arc<OnceLock<ReadableByteStreamController>>);
+
+    impl ReadableByteSource for Handed {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            self.0.set(controller.clone()).unwrap();
+            Ok(())
+        }
+
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    /// One thread numbers what it writes into the buffers it gets. Two others take buffers and give
+    /// them back unfilled, which must not let a later read's buffer be filled first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_buffer_given_back_is_still_the_first_to_be_filled() {
+        let source = Handed::default();
+        let (first, _second) = ReadableStream::builder_bytes(source.clone())
+            .spawn(tokio::spawn)
+            .tee()
+            .spawn(tokio::spawn);
+        let first = first.get_byob_reader();
+        while source.0.get().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let controller = source.0.get().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let returners: Vec<_> = (0..2)
+            .map(|_| {
+                let (controller, done) = (controller.clone(), done.clone());
+                thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        drop(controller.byob_request());
+                        spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let filler = {
+            let (controller, done) = (controller.clone(), done.clone());
+            thread::spawn(move || {
+                let mut next = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(mut request) = controller.byob_request() {
+                        request[..8].copy_from_slice(&next.to_le_bytes());
+                        request.respond(8).unwrap();
+                        next += 1;
+                    }
+                    spin_loop();
+                }
+            })
+        };
+
+        let number = |bytes: BytesMut| u64::from_le_bytes(bytes[..].try_into().unwrap());
+        let reads = async {
+            for round in 0..20_000u64 {
+                let one = first.read_owned(BytesMut::zeroed(8));
+                let other = first.read_owned(BytesMut::zeroed(8));
+                let one = number(one.await.unwrap());
+                let other = number(other.await.unwrap());
+                assert_eq!((one, other), (2 * round, 2 * round + 1));
+            }
+        };
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), reads).await;
+        done.store(true, Ordering::Relaxed);
+        for thread in returners {
+            thread.join().unwrap();
+        }
+        filler.join().unwrap();
+        outcome.expect("stuck");
     }
 }

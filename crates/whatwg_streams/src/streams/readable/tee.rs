@@ -1,4 +1,4 @@
-use super::super::byte_state::ByteStreamState;
+use super::super::byte_state::{ByteRead, ByteStreamState, Loan, TeeRead};
 use super::super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture, SharedPtr};
 use super::super::shared::{StreamResult, debug_by_name};
 use super::{
@@ -9,7 +9,7 @@ use super::{
 use crate::common::{
     BackpressureMode, ByteLengthQueuingStrategy, CountQueuingStrategy, QueuingStrategy,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{
     future::{Either, maybe_done, poll_fn, select},
     task::AtomicWaker,
@@ -30,6 +30,10 @@ use std::{
 // queue, so pulling is gated by the branches' real `desiredSize` — pull counts are
 // exact and backpressure is automatic. Each branch's `TeeSource` is a pure signal that
 // asks the coordinator for a chunk when the branch wants data.
+//
+// A byte tee also follows ReadableByteStreamTee in that the source can fill the buffer of a read on a
+// branch. The buffer leaves the branch only when the source asks for it with `byob_request()`, so a
+// read is held up no longer than it would be on the source itself.
 
 /// How a branch stopped taking chunks.
 enum Departure {
@@ -188,6 +192,20 @@ trait TeeBranch<T>: Clone {
     fn wake_on_room(&self, waker: &Waker);
     fn close(&self) -> StreamResult<()>;
     fn error(&self, error: StreamError);
+    /// The state of a byte branch, whose reads can lend the source a buffer.
+    fn byte_state(&self) -> Option<&SharedPtr<ByteStreamState>>;
+}
+
+/// What one read of the source gave.
+enum SourceRead<T> {
+    Chunk(T),
+    /// The source wrote the first `len` bytes of a branch's buffer.
+    Filled {
+        loan: Loan,
+        buffer: BytesMut,
+        len: usize,
+    },
+    End,
 }
 
 impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T> {
@@ -206,6 +224,9 @@ impl<T: MaybeSend + 'static> TeeBranch<T> for ReadableStreamDefaultController<T>
     fn error(&self, error: StreamError) {
         ReadableStreamDefaultController::error(self, error);
     }
+    fn byte_state(&self) -> Option<&SharedPtr<ByteStreamState>> {
+        None
+    }
 }
 
 impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
@@ -223,6 +244,9 @@ impl TeeBranch<Bytes> for SharedPtr<ByteStreamState> {
     }
     fn error(&self, error: StreamError) {
         ByteStreamState::error(self, error);
+    }
+    fn byte_state(&self) -> Option<&SharedPtr<ByteStreamState>> {
+        Some(self)
     }
 }
 
@@ -274,8 +298,8 @@ impl<T: MaybeSend + 'static> ReadableSource<T> for TeeSource<T> {
 }
 
 // A byte stream's tee yields byte (BYOB-capable) branches: the coordinator enqueues each
-// chunk into the branch's byte controller. The branches refcount-share one Bytes rather
-// than copying (the spec clones via CloneAsUint8Array because JS ArrayBuffers are
+// chunk into the branch's byte controller. The branches refcount-share a chunk that the
+// source enqueued rather than copying (the spec clones via CloneAsUint8Array because JS ArrayBuffers are
 // mutable; Bytes is immutable, so sharing is observably identical and safe — BYOB reads
 // copy into the caller's own buffer, never mutating the shared chunk).
 impl ReadableByteSource for TeeSource<Bytes> {
@@ -352,16 +376,18 @@ where
         }
     }
 
+    /// Marks what the branches asked so far as answered, and returns which of them have not left.
+    /// Called before the chunk goes out, so that a branch which wants another one after it is heard.
+    fn answer_demand(&self) -> [bool; 2] {
+        let mut state = self.shared.state.lock();
+        state.branches.each_mut().map(|branch| {
+            branch.wants_chunk = false;
+            branch.left.is_none()
+        })
+    }
+
     fn distribute_chunk(&self, chunk: T) {
-        let active = {
-            let mut state = self.shared.state.lock();
-            // This chunk answers what was asked so far. Cleared before the chunk goes out, so
-            // that a branch which wants another one after it is heard.
-            state.branches.each_mut().map(|branch| {
-                branch.wants_chunk = false;
-                branch.left.is_none()
-            })
-        };
+        let active = self.answer_demand();
         // Enqueue fails only if a branch is already closed or errored. Its TeeSource reports that it
         // has left, so nothing is recorded here.
         if active[0] {
@@ -370,6 +396,49 @@ where
         if active[1] {
             let _ = self.branches[1].enqueue(chunk);
         }
+    }
+
+    /// Passes on the `len` bytes that the source wrote into a branch's buffer: the buffer to the read
+    /// that lent it, and a copy to the other branch.
+    fn distribute_filled(&self, loan: Loan, mut buffer: BytesMut, len: usize) {
+        let active = self.answer_demand();
+        let (lender, other) = (loan.branch, 1 - loan.branch);
+        let chunk = |bytes| self.reader.0.byte_chunk(bytes);
+        let Some(state) = self.branches[lender]
+            .byte_state()
+            .filter(|_| active[lender])
+        else {
+            // Nothing reads the buffer any more, so its bytes can move.
+            buffer.truncate(len);
+            if active[other] {
+                let _ = self.branches[other].enqueue(chunk(buffer.freeze()));
+            }
+            return;
+        };
+        if active[other] {
+            let copy = Bytes::copy_from_slice(&buffer[..len]);
+            let _ = self.branches[other].enqueue(chunk(copy));
+        }
+        // Refused only if the branch has been cancelled or has failed since, and then its read has
+        // no use for the bytes.
+        let _ = state.respond(loan.read, buffer, len);
+    }
+
+    /// Reads the source once. With `may_fill`, the source of a byte tee can answer by filling a
+    /// branch's buffer.
+    async fn read_source(&self, may_fill: bool) -> StreamResult<SourceRead<T>> {
+        let branches = self.branches.each_ref().map(TeeBranch::byte_state);
+        let [Some(first), Some(second)] = branches.map(|state| state.filter(|_| may_fill)) else {
+            let chunk = self.reader.0.read().await?;
+            return Ok(chunk.map_or(SourceRead::End, SourceRead::Chunk));
+        };
+        let source = self.reader.0.byte_stream().clone();
+        let mut read = ByteRead::for_tee(source, [first.clone(), second.clone()]);
+        Ok(match poll_fn(|cx| read.poll_tee(cx)).await? {
+            TeeRead::Filled { loan, buffer, len } => SourceRead::Filled { loan, buffer, len },
+            TeeRead::Chunk(bytes) => SourceRead::Chunk(self.reader.0.byte_chunk(bytes)),
+            TeeRead::End => SourceRead::End,
+        })
     }
 
     fn close_branches(&self) {
@@ -468,13 +537,18 @@ where
 
             // The source may have nothing for a long time, or ever.
             let both_left = pin!(self.wait_until_both_left());
-            let read = pin!(self.reader.0.read());
+            let read = pin!(self.read_source(has_room));
             match select(both_left, read).await {
                 Either::Left(_) => break,
-                Either::Right((Ok(Some(chunk)), _)) if has_room => self.distribute_chunk(chunk),
+                Either::Right((Ok(SourceRead::Chunk(chunk)), _)) if has_room => {
+                    self.distribute_chunk(chunk);
+                }
                 // A closed source can still hold a chunk that an abandoned read gave back.
-                Either::Right((Ok(Some(chunk)), _)) => held = Some(chunk),
-                Either::Right((Ok(None), _)) => {
+                Either::Right((Ok(SourceRead::Chunk(chunk)), _)) => held = Some(chunk),
+                Either::Right((Ok(SourceRead::Filled { loan, buffer, len }), _)) => {
+                    self.distribute_filled(loan, buffer, len);
+                }
+                Either::Right((Ok(SourceRead::End), _)) => {
                     self.close_branches();
                     return Ok(());
                 }
@@ -781,6 +855,13 @@ impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     ///
     /// If the source fails, both branches fail at once and drop the chunks they still hold.
     ///
+    /// The source of a byte stream can fill the buffer of a `read_owned` waiting on a branch, which
+    /// [`byob_request`](super::ReadableByteStreamController::byob_request) gives it. What it writes there
+    /// goes to that read without a copy, and the other branch gets a copy, so neither gets more at a time
+    /// than the buffer holds. A chunk that the source enqueues instead reaches both branches whole. If
+    /// the source closes the stream while it holds the buffer, neither branch ends until it gives the
+    /// buffer back.
+    ///
     /// By default each branch has a high-water mark of 1 chunk, or of 0 for a byte stream, which is
     /// then read only while a branch is.
     pub fn tee(self) -> TeeBuilder<T, K> {
@@ -788,9 +869,8 @@ impl<T: MaybeSend + Clone + 'static, K: StreamTypeMarker> ReadableStream<T, K> {
     }
 }
 
-// Byte tee path: the coordinator reads Bytes chunks from the source and enqueues them
-// into both branches by refcount, identical to the default tee. The branches are built
-// as byte streams (BYOB-capable), so a consumer can `get_byob_reader()` on a branch.
+// Byte tee path: the branches are built as byte streams (BYOB-capable), so a consumer can
+// `get_byob_reader()` on a branch.
 impl ReadableStream<Bytes, ByteStream> {
     fn tee_inner_bytes(
         self,

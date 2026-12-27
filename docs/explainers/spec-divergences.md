@@ -319,33 +319,24 @@ controller and returns `Ok`:
 `terminate_during_cancel_errors_the_writable`, `terminate_during_cancel_rejects_it_during_a_write_too` and
 `an_error_after_the_cancel_still_fails_a_close_or_an_abort`.
 
-## 11. Byte tees: a branch's BYOB buffer does not reach the source
+## 11. Byte tees: a branch's buffer leaves it only when the source asks
 
-A BYOB read on a `tee()` branch offers a buffer. **Can the source write into it?**
+A tee branch has a BYOB read waiting with a 2-byte buffer. **When is that buffer the source's?**
 
-| | `byob_request()` in the source | how the bytes get into the branches |
+| | the read's buffer is taken | if the source enqueues 4 bytes without asking for it, the other branch gets |
 | --- | --- | --- |
-| Spec | the reading branch's buffer | written into that buffer, and copied for the other branch |
-| This impl | `None` | one chunk shared by both branches, and copied out by each BYOB read |
+| Spec | when the tee reads the source | 2 bytes, then 2 |
+| This impl | when the source calls `byob_request()` | one chunk of 4 bytes |
 
-**Why:** the tee reads the source with a plain `read()`, which lends no buffer. The chunk it gets is a
-`Bytes`, which is immutable, so both branches can hold the same one. The spec copies for the second
-branch because a JavaScript buffer can be changed by whoever holds it.
+**Why:** a read whose buffer is out waits to get it back. It cannot take bytes that an abandoned read
+gives back, and it fails if its reader is released after a cancel. Taking the buffer only on request
+keeps a teed read subject to that for no longer than a read of the source itself. A chunk that the
+source enqueued is a `Bytes`, which is immutable, so both branches hold the whole of it.
 
-**What else is possible:** the tee can read into the buffer of a branch that has a BYOB read waiting,
-and copy the result for the other one. That saves a copy on one branch, and lets the source skip
-allocating a chunk of its own. It adds cases that the tee does not have today:
-
-- the read is dropped while its buffer is with the source
-- either branch is cancelled or dropped during the read
-- the stream closes while the buffer is out
-
-**What it means for a source:** `byob_request()` returns `None` under a tee, as it does for a plain
-`read()`. A source has to handle that with `enqueue()`.
-
-**Verdict:** the bytes and their order are the same. One saved copy does not pay for the new cases. It
-is worth another look if the copy shows up in a profile. No public signature stands in the way. Pinned
-by `a_byte_tee_lends_its_source_no_buffer`.
+**What it means for a source and a reader:** `byob_request()` can lend the buffer of a read that began
+after the tee asked for bytes. The bytes and their order are the same, and the other branch can need
+fewer reads for them. Pinned by `a_read_that_begins_while_the_tee_waits_on_the_source_can_be_filled` and
+`a_lent_buffer_does_not_cut_a_chunk_that_the_source_enqueues`.
 
 ## 12. Readers: dropping one releases it, and ends the stream
 

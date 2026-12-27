@@ -704,35 +704,310 @@ mod cancel_order {
 
 mod byte_tee {
     use super::*;
-    use bytes::BytesMut;
+    use bytes::{Bytes, BytesMut};
+    use whatwg_streams::{ByobRequest, ByteStream};
 
-    /// The divergence recorded in `spec-divergences.md`: the spec lends the branch's buffer.
-    #[test]
-    fn a_byte_tee_lends_its_source_no_buffer() {
-        struct Source(Arc<Mutex<Vec<bool>>>);
-        impl ReadableByteSource for Source {
-            async fn pull(
-                &mut self,
-                controller: &mut ReadableByteStreamController,
-            ) -> StreamResult<()> {
-                let lent = controller.byob_request().is_some();
-                self.0.lock().unwrap().push(lent);
-                controller.enqueue(&b"ab"[..])
-            }
+    type Branch = ReadableStream<Bytes, ByteStream>;
+
+    /// Produces nothing by itself. The test answers through the controller it captures.
+    #[derive(Clone, Default)]
+    struct Manual {
+        controller: Arc<Mutex<Option<ReadableByteStreamController>>>,
+        cancels: Arc<AtomicUsize>,
+    }
+
+    impl Manual {
+        fn controller(&self) -> ReadableByteStreamController {
+            let controller = self.controller.lock().unwrap();
+            controller.clone().expect("start() has run")
         }
+
+        /// The buffer that the source has been lent.
+        fn request(&self) -> ByobRequest {
+            self.controller().byob_request().expect("a buffer is lent")
+        }
+
+        fn respond(mut request: ByobRequest, bytes: &[u8]) {
+            request[..bytes.len()].copy_from_slice(bytes);
+            request.respond(bytes.len()).unwrap();
+        }
+    }
+
+    impl ReadableByteSource for Manual {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            *self.controller.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
+            self.cancels.fetch_add(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    fn tee() -> (Manual, Branch, Branch) {
+        let source = Manual::default();
+        let (first, second) = ReadableStream::builder_bytes(source.clone())
+            .spawn(spawn)
+            .tee()
+            .spawn(spawn);
+        (source, first, second)
+    }
+
+    #[test]
+    fn what_the_source_writes_into_a_branchs_buffer_reaches_both_branches() {
         run(|| async {
-            let lent = Arc::new(Mutex::new(Vec::new()));
-            let (branch, _other) = ReadableStream::builder_bytes(Source(lent.clone()))
-                .spawn(spawn)
-                .tee()
-                .spawn(spawn);
-            let reader = branch.get_byob_reader();
-            let buf = timeout(reader.read_owned(BytesMut::zeroed(4)))
-                .await
-                .unwrap();
-            assert_eq!(buf.len(), 2);
-            let lent = lent.lock().unwrap();
-            assert!(!lent.is_empty() && !lent.contains(&true));
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let buf = BytesMut::zeroed(4);
+            let address = buf.as_ptr();
+            let read = first.read_owned(buf);
+            settle().await;
+            let request = source.request();
+            assert_eq!(request.len(), 4);
+            Manual::respond(request, b"ab");
+            let buf = timeout(read).await.unwrap();
+            assert_eq!((&buf[..], buf.as_ptr()), (&b"ab"[..], address));
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "ab");
+        });
+    }
+
+    #[test]
+    fn a_lent_buffer_does_not_cut_a_chunk_that_the_source_enqueues() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(2));
+            settle().await;
+            source.controller().enqueue(&b"abcd"[..]).unwrap();
+            assert_eq!(&timeout(read).await.unwrap()[..], b"ab");
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "abcd");
+            let rest = first.read_owned(BytesMut::zeroed(2));
+            assert_eq!(&timeout(rest).await.unwrap()[..], b"cd");
+        });
+    }
+
+    #[test]
+    fn a_source_that_drops_its_request_can_enqueue_instead() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            drop(source.request());
+            source.controller().enqueue(&b"ab"[..]).unwrap();
+            assert_eq!(&timeout(read).await.unwrap()[..], b"ab");
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "ab");
+        });
+    }
+
+    #[test]
+    fn a_read_dropped_while_its_buffer_is_lent_leaves_the_bytes_to_the_next_one() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            drop(read);
+            Manual::respond(request, b"ab");
+            settle().await;
+            let next = first.read_owned(BytesMut::zeroed(4));
+            assert_eq!(&timeout(next).await.unwrap()[..], b"ab");
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "ab");
+        });
+    }
+
+    #[test]
+    fn cancelling_the_branch_that_lent_leaves_the_bytes_to_the_other() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            timeout(first.cancel(None)).await.unwrap();
+            assert!(timeout(read).await.unwrap().is_empty());
+            Manual::respond(request, b"ab");
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "ab");
+            assert_eq!(source.cancels.load(SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn a_lent_buffer_outlives_the_other_branch() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let first = first.get_byob_reader();
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            drop(second);
+            settle().await;
+            Manual::respond(request, b"ab");
+            assert_eq!(&timeout(read).await.unwrap()[..], b"ab");
+        });
+    }
+
+    #[test]
+    fn cancelling_both_branches_cancels_a_source_that_holds_a_buffer() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            let (one, other) = (first.cancel(None), second.cancel(None));
+            let (one, other) = timeout(async { futures::join!(one, other) }).await;
+            assert_eq!((one, other), (Ok(()), Ok(())));
+            assert!(timeout(read).await.unwrap().is_empty());
+            assert_eq!(source.cancels.load(SeqCst), 1);
+            drop(request);
+        });
+    }
+
+    /// The end waits for the buffer, as a read of the source itself would.
+    #[test]
+    fn a_source_that_closes_while_lent_a_buffer_ends_both_branches_once_it_gives_it_back() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let mut read = std::pin::pin!(first.read_owned(BytesMut::zeroed(4)));
+            let mut other = std::pin::pin!(second.read());
+            settle().await;
+            let request = source.request();
+            source.controller().close().unwrap();
+            settle().await;
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert!(futures::poll!(other.as_mut()).is_pending());
+            request.respond(0).unwrap();
+            assert!(timeout(read).await.unwrap().is_empty());
+            assert_eq!(timeout(other).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_source_error_fails_both_branches_while_it_holds_a_buffer() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_reader());
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            source.controller().error("boom".into());
+            assert_eq!(timeout(read).await.unwrap_err().to_string(), "boom");
+            assert_eq!(
+                timeout(second.read()).await.unwrap_err().to_string(),
+                "boom"
+            );
+            drop(request);
+        });
+    }
+
+    #[test]
+    fn releasing_a_reader_while_its_buffer_is_lent_leaves_the_bytes_in_the_branch() {
+        run(|| async {
+            let (source, first, _second) = tee();
+            let first = first.get_byob_reader();
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let request = source.request();
+            let first = first.release_lock().get_reader();
+            assert_eq!(timeout(read).await, Err(StreamError::ReaderReleased));
+            Manual::respond(request, b"ab");
+            assert_eq!(timeout(first.read()).await.unwrap().unwrap(), "ab");
+        });
+    }
+
+    #[test]
+    fn two_byob_readers_get_the_same_bytes() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_byob_reader(), second.get_byob_reader());
+            for bytes in [&b"ab"[..], b"cd"] {
+                let one = first.read_owned(BytesMut::zeroed(4));
+                let other = second.read_owned(BytesMut::zeroed(4));
+                settle().await;
+                Manual::respond(source.request(), bytes);
+                assert_eq!(&timeout(one).await.unwrap()[..], bytes);
+                assert_eq!(&timeout(other).await.unwrap()[..], bytes);
+            }
+        });
+    }
+
+    /// The second read's buffer stays with it until the source asks for one.
+    #[test]
+    fn a_waiting_read_gets_bytes_that_a_dropped_read_gives_back() {
+        run(|| async {
+            let (source, first, _second) = tee();
+            let first = first.get_byob_reader();
+            let dropped = first.read_owned(BytesMut::zeroed(4));
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            source.controller().enqueue(&b"ab"[..]).unwrap();
+            settle().await;
+            drop(dropped);
+            assert_eq!(&timeout(read).await.unwrap()[..], b"ab");
+        });
+    }
+
+    #[test]
+    fn a_read_that_a_cancel_ended_survives_the_release_of_its_reader() {
+        run(|| async {
+            let (_source, first, _second) = tee();
+            let first = first.get_byob_reader();
+            let read = first.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            let cancel = first.cancel(None);
+            drop(first.release_lock());
+            timeout(cancel).await.unwrap();
+            assert!(timeout(read).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_read_that_begins_while_the_tee_waits_on_the_source_can_be_filled() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (first, second) = (first.get_reader(), second.get_byob_reader());
+            let plain = first.read();
+            settle().await;
+            assert!(source.controller().byob_request().is_none());
+            let read = second.read_owned(BytesMut::zeroed(4));
+            settle().await;
+            Manual::respond(source.request(), b"ab");
+            assert_eq!(&timeout(read).await.unwrap()[..], b"ab");
+            assert_eq!(timeout(plain).await.unwrap().unwrap(), "ab");
+        });
+    }
+
+    #[test]
+    fn a_buffer_passes_through_a_tee_of_a_tee() {
+        run(|| async {
+            let (source, first, second) = tee();
+            let (inner, other) = first.tee().spawn(spawn);
+            let (inner, other) = (inner.get_byob_reader(), other.get_reader());
+            let second = second.get_reader();
+            let buf = BytesMut::zeroed(4);
+            let address = buf.as_ptr();
+            let read = inner.read_owned(buf);
+            settle().await;
+            drop(source.request());
+            Manual::respond(source.request(), b"ab");
+            let buf = timeout(read).await.unwrap();
+            assert_eq!((&buf[..], buf.as_ptr()), (&b"ab"[..], address));
+            assert_eq!(timeout(other.read()).await.unwrap().unwrap(), "ab");
+            assert_eq!(timeout(second.read()).await.unwrap().unwrap(), "ab");
         });
     }
 }

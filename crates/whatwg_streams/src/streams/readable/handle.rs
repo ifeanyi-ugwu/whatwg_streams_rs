@@ -8,6 +8,7 @@ use super::{
     controller::SharedState,
     reader::{PendingRead, ReadyState, ReadyWait, TaskRead},
 };
+use bytes::Bytes;
 use futures::{
     channel::{mpsc::UnboundedSender, oneshot},
     future::{Either, poll_fn},
@@ -39,6 +40,11 @@ impl<T: MaybeSend + 'static, K: StreamTypeMarker> ReadableHandle<T, K> {
 
     pub(super) fn byte_stream(&self) -> &SharedPtr<ByteStreamState> {
         self.byte_handle().state()
+    }
+
+    /// A byte stream's bytes, as its chunk type.
+    pub(super) fn byte_chunk(&self, bytes: Bytes) -> T {
+        self.byte_handle().chunk(bytes)
     }
 
     pub(super) fn closed(&self) -> impl Future<Output = StreamResult<()>> + use<T, K> {
