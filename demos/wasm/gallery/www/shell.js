@@ -58,7 +58,8 @@ async function load() {
     })
     .catch(error => { code.textContent = message(error); });
 
-  const wasm = await import('../pkg/gallery.js');
+  // Unlike `fetch`, `import()` resolves against this script's folder, not the page's.
+  const wasm = await import('./pkg/gallery.js');
   await wasm.default();
   if (typeof wasm[demo.run] !== 'function') throw new Error(`the module has no ${demo.run}`);
   return wasm[demo.run];
