@@ -320,3 +320,47 @@ async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
         })
         .await;
 }
+
+/// A sink whose transform task is gone, on a writable side that has failed. Through a whole stream
+/// the sink would have to send to the task in the moment after it dies.
+#[tokio::test]
+async fn a_command_that_cannot_be_sent_fails_with_the_writable_sides_error() {
+    let (transform_tx, transform_rx) = unbounded::<TransformCommand<u32>>();
+    drop(transform_rx);
+    let (_started, started) = oneshot::channel();
+    // Its task stays alive, so the error is still on its way to it, as `failure()` reports.
+    let (writable, _task) = WritableStream::builder(Discards).prepare();
+    let writable_controller = writable.controller().clone();
+    writable_controller.error("boom".into());
+    let shared = SharedPtr::new(OnceLock::new());
+    let _ = shared.set(SharedPtr::new(Shared {
+        backpressure: Backpressure::new(1),
+        writable_controller: writable_controller.clone(),
+        writable_error: std::sync::Mutex::new(None),
+        finished: std::sync::Mutex::new(None),
+        writable_task_ended: AtomicBool::new(false),
+        enqueue_refused: AtomicBool::new(false),
+        writable_gone_waker: futures::task::AtomicWaker::new(),
+    }));
+    let mut sink = TransformWritableSink::new(transform_tx, started, shared);
+    let mut controller = WritableStreamDefaultController::clone(&writable_controller);
+
+    let written = sink.write(1, &mut controller).await;
+    assert_eq!(written.map_err(|e| e.to_string()), Err("boom".into()));
+    // The sink never reports on an abort it could not send.
+    assert_eq!(sink.abort(None).await, Err(StreamError::TaskDropped));
+    let closed = sink.close().await;
+    assert_eq!(closed.map_err(|e| e.to_string()), Err("boom".into()));
+}
+
+struct Discards;
+
+impl WritableSink<u32> for Discards {
+    async fn write(
+        &mut self,
+        _chunk: u32,
+        _controller: &mut WritableStreamDefaultController,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
+}

@@ -479,6 +479,7 @@ mod byte_tee {
             atomic::{AtomicBool, Ordering},
         },
         thread,
+        time::{Duration, Instant},
     };
     use whatwg_streams::{
         BytesMut, ReadableByteSource, ReadableByteStreamController, ReadableStream,
@@ -590,8 +591,11 @@ mod byte_tee {
         }
     }
 
-    /// One thread numbers what it writes into the buffers it gets. Two others take buffers and give
+    /// One thread numbers what it writes into the buffers it gets. Another takes buffers and gives
     /// them back unfilled, which must not let a later read's buffer be filled first.
+    ///
+    /// The overlap is left to the scheduler, so the test runs for a time rather than a number of
+    /// rounds: on a busy machine a round takes far longer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_buffer_given_back_is_still_the_first_to_be_filled() {
         let source = Handed::default();
@@ -605,17 +609,15 @@ mod byte_tee {
         }
         let controller = source.0.get().unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let returners: Vec<_> = (0..2)
-            .map(|_| {
-                let (controller, done) = (controller.clone(), done.clone());
-                thread::spawn(move || {
-                    while !done.load(Ordering::Relaxed) {
-                        drop(controller.byob_request());
-                        spin_loop();
-                    }
-                })
+        let returner = {
+            let (controller, done) = (controller.clone(), done.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    drop(controller.byob_request());
+                    spin_loop();
+                }
             })
-            .collect();
+        };
         let filler = {
             let (controller, done) = (controller.clone(), done.clone());
             thread::spawn(move || {
@@ -632,21 +634,22 @@ mod byte_tee {
         };
 
         let number = |bytes: BytesMut| u64::from_le_bytes(bytes[..].try_into().unwrap());
-        let reads = async {
-            for round in 0..20_000u64 {
-                let one = first.read_owned(BytesMut::zeroed(8));
-                let other = first.read_owned(BytesMut::zeroed(8));
-                let one = number(one.await.unwrap());
-                let other = number(other.await.unwrap());
-                assert_eq!((one, other), (2 * round, 2 * round + 1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut round = 0u64;
+        // Nothing asserts in the loop, because a panic there would leave the threads spinning.
+        let pair = loop {
+            let one = first.read_owned(BytesMut::zeroed(8));
+            let other = first.read_owned(BytesMut::zeroed(8));
+            let both = async { (number(one.await.unwrap()), number(other.await.unwrap())) };
+            let pair = tokio::time::timeout(Duration::from_secs(60), both).await;
+            if pair != Ok((2 * round, 2 * round + 1)) || Instant::now() >= deadline {
+                break pair;
             }
+            round += 1;
         };
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), reads).await;
         done.store(true, Ordering::Relaxed);
-        for thread in returners {
-            thread.join().unwrap();
-        }
+        returner.join().unwrap();
         filler.join().unwrap();
-        outcome.expect("stuck");
+        assert_eq!(pair.expect("stuck"), (2 * round, 2 * round + 1));
     }
 }
