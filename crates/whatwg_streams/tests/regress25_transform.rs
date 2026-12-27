@@ -803,3 +803,167 @@ fn a_panic_in_the_readable_size_fails_a_write_that_waits() {
         assert_eq!(timeout(writer.closed()).await, Err(error));
     });
 }
+
+mod the_task_dies_under_a_call {
+    use super::*;
+    use whatwg_streams::{
+        QueuingStrategy, TransformStream, TransformStreamDefaultController, Transformer,
+    };
+
+    struct Enqueues;
+
+    impl Transformer<u32, u32> for Enqueues {
+        async fn transform(
+            &mut self,
+            chunk: u32,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            if chunk == 0 {
+                controller.error("boom".into());
+                panic!("the transformer panics")
+            }
+            controller.enqueue(chunk)
+        }
+
+        async fn flush(
+            &mut self,
+            controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            controller.enqueue(2)
+        }
+    }
+
+    struct PanicsOnTwo;
+
+    impl QueuingStrategy<u32> for PanicsOnTwo {
+        fn size(&self, chunk: &u32) -> usize {
+            assert_ne!(*chunk, 2, "no size");
+            1
+        }
+
+        fn high_water_mark(&self) -> usize {
+            8
+        }
+    }
+
+    /// One task for the whole transform, or one for each of its parts.
+    fn start(joined: bool) -> (ReadableStream<u32>, WritableStream<u32>) {
+        let builder = TransformStream::builder(Enqueues).readable_strategy(PanicsOnTwo);
+        let transform = if joined {
+            builder.spawn(spawn)
+        } else {
+            builder.spawn_parts(spawn, spawn, spawn)
+        };
+        transform.split()
+    }
+
+    /// What a write of `chunk`, a write behind it and the close got, and then `closed()`.
+    async fn write_two_and_close(
+        joined: bool,
+        chunk: u32,
+    ) -> ([StreamResult<()>; 3], StreamResult<()>) {
+        let (_readable, writable) = start(joined);
+        let writer = writable.get_writer();
+        let (first, second, close) = (writer.write(chunk), writer.write(3), writer.close());
+        let calls = timeout(async { [first.await, second.await, close.await] }).await;
+        (calls, timeout(writer.closed()).await)
+    }
+
+    #[test]
+    fn every_waiting_call_gets_the_error_of_the_size_that_panicked() {
+        run(|| async {
+            for joined in [true, false] {
+                let (calls, closed) = write_two_and_close(joined, 2).await;
+                let error = closed.expect_err("the stream has failed").to_string();
+                assert_ne!(error, StreamError::TaskDropped.to_string());
+                for call in calls {
+                    assert_eq!(
+                        call.map_err(|e| e.to_string()),
+                        Err(error.clone()),
+                        "{joined}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn every_waiting_call_gets_the_error_the_transformer_raised_before_it_panicked() {
+        run(|| async {
+            for joined in [true, false] {
+                let (calls, closed) = write_two_and_close(joined, 0).await;
+                for call in calls.into_iter().chain([closed]) {
+                    assert_eq!(message(call), "boom", "{joined}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_close_gets_the_error_of_a_size_that_panicked_in_flush() {
+        run(|| async {
+            for joined in [true, false] {
+                let (_readable, writable) = start(joined);
+                let writer = writable.get_writer();
+                let close = timeout(writer.close()).await;
+                let closed = timeout(writer.closed()).await;
+                let error = closed.expect_err("the stream has failed").to_string();
+                assert_ne!(error, StreamError::TaskDropped.to_string());
+                assert_eq!(close.map_err(|e| e.to_string()), Err(error), "{joined}");
+            }
+        });
+    }
+
+    /// Says it is in `transform()`, and panics there once released.
+    struct PanicsWhenReleased {
+        entered: Arc<AtomicBool>,
+        release: Arc<Notify>,
+    }
+
+    impl Transformer<u32, u32> for PanicsWhenReleased {
+        async fn transform(
+            &mut self,
+            _chunk: u32,
+            _controller: &mut TransformStreamDefaultController<u32>,
+        ) -> StreamResult<()> {
+            self.entered.store(true, SeqCst);
+            self.release.notified().await;
+            panic!("the transformer panics")
+        }
+    }
+
+    #[test]
+    fn a_running_write_gets_the_reason_of_the_abort_that_came_before_the_panic() {
+        run(|| async {
+            for joined in [true, false] {
+                let entered = Arc::new(AtomicBool::new(false));
+                let release = Arc::new(Notify::new());
+                let transformer = PanicsWhenReleased {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                };
+                // Room on the readable side, so that transform() runs with no read.
+                let builder = TransformStream::builder(transformer)
+                    .readable_strategy(CountQueuingStrategy::new(1));
+                let transform = if joined {
+                    builder.spawn(spawn)
+                } else {
+                    builder.spawn_parts(spawn, spawn, spawn)
+                };
+                let (_readable, writable) = transform.split();
+                let writer = writable.get_writer();
+                let write = writer.write(1);
+                settle().await;
+                assert!(entered.load(SeqCst), "{joined}");
+                let abort = writer.abort(Some("enough".into()));
+                settle().await;
+
+                release.notify_one();
+
+                let (write, abort) = timeout(async { join!(write, abort) }).await;
+                assert_eq!(message(write), "enough", "{joined}");
+                assert_eq!(abort, Err(StreamError::TaskDropped), "{joined}");
+            }
+        });
+    }
+}

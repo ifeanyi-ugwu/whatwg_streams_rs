@@ -222,6 +222,35 @@ mod iteration {
         });
     }
 
+    struct ErrorsThenPanics;
+
+    impl ReadableByteSource for ErrorsThenPanics {
+        async fn pull(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            controller.error("source broke".into());
+            panic!("the source panics")
+        }
+    }
+
+    #[test]
+    fn a_cancel_after_the_task_died_gets_the_error_of_a_byte_stream() {
+        run(|| async {
+            let stream = ReadableStream::builder_bytes(ErrorsThenPanics).spawn(spawn);
+            let reader = stream.get_reader();
+            let read = timeout(reader.read()).await.map_err(|e| e.to_string());
+            assert_eq!(read, Err("source broke".into()));
+            settle().await;
+
+            let cancelled = timeout(reader.cancel(None)).await;
+            assert_eq!(
+                cancelled.map_err(|e| e.to_string()),
+                Err("source broke".into())
+            );
+        });
+    }
+
     /// The end belongs to the iteration, and the stream stays errored for everyone else.
     #[test]
     fn a_reader_still_gets_the_error_after_iteration_ended() {

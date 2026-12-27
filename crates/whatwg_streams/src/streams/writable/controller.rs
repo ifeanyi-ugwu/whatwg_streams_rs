@@ -101,11 +101,13 @@ impl Requests {
         }
     }
 
-    pub(super) fn send(&self, failure: Failure) -> StreamResult<()> {
+    /// Returns whether the stream had failed or ended before.
+    pub(super) fn send(&self, failure: Failure) -> StreamResult<bool> {
         let mut failures = self.0.failures.lock();
         if failures.task_gone {
             return Err(StreamError::TaskDropped);
         }
+        let failed_before = !matches!(failures.failing, Failing::No);
         match &failure {
             Failure::Error(error) => failures.fail_with(error),
             Failure::Abort { reason, .. } => {
@@ -120,7 +122,7 @@ impl Requests {
         });
         drop(failures);
         self.0.task.wake();
-        Ok(())
+        Ok(failed_before)
     }
 
     /// The next failure for the task to handle. Without one, the task is woken when it comes.
@@ -201,7 +203,7 @@ impl WritableStreamDefaultController {
         &self,
         reason: Option<StreamError>,
         completion: Completion,
-    ) -> StreamResult<()> {
+    ) -> StreamResult<bool> {
         self.requests.send(Failure::Abort { reason, completion })
     }
 

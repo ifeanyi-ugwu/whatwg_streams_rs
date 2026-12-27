@@ -141,6 +141,12 @@ impl<T> Shared<T> {
         }
     }
 
+    /// What a call gets that a task which died will not answer: the error that had failed the stream.
+    fn error_without_task(&self) -> StreamError {
+        let error = self.status.lock().error();
+        error.unwrap_or(StreamError::TaskDropped)
+    }
+
     fn state(&self) -> StreamState {
         self.status.lock().state.clone()
     }
@@ -345,8 +351,15 @@ enum StreamCommand<T> {
     Close(PendingClose),
 }
 
-async fn settled(result: oneshot::Receiver<StreamResult<()>>) -> StreamResult<()> {
-    result.await.unwrap_or(Err(StreamError::TaskDropped))
+/// Waits for the task's answer. A task that dies has put the stream in its final state before it lets
+/// go of what it had to answer.
+async fn settled<T>(
+    shared: SharedPtr<Shared<T>>,
+    result: oneshot::Receiver<StreamResult<()>>,
+) -> StreamResult<()> {
+    result
+        .await
+        .unwrap_or_else(|_| Err(shared.error_without_task()))
 }
 
 /// A chunk that the stream did not take, and why.
@@ -388,9 +401,10 @@ impl<T> WritableHandle<T> {
     fn flush(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
         let (completion, result) = oneshot::channel();
         let requested = self.send_command(StreamCommand::Flush { completion });
+        let shared = self.shared.clone();
         async move {
             requested?;
-            settled(result).await
+            settled(shared, result).await
         }
     }
 
@@ -401,15 +415,28 @@ impl<T> WritableHandle<T> {
         reason: Option<StreamError>,
     ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
         let (completion, result) = oneshot::channel();
-        self.controller.send_abort(reason, completion)?;
-        Ok(settled(result))
+        let failed_before = self
+            .controller
+            .send_abort(reason, completion)
+            .map_err(|_| self.shared.error_without_task())?;
+        let shared = self.shared.clone();
+        Ok(async move {
+            result.await.unwrap_or_else(|_| {
+                // Its own reason would not say that the sink never reported on it.
+                Err(if failed_before {
+                    shared.error_without_task()
+                } else {
+                    StreamError::TaskDropped
+                })
+            })
+        })
     }
 
     /// Requests the close as [`start_abort`](Self::start_abort) does the abort.
     pub(crate) fn start_close(
         &self,
     ) -> StreamResult<impl Future<Output = StreamResult<()>> + use<T>> {
-        Ok(settled(self.request_close()?))
+        Ok(settled(self.shared.clone(), self.request_close()?))
     }
 
     fn request_close(&self) -> StreamResult<oneshot::Receiver<StreamResult<()>>> {
@@ -429,7 +456,7 @@ impl<T> WritableHandle<T> {
     ) -> Result<impl Future<Output = StreamResult<()>> + use<T>, Refused<T>> {
         let (completion, result) = oneshot::channel();
         self.submit_write(chunk, Some(completion))?;
-        Ok(settled(result))
+        Ok(settled(self.shared.clone(), result))
     }
 
     /// Calls `size()`. A panic in it errors the stream, and goes on.
@@ -504,7 +531,7 @@ impl<T> WritableHandle<T> {
             .map_err(|unsent| match unsent.into_inner() {
                 StreamCommand::Write(PendingWrite { chunk, .. }) => Refused {
                     chunk,
-                    error: StreamError::TaskDropped,
+                    error: self.shared.error_without_task(),
                 },
                 StreamCommand::Flush { .. } | StreamCommand::Close(_) => unreachable!(),
             })
@@ -514,7 +541,7 @@ impl<T> WritableHandle<T> {
         self.shared.requests.count_command();
         self.command_tx
             .unbounded_send(command)
-            .map_err(|_| StreamError::TaskDropped)
+            .map_err(|_| self.shared.error_without_task())
     }
 
     pub(crate) fn ready(&self) -> impl Future<Output = StreamResult<()>> + use<T> {
@@ -601,7 +628,12 @@ impl<T> WritableObserver<T> {
 /// matters to its destination needs an explicit `close()`.
 ///
 /// If the task itself ends early, because the sink panicked or the runtime dropped it, every
-/// waiting and later call returns [`StreamError::TaskDropped`].
+/// waiting and later call returns the error that had already failed the stream, and
+/// [`StreamError::TaskDropped`] if none had. Such an error comes from the sink's
+/// [`error`](WritableStreamDefaultController::error), from a `size()` that panicked, or is the
+/// reason of an `abort()`. The call the sink was running returns it too, although the sink did not
+/// finish. The `abort()` whose reason failed the stream is the exception: it returns
+/// `TaskDropped`, because the sink never reported on it.
 #[pin_project]
 pub struct WritableStream<T: MaybeSend + 'static> {
     pub(crate) handle: WritableHandle<T>,
