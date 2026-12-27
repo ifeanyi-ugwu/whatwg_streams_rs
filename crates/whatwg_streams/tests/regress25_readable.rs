@@ -251,6 +251,49 @@ mod iteration {
         });
     }
 
+    /// Keeps its controller, for the test to use.
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Option<ReadableByteStreamController>>>);
+
+    impl ReadableByteSource for Kept {
+        async fn start(
+            &mut self,
+            controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            *self.0.lock().unwrap() = Some(controller.clone());
+            Ok(())
+        }
+
+        async fn pull(
+            &mut self,
+            _controller: &mut ReadableByteStreamController,
+        ) -> StreamResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancel_the_dead_task_had_accepted_gets_the_error_of_a_byte_stream() {
+        run(|| async {
+            let source = Kept::default();
+            let (stream, task) = ReadableStream::builder_bytes(source.clone()).prepare();
+            let task = spawn(task);
+            let reader = stream.get_reader();
+            settle().await;
+
+            let controller = source.0.lock().unwrap().take().expect("set in start");
+            controller.error("source broke".into());
+            let cancelled = reader.cancel(None);
+            task.abort();
+
+            let cancelled = timeout(cancelled).await;
+            assert_eq!(
+                cancelled.map_err(|e| e.to_string()),
+                Err("source broke".into())
+            );
+        });
+    }
+
     /// The end belongs to the iteration, and the stream stays errored for everyone else.
     #[test]
     fn a_reader_still_gets_the_error_after_iteration_ended() {

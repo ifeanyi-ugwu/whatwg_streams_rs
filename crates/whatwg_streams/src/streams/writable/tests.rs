@@ -544,3 +544,25 @@ async fn ready_future_resolves_when_no_backpressure() {
         "ready future must resolve after backpressure clears"
     );
 }
+
+/// The task can die between a write being accepted and its chunk being sent to it. No user code runs
+/// there, so the two steps are taken apart here.
+#[test]
+fn a_chunk_that_cannot_be_sent_comes_back_with_the_streams_error() {
+    let (stream, task) = WritableStream::builder(CountingSink::new()).prepare();
+    let request = stream.handle.shared.accept(1).unwrap();
+    stream.handle.controller.error("boom".into());
+    drop(task);
+
+    let write = PendingWrite {
+        chunk: vec![1],
+        size: 1,
+        request,
+        completion: None,
+    };
+    let Err(refused) = stream.handle.send_write(write) else {
+        panic!("the task is gone")
+    };
+    assert_eq!(refused.error.to_string(), "boom");
+    assert_eq!(refused.chunk, vec![1]);
+}
