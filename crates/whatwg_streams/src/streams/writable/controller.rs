@@ -19,6 +19,8 @@ pub(super) struct ControllerMsg {
 
 pub(super) enum Failure {
     Error(StreamError),
+    /// An [`Error`](Self::Error) from a `size()` that panicked.
+    SizePanicked(StreamError),
     Abort {
         reason: Option<StreamError>,
         completion: Completion,
@@ -56,6 +58,9 @@ struct Failures {
     sent: u64,
     /// The task takes no more messages.
     task_gone: bool,
+    /// The error of a `size()` panic, if that is what failed the stream. It is kept after the stream
+    /// ends, for a transform stream to end its readable side with.
+    size_panic: Option<StreamError>,
 }
 
 /// What the first failure fails the stream with. New calls see it before the task does.
@@ -110,6 +115,12 @@ impl Requests {
         let failed_before = !matches!(failures.failing, Failing::No);
         match &failure {
             Failure::Error(error) => failures.fail_with(error),
+            Failure::SizePanicked(error) => {
+                if !failed_before {
+                    failures.size_panic = Some(error.clone());
+                }
+                failures.fail_with(error);
+            }
             Failure::Abort { reason, .. } => {
                 failures.fail_with(reason.as_ref().unwrap_or(&StreamError::Aborted));
             }
@@ -138,6 +149,10 @@ impl Requests {
     /// How many errors and aborts have been sent.
     pub(super) fn failures(&self) -> u64 {
         self.0.failures.lock().sent
+    }
+
+    pub(super) fn size_panic(&self) -> Option<StreamError> {
+        self.0.failures.lock().size_panic.clone()
     }
 
     /// Fails the stream with the error of a sink call, for a task that has handled this many failures.
@@ -197,6 +212,11 @@ impl WritableStreamDefaultController {
     /// What the stream has failed with or is about to, if it has not ended yet.
     pub(crate) fn failure(&self) -> Option<StreamError> {
         self.requests.failure()
+    }
+
+    /// The error of a `size()` panic that failed the stream, also once the stream has ended.
+    pub(crate) fn size_panic(&self) -> Option<StreamError> {
+        self.requests.size_panic()
     }
 
     pub(super) fn send_abort(

@@ -449,3 +449,19 @@ A `write()` whose `size()` closes or aborts the writable side is refused in the 
 **Verdict:** `Ok` means that the stream took the chunk. Pinned by
 `a_chunk_whose_size_call_closes_the_stream_is_refused` and
 `a_strategy_can_call_the_transform_that_it_measures_for`.
+
+## 18. Transforms: a writable `size()` that fails ends the reads
+
+**What does a reader of a transform stream get when the writable strategy's `size()` fails?**
+
+| | the writable side | the readable side |
+| --- | --- | --- |
+| Spec | errored with what `size()` threw | stays open, and a read that finds nothing queued waits for ever |
+| This impl | errored | what is queued, then the same error |
+
+A `size()` fails here by panicking. The failed writable side starts no further `transform()` and no `flush()`, so in
+the spec a waiting read gets a chunk only if someone enqueues through a controller kept outside the transformer. A call
+that is already running finishes first, and what it enqueues is read before the error. Writes still queued are rejected.
+
+**Verdict:** a read that cannot be answered ends and says why. Pinned by the tests in
+`writable_size_panic`, in `tests/regress25_transform.rs`.

@@ -466,7 +466,7 @@ impl<T> WritableHandle<T> {
         impl Drop for FailOnUnwind<'_> {
             fn drop(&mut self) {
                 let error = StreamError::other(SizePanicked);
-                let _task_gone = self.0.send(Failure::Error(error));
+                let _task_gone = self.0.send(Failure::SizePanicked(error));
             }
         }
 

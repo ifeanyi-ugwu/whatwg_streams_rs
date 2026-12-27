@@ -58,6 +58,10 @@ enum TransformCommand<I> {
 /// left on the readable side and then [`StreamError::WritableDropped`]. This is also how a
 /// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side.
 ///
+/// A writable strategy whose `size()` panics ends the reads too, with that error in place of
+/// `WritableDropped`, even while the writer is held. Chunks that the transformer has not begun are
+/// then lost.
+///
 /// Dropping the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and
 /// [`cancel`](Transformer::cancel) does not run, unless an `abort()` of the writable side had been
@@ -292,10 +296,13 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         self.shared.error_writable(error);
     }
 
-    /// Ends the readable side for a writable side that went away without closing.
+    /// Ends the readable side for a writable side that went away without closing, after what it has
+    /// queued. A `size()` that panicked takes the writable side away like that, and is the error
+    /// then. The standard leaves such a readable side open.
     fn writable_dropped(&self) {
+        let size_panic = self.shared.writable_controller.size_panic();
         self.readable_controller
-            .error_once_drained(StreamError::WritableDropped);
+            .error_once_drained(size_panic.unwrap_or(StreamError::WritableDropped));
     }
 
     /// Closes the readable side, and errors the writable side with [`StreamError::Terminated`].
