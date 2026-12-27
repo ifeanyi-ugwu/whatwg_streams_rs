@@ -569,6 +569,7 @@ A build with neither feature stops with an error that names the two.
 ## More
 
 - [API documentation](https://docs.rs/whatwg_streams), or `cargo doc --open`
+- [Changelog](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/CHANGELOG.md)
 - [Migrating from 0.1.0-alpha.11](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/docs/migrating-from-0.1.0-alpha.11.md)
 - [Where the behaviour differs from the standard](https://github.com/ifeanyi-ugwu/whatwg_streams_rs/blob/main/docs/explainers/spec-divergences.md)
 - [`examples/`](examples/), which use the `Send` streams:

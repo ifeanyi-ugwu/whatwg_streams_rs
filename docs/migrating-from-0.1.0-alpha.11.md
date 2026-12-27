@@ -1,6 +1,6 @@
 # Migrating from 0.1.0-alpha.11
 
-This guide covers the breaking changes since `0.1.0-alpha.11`. A requirement of `"0.1.0-alpha.11"` also accepts
+This guide covers the breaking changes between `0.1.0-alpha.11` and `0.1.0-alpha.12`. A requirement of `"0.1.0-alpha.11"` also accepts
 later alphas, so `cargo update` can bring them in. `"=0.1.0-alpha.11"` holds them back.
 
 The compiler finds most of what has to change. It does not find the changes in
@@ -209,7 +209,7 @@ pipes and transforms. The enum is `#[non_exhaustive]`.
 
 ### Handles and calls
 
-| Code | `0.1.0-alpha.11` | Now |
+| Code | `0.1.0-alpha.11` | `0.1.0-alpha.12` |
 | --- | --- | --- |
 | A reader goes out of scope | the stream is unlocked | the stream ends and its source is dropped. Call `release_lock()` to keep it |
 | A writer goes out of scope | the stream is unlocked | the queued chunks are written, and the sink is dropped without a `close()` |
@@ -228,7 +228,7 @@ pipes and transforms. The enum is `#[non_exhaustive]`.
 
 ### When a source is pulled
 
-| Stream | `0.1.0-alpha.11` | Now |
+| Stream | `0.1.0-alpha.11` | `0.1.0-alpha.12` |
 | --- | --- | --- |
 | `from_vec`, `from_iterator`, `from_stream` | takes one item before the first read | takes an item when it is read |
 | `builder_bytes` | a default mark of 1 byte, so it pulls ahead after the first read | a default mark of 0, so it pulls only while a read waits |
@@ -240,7 +240,7 @@ pipes and transforms. The enum is `#[non_exhaustive]`.
 
 ### Bytes in and out
 
-| Code | `0.1.0-alpha.11` | Now |
+| Code | `0.1.0-alpha.11` | `0.1.0-alpha.12` |
 | --- | --- | --- |
 | `AsyncWriteExt::write(&mut stream, ..).await` | waits for the sink and returns its error | returns `Ok` once the chunk is queued. A failure shows up on a later write, `flush()` or `close()`, so call one of the last two to learn the outcome |
 | `request.respond(0)` in a source | the read completes with 0 bytes | returns `Err`, and the read goes on waiting. A source that ignores the result hangs its reader. Call `controller.close()` at the end of the data |
@@ -248,7 +248,7 @@ pipes and transforms. The enum is `#[non_exhaustive]`.
 
 ### Pipes and transforms
 
-| Situation | `0.1.0-alpha.11` | Now |
+| Situation | `0.1.0-alpha.11` | `0.1.0-alpha.12` |
 | --- | --- | --- |
 | The source of a pipe fails | the sink's `abort` gets the message | it gets the error, and `downcast_ref` finds its type |
 | `prevent_close`, and the last write fails | `Ok` | that error |
@@ -258,7 +258,7 @@ pipes and transforms. The enum is `#[non_exhaustive]`.
 
 ### Errors that code compares
 
-| Situation | `0.1.0-alpha.11` | Now |
+| Situation | `0.1.0-alpha.11` | `0.1.0-alpha.12` |
 | --- | --- | --- |
 | Any call after `abort(Some(reason))` | `Aborted(Some(text))` | the reason |
 | A pipe whose signal fired with a reason | `Aborted(Some(text))` | the reason |
