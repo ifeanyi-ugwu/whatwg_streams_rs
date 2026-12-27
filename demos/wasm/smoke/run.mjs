@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 // Served from demos/wasm, as the README says to, so that a path which climbs out of the
@@ -470,10 +470,12 @@ const checks = {
     const of = (head, pixels = rows, ...more) => () => Buffer.concat(
       [SIGNATURE, head, ...more, pngChunk('IDAT', deflateSync(pixels)), pngChunk('IEND')]);
     // Every row is there, and the zlib stream around them is not ended.
-    const whole = deflateSync(rows);
-    for (const [what, end] of [['no checksum', -4], ['no last block', -6]]) {
+    for (const [what, data] of [
+      ['no checksum', deflateSync(rows).subarray(0, -4)],
+      ['no last block', deflateSync(rows, { finishFlush: constants.Z_SYNC_FLUSH })],
+    ]) {
       await fails(what, () => Buffer.concat([SIGNATURE, header(1, 2, 2),
-        pngChunk('IDAT', whole.subarray(0, end)), pngChunk('IEND')]), /data is cut short/);
+        pngChunk('IDAT', data), pngChunk('IEND')]), /data is cut short/);
     }
     await fails('too few rows', of(header(1, 3, 2)), /fewer rows/);
     await fails('too many rows', of(header(1, 1, 2)), /more rows/);
