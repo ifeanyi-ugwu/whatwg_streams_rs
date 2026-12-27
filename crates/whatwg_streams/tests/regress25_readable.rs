@@ -3,7 +3,7 @@
 
 mod support;
 
-use futures::{Stream, StreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, stream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex,
@@ -521,6 +521,72 @@ mod sizes {
             assert_eq!(timeout(read).await, Ok(Some(1)));
             assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
             assert_eq!(timeout(reader.read()).await, Ok(None));
+        });
+    }
+
+    // As `WOKEN`: a waker cannot hold a read of `local`.
+    thread_local! {
+        static DOOMED: RefCell<Option<Read>> = const { RefCell::new(None) };
+    }
+
+    /// Drops the next read in line from inside the wake of the one before it.
+    struct DropsTheNext;
+
+    impl Wake for DropsTheNext {
+        fn wake(self: Arc<Self>) {
+            drop(DOOMED.take());
+        }
+    }
+
+    /// Two reads are given their chunks in one go, and the second is dropped before its chunk has
+    /// reached it.
+    #[test]
+    fn a_chunk_for_a_read_that_is_dropped_before_it_arrives_is_not_lost() {
+        run(|| async {
+            let reader = while_measuring(|reader| {
+                let controller = SOURCE.take().expect("set with the reader");
+                controller.enqueue(2).unwrap();
+                let mut first = Box::pin(reader.read());
+                let waker = Waker::from(Arc::new(DropsTheNext));
+                assert!(
+                    first
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                STARTED.set(Some(first));
+                DOOMED.set(Some(Box::pin(reader.read())));
+            })
+            .await;
+            assert!(
+                DOOMED.with_borrow(Option::is_none),
+                "the first read was woken"
+            );
+            let first = STARTED.take().expect("size() started one");
+            assert_eq!(timeout(first).await, Ok(Some(1)));
+            assert_eq!(timeout(reader.read()).await, Ok(Some(2)));
+        });
+    }
+
+    /// A read that has to wait lets other tasks run, so the count of ready reads starts again.
+    #[test]
+    fn only_reads_that_are_ready_in_a_row_are_made_to_yield() {
+        run(|| async {
+            let source = Push::default();
+            let stream = ReadableStream::builder(source.clone()).spawn(spawn);
+            settle().await;
+            let reader = stream.get_reader();
+            let controller = source.controller();
+            for round in 0..3 {
+                for chunk in 0..100 {
+                    controller.enqueue(chunk).unwrap();
+                    let read = reader.read().now_or_never();
+                    assert_eq!(read, Some(Ok(Some(chunk))), "round {round}");
+                }
+                let waiting = reader.read();
+                controller.enqueue(100).unwrap();
+                assert_eq!(timeout(waiting).await, Ok(Some(100)));
+            }
         });
     }
 
