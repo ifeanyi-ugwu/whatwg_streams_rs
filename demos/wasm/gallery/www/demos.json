@@ -7,5 +7,32 @@
     "from": "WHATWG",
     "upstream": "https://streams.spec.whatwg.org/demos/append-child.html",
     "summary": "JSON lines become table rows, appended by a custom sink."
+  },
+  {
+    "id": "streaming-element",
+    "run": "streaming_element",
+    "source": "streaming_element.rs",
+    "title": "Streaming element",
+    "from": "WHATWG",
+    "upstream": "https://streams.spec.whatwg.org/demos/streaming-element.html",
+    "summary": "HTML streams into the page and renders as it arrives."
+  },
+  {
+    "id": "streaming-element-backpressure",
+    "run": "streaming_element_backpressure",
+    "source": "streaming_element_backpressure.rs",
+    "title": "Streaming element with backpressure",
+    "from": "WHATWG",
+    "upstream": "https://streams.spec.whatwg.org/demos/streaming-element-backpressure.html",
+    "summary": "The same, with a sink that writes in step with the screen. A download faster than the screen waits for it."
+  },
+  {
+    "id": "strings-transform-stream",
+    "run": "strings_transform_stream",
+    "source": "strings_transform_stream.rs",
+    "title": "Strings transform stream",
+    "from": "MDN",
+    "upstream": "https://mdn.github.io/dom-examples/streams/strings-transform-stream/",
+    "summary": "A text file becomes one paragraph per line."
   }
 ]

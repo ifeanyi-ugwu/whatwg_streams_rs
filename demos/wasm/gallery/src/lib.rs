@@ -3,6 +3,9 @@
 
 mod append_child;
 mod page;
+mod streaming_element;
+mod streaming_element_backpressure;
+mod strings_transform_stream;
 mod text;
 
 use wasm_bindgen::prelude::*;

@@ -7,5 +7,17 @@ Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 |---|---|---|
 | `assets/commits.json` | `demos/data/commits.json`, unmodified | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), which includes its disclaimer of warranties |
 | `src/append_child.rs`: the pipeline, the sink and the table | ported from `demos/append-child.html` | [BSD 3-Clause](licences/BSD-3-Clause.txt) |
+| `src/streaming_element.rs` and `src/streaming_element_backpressure.rs`: the fetch and pipe | follow `demos/streaming-element.html` and `demos/streaming-element-backpressure.html` | [BSD 3-Clause](licences/BSD-3-Clause.txt) |
 | `src/text.rs`: `SplitLines` | follows `demos/transforms/split-stream.js` | [BSD 3-Clause](licences/BSD-3-Clause.txt) |
-| `www/style.css`: the table rules | follow `demos/resources/commits.css` | [BSD 3-Clause](licences/BSD-3-Clause.txt) |
+| `www/style.css`: the table rules and the jank meter | follow `demos/resources/commits.css` and `jank-meter.css` | [BSD 3-Clause](licences/BSD-3-Clause.txt) |
+| `assets/commits.include` | `demos/data/commits.include`, unmodified | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `src/streaming_element.rs` | ported from `demos/tags/streaming-element.js`, Copyright 2016 Google Inc. | [Apache 2.0](licences/Apache-2.0.txt) |
+| `src/streaming_element_backpressure.rs` | ported from `demos/tags/streaming-element-backpressure.js`, Copyright 2016 Google Inc. | [Apache 2.0](licences/Apache-2.0.txt) |
+
+From [mdn/dom-examples](https://github.com/mdn/dom-examples) at commit `482bdd4`,
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+| Here | Origin |
+|---|---|
+| `assets/goethe-faust-1.txt` | `streams/strings-transform-stream/goethe-faust-1.txt`, unmodified |
+| `src/strings_transform_stream.rs` | ported from `streams/strings-transform-stream/` |

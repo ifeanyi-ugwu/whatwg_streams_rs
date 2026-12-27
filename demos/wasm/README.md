@@ -96,6 +96,9 @@ In the gallery:
 | Demo | Original | Shows |
 |------|----------|-------|
 | `append-child` | WHATWG | JSON lines through four transforms into a `WritableStream` that appends table rows |
+| `streaming-element` | WHATWG | HTML piped into a sink that feeds the browser's parser |
+| `streaming-element-backpressure` | WHATWG | The same sink, waiting for screen frames |
+| `strings-transform-stream` | MDN | A text file split into lines by a transform, read with a reader |
 
 Outside it:
 
@@ -103,8 +106,6 @@ Outside it:
 |------|-------|
 | `grayscale-png` | Decode a PNG in Rust, grayscale it through a `TransformStream` |
 | `png-chunks` | Stream a PNG over fetch and parse its chunk structure through a `TransformStream` |
-| `streaming-element` | The same sink, triggered against a target element |
-| `streaming-element-backpressure` | The sink throttled, with a queue high-water mark of 1 |
 | `streaming-fetch-progress` | Wrap a fetch body reader as a `ReadableSource` and count bytes |
 | `service-worker-stream` | A service worker streams a response; a Rust sink writes it to the DOM |
 
