@@ -1119,6 +1119,22 @@ mod writable_size_panic {
         });
     }
 
+    /// As when the panic unwinds through whoever holds the writer.
+    #[test]
+    fn a_writer_dropped_before_the_stream_has_seen_the_panic_changes_nothing() {
+        run(|| async {
+            for joined in [true, false] {
+                let handles = start(joined, false);
+
+                poison(&handles.writer);
+                drop(handles.writer);
+
+                let error = message(timeout(handles.reader.read()).await);
+                assert_eq!(error, "the queuing strategy's size() panicked", "{joined}");
+            }
+        });
+    }
+
     #[test]
     fn a_running_transform_finishes_and_its_chunk_comes_before_the_error() {
         run(|| async {

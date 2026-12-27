@@ -56,9 +56,11 @@ enum TransformCommand<I> {
 /// transformer still gets the chunks already accepted, but neither
 /// [`flush`](Transformer::flush) nor [`cancel`](Transformer::cancel) runs. Reads return what is
 /// left on the readable side and then [`StreamError::WritableDropped`]. This is also how a
-/// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side. If the
-/// writable strategy's `size()` panicked, the reads end with that error in place of
-/// `WritableDropped`.
+/// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side.
+///
+/// A writable strategy whose `size()` panics ends the reads too, with that error in place of
+/// `WritableDropped`, even while the writer is held. Chunks that the transformer has not begun are
+/// then lost.
 ///
 /// Dropping the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and

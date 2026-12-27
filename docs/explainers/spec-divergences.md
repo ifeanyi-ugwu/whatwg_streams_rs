@@ -459,9 +459,9 @@ A `write()` whose `size()` closes or aborts the writable side is refused in the 
 | Spec | errored with what `size()` threw | stays open, and a read that finds nothing queued waits for ever |
 | This impl | errored | what is queued, then the same error |
 
-A `size()` fails here by panicking. `transform()` and `flush()` run no further for a chunk that was not accepted, so
-nothing else ever reaches the readable side. A call that is already running finishes first, and what it enqueues is
-read before the error.
+A `size()` fails here by panicking. The failed writable side starts no further `transform()` and no `flush()`, so in
+the spec a waiting read gets a chunk only if someone enqueues through a controller kept outside the transformer. A call
+that is already running finishes first, and what it enqueues is read before the error. Writes still queued are rejected.
 
 **Verdict:** a read that cannot be answered ends and says why. Pinned by the tests in
 `writable_size_panic`, in `tests/regress25_transform.rs`.

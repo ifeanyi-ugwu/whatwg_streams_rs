@@ -595,6 +595,9 @@ close whose queue is still draining now stays `readable` (closing) — the `Clos
 deferred until a read empties the queue, and the controller's `error()` no longer gates on
 `close_requested` — so the later `error()` applies. Pinned by
 `transform_throw_after_terminate_errors_readable`.
+- **A `size()` that fails on a transform's writable side ends the reads.** The spec leaves the readable side open, and
+  a read that finds nothing queued waits for ever. Here the reads return what is queued and then reject with the same
+  error. Pinned by `writable_size_panic` in `regress25_transform.rs`.
 
 ### Writable files
 

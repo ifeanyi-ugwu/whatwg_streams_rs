@@ -18,8 +18,8 @@ before that, through `controller.error()`, an `abort()`, or a `size()` that pani
 standard. The panic still comes out of the call that measured, so the bug stays visible. A chunk that a dropped read
 gave back is measured by the stream's task, which the panic then ends. On a transform's readable side it errors both
 sides with that error, as in the standard. On the writable side the writable gets that error, and the readable returns
-what it has queued and then fails with it too. The standard leaves that readable side open, and a read then waits for
-ever.
+what it has queued and then fails with it too. The standard leaves that readable side open, and a read that finds
+nothing queued then waits for ever.
 
 **A call that a dead task cannot answer fails with the error that had already failed the stream**, and with
 `StreamError::TaskDropped` if nothing had. This covers calls that were waiting and calls made afterwards, on the
