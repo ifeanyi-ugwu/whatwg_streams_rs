@@ -110,7 +110,11 @@ jobs:
       # Run from demos/wasm, whose cargo config selects wasm32.
       - name: Check the wasm demos
         if: steps.changes.outputs.untested == 'true'
-        run: (cd demos/wasm && cargo fmt --all --check && cargo check --locked --workspace)
+        run: |
+          cd demos/wasm
+          cargo fmt --all --check
+          cargo check --locked --workspace
+          cargo clippy --locked -p whatwg_streams_web --all-targets -- -D warnings
 
       - name: Docs
         if: steps.changes.outputs.untested == 'true'

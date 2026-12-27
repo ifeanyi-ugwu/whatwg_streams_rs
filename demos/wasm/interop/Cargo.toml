@@ -1,0 +1,30 @@
+[package]
+name = "whatwg_streams_web"
+version = "0.0.0"
+edition = "2024"
+description = "Browser streams to and from whatwg_streams, for the wasm demos"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortSignal",
+    "EventTarget",
+    "QueuingStrategy",
+    "ReadableStream",
+    "ReadableStreamDefaultController",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
+    "UnderlyingSource",
+] }
+whatwg_streams = { workspace = true, features = ["local"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+web-sys = { version = "0.3", features = ["AbortController"] }
