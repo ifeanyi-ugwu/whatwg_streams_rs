@@ -87,6 +87,6 @@
     "title": "Grayscale PNG",
     "from": "MDN",
     "upstream": "https://mdn.github.io/dom-examples/streams/grayscale-png/",
-    "summary": "A PNG is turned to gray as it downloads, a row of pixels at a time."
+    "summary": "A PNG is turned to gray by transforms, a row of pixels at a time."
   }
 ]

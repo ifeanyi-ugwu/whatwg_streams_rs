@@ -1,5 +1,5 @@
-//! A PNG is turned to grayscale as it downloads: bytes to chunks, chunks to a gray PNG's bytes,
-//! a row of pixels at a time. The whole image is never decoded at once.
+//! A PNG is turned to grayscale: bytes to chunks, chunks to a gray PNG's bytes, a row of pixels
+//! at a time. The whole image is never decoded at once.
 
 use crate::{
     page,
@@ -14,8 +14,9 @@ use whatwg_streams::Bytes;
 use whatwg_streams::local::{StreamResult, TransformStreamDefaultController, Transformer};
 use whatwg_streams_web::{ReadableStreamExt, from_js, js_value};
 
-/// A wider or taller picture is refused, so that a header cannot ask for gigabytes.
-const MAX_SIDE: u32 = 1 << 15;
+/// The most pixels a picture may have. A small file can hold a huge one, and its rows are written
+/// without yielding, so neither a click nor a repaint gets in between.
+const MAX_PIXELS: u64 = 1 << 26;
 
 /// How much compressed data is inflated before its rows are written out, which bounds what one
 /// large `IDAT` chunk can take in memory.
@@ -53,7 +54,8 @@ impl Image {
         if *interlace != 0 {
             return Err("interlaced pictures are not supported".into());
         }
-        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+        let pixels = u64::from(width) * u64::from(height);
+        if !(1..=MAX_PIXELS).contains(&pixels) {
             return Err(format!("a picture of {width} × {height} is not supported").into());
         }
         let stride = width as usize * pixel;
@@ -113,10 +115,14 @@ impl Image {
         std::mem::take(self.deflate.get_mut())
     }
 
-    /// The last compressed bytes. Fails if rows are missing.
-    fn finish(self) -> StreamResult<Vec<u8>> {
+    /// The last compressed bytes. Fails if rows are missing, or the compressed data has not ended.
+    fn finish(mut self) -> StreamResult<Vec<u8>> {
         if self.rows_left != 0 || self.filled != 0 {
             return Err("the picture holds fewer rows than its header says".into());
+        }
+        // A decoder that has reached the end of its data takes no more.
+        if self.inflate.write(&[0])? != 0 {
+            return Err("the picture's data is cut short".into());
         }
         Ok(self.deflate.finish()?)
     }

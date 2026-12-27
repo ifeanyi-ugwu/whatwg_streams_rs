@@ -469,6 +469,12 @@ const checks = {
     const rows = Buffer.from([0, 1, 2, 3, 0, 1, 2, 3]);
     const of = (head, pixels = rows, ...more) => () => Buffer.concat(
       [SIGNATURE, head, ...more, pngChunk('IDAT', deflateSync(pixels)), pngChunk('IEND')]);
+    // Every row is there, and the zlib stream around them is not ended.
+    const whole = deflateSync(rows);
+    for (const [what, end] of [['no checksum', -4], ['no last block', -6]]) {
+      await fails(what, () => Buffer.concat([SIGNATURE, header(1, 2, 2),
+        pngChunk('IDAT', whole.subarray(0, end)), pngChunk('IEND')]), /data is cut short/);
+    }
     await fails('too few rows', of(header(1, 3, 2)), /fewer rows/);
     await fails('too many rows', of(header(1, 1, 2)), /more rows/);
     await fails('an unknown filter', of(header(1, 2, 2), Buffer.from([5, 1, 2, 3, 0, 1, 2, 3])),
@@ -477,9 +483,23 @@ const checks = {
     await fails('16 bits', of(header(1, 2, 2, 16)), /only 8 bits/);
     await fails('interlaced', of(header(1, 2, 2, 8, 1)), /interlaced/);
     await fails('a huge picture', of(header(0x7fffffff, 2, 6)), /2147483647 × 2 is not supported/);
+    await fails('too many pixels', of(header(16384, 16384, 6)), /16384 × 16384 is not supported/);
     await fails('a transparent colour',
       of(header(1, 2, 2), rows, pngChunk('tRNS', Buffer.alloc(6))), /transparent colour/);
     await fails('no header', () => Buffer.concat([SIGNATURE, pngChunk('IEND')]), /header/);
+
+    // 64 MiB of pixels from a file of 64 KiB, in one chunk: it must not all be inflated at once.
+    const flat = Buffer.concat([SIGNATURE, header(4096, 4096, 6),
+      pngChunk('IDAT', deflateSync(Buffer.alloc(4096 * (4096 * 4 + 1)))), pngChunk('IEND')]);
+    onFetch(data, changed(() => flat));
+    await open();
+    const memory = () => page.evaluate(async () =>
+      (await (await import('../pkg/gallery.js')).default()).memory.buffer.byteLength);
+    const before = await memory();
+    await page.click('#start');
+    await status(page, 'done');
+    const grown = await memory() - before;
+    assert.ok(grown < 16 * 1024 * 1024, `wasm memory grew by ${grown} bytes`);
 
     onFetch(data, response => response.writeHead(404).end('not here'));
     assert.match(await run('failed'), /HTTP 404/);
