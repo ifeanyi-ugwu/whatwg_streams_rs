@@ -58,9 +58,9 @@ enum TransformCommand<I> {
 /// left on the readable side and then [`StreamError::WritableDropped`]. This is also how a
 /// `pipe_through` with `prevent_close` ends, because the pipe owns the writable side.
 ///
-/// A writable strategy whose `size()` panics ends the reads too, with that error in place of
-/// `WritableDropped`, even while the writer is held. Chunks that the transformer has not begun are
-/// then lost.
+/// Where panics unwind, a writable strategy whose `size()` panics ends the reads too, with that
+/// error in place of `WritableDropped`, even while the writer is held. Chunks that the transformer
+/// has not begun are then lost.
 ///
 /// Dropping the readable side errors the writable side with
 /// [`StreamError::Canceled`]. A write that is waiting for room fails with it too, and

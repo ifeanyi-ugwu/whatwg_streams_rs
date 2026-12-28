@@ -22,8 +22,8 @@ pub trait QueuingStrategy<T> {
     /// same size each time and have no side effects. It may use the stream that the chunk is for, or
     /// another one.
     ///
-    /// A panic in it errors the stream. It comes out of the call that was measuring, such as
-    /// `enqueue()` or `write()`, or ends the stream's task if that was.
+    /// Where panics unwind, a panic in it errors the stream. It comes out of the call that was
+    /// measuring, such as `enqueue()` or `write()`, or ends the stream's task if that was.
     fn size(&self, chunk: &T) -> usize;
     /// The queued size at which the stream asks for no more. Read once, when the stream is built.
     fn high_water_mark(&self) -> usize;

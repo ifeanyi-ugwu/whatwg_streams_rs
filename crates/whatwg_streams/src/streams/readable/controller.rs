@@ -69,7 +69,7 @@ impl<T: MaybeSend + 'static> ReadableStreamDefaultController<T> {
     ///
     /// # Panics
     ///
-    /// If `size()` panics. The stream is errored first.
+    /// If `size()` panics. Where panics unwind, the stream is errored first.
     pub fn enqueue(&self, chunk: T) -> StreamResult<()> {
         self.shared.enqueue(chunk)
     }
