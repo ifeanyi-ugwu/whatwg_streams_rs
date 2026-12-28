@@ -100,12 +100,12 @@ fn boxing_a_stream_error_does_not_hide_it() {
     }
 }
 
-#[cfg(feature = "send")]
 #[test]
 fn an_io_error_gives_back_the_stream_error_it_holds() {
     run(|| async {
-        let wrapped = StreamError::from(BadRecord(2));
-        for error in [wrapped, StreamError::Terminated] {
+        // An `io::Error` cannot hold a wrapped error under `local`.
+        let wrapped = cfg!(feature = "send").then(|| StreamError::from(BadRecord(2)));
+        for error in std::iter::once(StreamError::Terminated).chain(wrapped) {
             let source = Push::<ReadableByteStreamController>::new();
             let mut stream = ReadableStream::builder_bytes(source.clone()).spawn(spawn);
             let mut buf = [0; 8];
@@ -116,15 +116,40 @@ fn an_io_error_gives_back_the_stream_error_it_holds() {
             assert_eq!(StreamError::from(read.unwrap_err()), error);
 
             let boxed: Box<dyn Error + Send + Sync> = std::io::Error::from(error.clone()).into();
-            assert_eq!(StreamError::from(boxed), error);
+            assert_eq!(StreamError::other_boxed(boxed), error);
         }
     });
 }
 
-/// `io::Error` requires `Send`, which a `StreamError` is not under `local`.
+#[test]
+fn a_state_comes_back_from_an_io_error() {
+    for state in [
+        StreamError::Canceled,
+        StreamError::Aborted,
+        StreamError::Closing,
+        StreamError::Closed,
+        StreamError::DestinationClosed,
+        StreamError::Errored,
+        StreamError::Terminated,
+        StreamError::WritableDropped,
+        StreamError::ReaderReleased,
+        StreamError::WriterReleased,
+        StreamError::InvalidArgument("too large"),
+        StreamError::TaskDropped,
+    ] {
+        let io = std::io::Error::from(state.clone());
+        assert_eq!(io.to_string(), state.to_string());
+        assert_eq!(StreamError::from(io), state);
+
+        let boxed: Box<dyn Error + Send + Sync> = std::io::Error::from(state.clone()).into();
+        assert_eq!(StreamError::other_boxed(boxed), state);
+    }
+}
+
+/// `io::Error` requires `Send`, which the error inside a `StreamError` need not be under `local`.
 #[cfg(not(feature = "send"))]
 #[test]
-fn an_io_error_holds_only_the_message() {
+fn an_io_error_keeps_only_the_message_of_a_wrapped_error() {
     let error = StreamError::from(std::io::Error::from(StreamError::from(BadRecord(2))));
 
     assert!(error.downcast_ref::<BadRecord>().is_none());
@@ -311,7 +336,6 @@ fn a_refused_async_write_close_is_a_broken_pipe() {
 
         let refused = refused.unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
-        #[cfg(feature = "send")]
         assert_eq!(StreamError::from(refused), StreamError::Closing);
     });
 }

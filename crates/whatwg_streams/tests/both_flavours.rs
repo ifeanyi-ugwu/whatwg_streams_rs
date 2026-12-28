@@ -141,6 +141,10 @@ fn a_local_stream_error_does_not_hide_a_boxed_one() {
         local::StreamError::from(io::Error::from(StreamError::Closed)),
         local::StreamError::Closed
     );
+    assert_eq!(
+        local::StreamError::from(io::Error::from(local::StreamError::Closed)),
+        local::StreamError::Closed
+    );
 }
 
 #[test]

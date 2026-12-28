@@ -1,7 +1,7 @@
 //! What `streams` needs that differs between the two features. `send/platform.rs` has the same names.
 
 use super::streams::StreamError;
-use std::{error::Error, future::Future, io, pin::Pin};
+use std::{error::Error, fmt, future::Future, io, pin::Pin};
 
 pub use futures::future::LocalBoxFuture as PlatformFuture;
 pub use std::rc::Rc as SharedPtr;
@@ -19,17 +19,28 @@ pub type BoxedStrategy<T> = Box<dyn crate::common::QueuingStrategy<T>>;
 
 pub type DynError = dyn Error;
 
-/// Turns a `crate::StreamError`, or an `io::Error` that holds one, into the `StreamError` of these streams.
-/// Any other error comes back as it is. An `io::Error` cannot hold a `StreamError` that is not `Send`.
+/// Turns a `crate::StreamError`, or an `io::Error` that holds one or that [`io_error`] made of a state, into
+/// the `StreamError` of these streams. Any other error comes back as it is.
 pub fn unwrap_stream_error(e: Box<DynError>) -> Box<DynError> {
+    let e = match e.downcast::<io::Error>() {
+        Ok(e) => match e.get_ref().and_then(|inner| inner.downcast_ref::<State>()) {
+            Some(&state) => return Box::new(StreamError::from(state)),
+            None => e,
+        },
+        Err(e) => e,
+    };
     #[cfg(feature = "send")]
     let e = super::from_send::convert(e);
     e
 }
 
-/// An `io::Error` with the message of the error, which is not `Send` and cannot go inside.
+/// An `io::Error` that [`unwrap_stream_error`] turns back into the same state. A `StreamError` is not `Send`
+/// and cannot go inside, so an [`Other`](StreamError::Other) keeps only its message.
 pub fn io_error(kind: io::ErrorKind, e: StreamError) -> io::Error {
-    io::Error::new(kind, e.to_string())
+    match State::of(&e) {
+        Some(state) => io::Error::new(kind, state),
+        None => io::Error::new(kind, e.to_string()),
+    }
 }
 
 /// The error that a caller wrapped, also if it was wrapped as a `crate::StreamError` first.
@@ -40,3 +51,62 @@ pub fn wrapped_error(e: &DynError) -> &(dyn Error + 'static) {
     }
     e
 }
+
+/// Defines [`State`], a `Send` copy of each variant of `StreamError` that holds nothing from user code.
+/// `State::of` matches every variant, so a new one does not compile until it is listed or excluded.
+macro_rules! states {
+    ($($name:ident),*) => {
+        #[derive(Clone, Copy)]
+        enum State {
+            $($name,)*
+            InvalidArgument(&'static str),
+        }
+
+        impl State {
+            fn of(e: &StreamError) -> Option<Self> {
+                match e {
+                    $(StreamError::$name => Some(Self::$name),)*
+                    StreamError::InvalidArgument(problem) => Some(Self::InvalidArgument(problem)),
+                    StreamError::Other(_) => None,
+                }
+            }
+        }
+
+        impl From<State> for StreamError {
+            fn from(state: State) -> Self {
+                match state {
+                    $(State::$name => Self::$name,)*
+                    State::InvalidArgument(problem) => Self::InvalidArgument(problem),
+                }
+            }
+        }
+    };
+}
+
+states!(
+    Canceled,
+    Aborted,
+    Closing,
+    Closed,
+    DestinationClosed,
+    Errored,
+    Terminated,
+    WritableDropped,
+    ReaderReleased,
+    WriterReleased,
+    TaskDropped
+);
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&StreamError::from(*self), f)
+    }
+}
+
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&StreamError::from(*self), f)
+    }
+}
+
+impl Error for State {}

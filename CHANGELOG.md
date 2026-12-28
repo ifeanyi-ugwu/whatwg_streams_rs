@@ -8,6 +8,14 @@ alphas and `0.1.0`. `"=0.1.0-alpha.12"` holds them back. Breaking changes are ma
 
 ## [Unreleased]
 
+### Fixed
+
+- Under `local`, an `io::Error` made from a state such as `StreamError::Closed` converts back to that state. It used
+  to come back as `Other` with the state's message, so a match on the state after `AsyncRead` or `AsyncWrite`
+  failed. An `Other` still keeps only its kind and message.
+  As under `send`, such a `StreamError` does not downcast to `io::Error`, and a `BrokenPipe` from `AsyncWrite` is not
+  kept when it is converted to an `io::Error` again. Match on the state in place of the kind.
+
 ### Removed
 
 - **Breaking:** `BackpressureMode::Unbounded`. Since alpha.12 it has behaved as `SpecCompliant` does, because a tee reads

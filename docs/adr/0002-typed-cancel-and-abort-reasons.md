@@ -109,11 +109,14 @@ Costs and limits:
 - **A walk along `source()` does not meet the wrapped error itself.** It goes from the
   `StreamError` to the wrapped error's own source. Generic code that looks for a type by
   walking the chain has to try `StreamError::downcast_ref` as well.
-- **Under `local` an `io::Error` holds only text.** It requires a `Send` payload, which a
-  `StreamError` is not there. One that goes through `AsyncRead` or `AsyncWrite` keeps its
-  message, and its `ErrorKind` if it wrapped an `io::Error`.
-- **An `io::Error` made by hand around a `StreamError` loses its kind** when it is converted
-  back, because only the `StreamError` is kept.
+- **Under `local` an `io::Error` cannot hold a wrapped error.** It requires a `Send` payload,
+  which a `StreamError` is not there. A state holds nothing from user code, so the `io::Error`
+  carries a `Send` copy of it, and it converts back to the same variant. An `Other` that goes
+  through `AsyncRead` or `AsyncWrite` keeps its message, and its `ErrorKind` if it wrapped an
+  `io::Error`.
+- **An `io::Error` loses a kind that is not its `StreamError`'s** when it is converted back,
+  because only the `StreamError` is kept. That is so for one made by hand, and for the
+  `BrokenPipe` of an `AsyncWrite`.
 - **Two reasons made from the same text are not equal.** Reasons compared by content as
   strings. An `Other` compares by identity, because different errors can have the same
   message.
@@ -170,8 +173,9 @@ An `AsyncWrite` close that is refused because the stream is already closing fail
   `tee_forwards_a_reason_shared_by_both_branches_unchanged` cover the tee.
 - `error_chain_prints_once` covers `source()`.
 - `boxing_a_stream_error_does_not_hide_it`,
-  `an_io_error_gives_back_the_stream_error_it_holds` and
-  `an_io_error_holds_only_the_message` cover the conversions.
+  `an_io_error_gives_back_the_stream_error_it_holds`,
+  `a_state_comes_back_from_an_io_error` and
+  `an_io_error_keeps_only_the_message_of_a_wrapped_error` cover the conversions.
 - `a_closed_destination_is_named_upstream` and
   `an_async_write_into_a_closed_destination_is_a_broken_pipe` cover `DestinationClosed`.
 - `prevent_abort_hides_the_source_error_from_the_reader` covers the error that is lost.
