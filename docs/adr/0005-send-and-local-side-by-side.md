@@ -25,8 +25,8 @@ of a type says which kind it is, whatever other features are on.
 
 **One source is compiled twice.** `send.rs` and `local.rs` each mount `streams/` with `#[path]`, beside a
 `platform` module of their own. All that differs between the two is in `send/platform.rs` and
-`local/platform.rs`: the pointer, the boxed future, the `MaybeSend` bounds, the boxed error and what an
-`io::Error` can hold. Paths inside `streams/` are relative, so each copy finds its own neighbours.
+`local/platform.rs`: the pointer, the lock, the boxed future, the `MaybeSend` bounds, the boxed error and
+what an `io::Error` can hold. The lock is `parking_lot::Mutex` under `send` and a `RefCell` under `local`. Paths inside `streams/` are relative, so each copy finds its own neighbours.
 
 **With neither feature the crate does not compile.** The message names the two features. An empty
 crate would compile, and then report each import as missing.

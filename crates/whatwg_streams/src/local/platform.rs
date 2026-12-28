@@ -1,10 +1,32 @@
 //! What `streams` needs that differs between the two features. `send/platform.rs` has the same names.
 
 use super::streams::StreamError;
-use std::{error::Error, fmt, future::Future, io, pin::Pin};
+use std::{
+    cell::{RefCell, RefMut},
+    error::Error,
+    fmt,
+    future::Future,
+    io,
+    pin::Pin,
+};
 
 pub use futures::future::LocalBoxFuture as PlatformFuture;
 pub use std::rc::Rc as SharedPtr;
+
+/// A [`RefCell`] with the `lock` of `send`'s mutex. No second thread can reach the state of these streams, and
+/// a call that comes back into a locked one panics instead of hanging.
+#[derive(Debug, Default)]
+pub struct Mutex<T>(RefCell<T>);
+
+impl<T> Mutex<T> {
+    pub fn new(value: T) -> Self {
+        Self(RefCell::new(value))
+    }
+
+    pub fn lock(&self) -> RefMut<'_, T> {
+        self.0.borrow_mut()
+    }
+}
 
 pub trait MaybeSend {}
 impl<T> MaybeSend for T {}

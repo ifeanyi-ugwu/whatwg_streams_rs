@@ -1,4 +1,4 @@
-use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture, SharedPtr};
+use super::platform::{BoxedStrategy, MaybeSend, MaybeSync, Mutex, PlatformFuture, SharedPtr};
 use super::{
     error::StreamError,
     readable::{ReadableSource, ReadableStream, ReadableStreamDefaultController},
@@ -115,8 +115,8 @@ impl<I: MaybeSend + 'static, O: MaybeSend + 'static> TransformStream<I, O> {
         let shared = SharedPtr::new(Shared {
             backpressure: Backpressure::new(high_water_mark),
             writable_controller: writable.controller().clone(),
-            writable_error: std::sync::Mutex::new(None),
-            finished: std::sync::Mutex::new(None),
+            writable_error: Mutex::new(None),
+            finished: Mutex::new(None),
             writable_task_ended: AtomicBool::new(false),
             enqueue_refused: AtomicBool::new(false),
             writable_gone_waker: futures::task::AtomicWaker::new(),
@@ -200,7 +200,7 @@ pub struct TransformStreamDefaultController<O: MaybeSend + 'static> {
     // The first error passed to `error()`, captured synchronously for `outcome()`. The
     // readable/writable stored errors are set through async channel messages, so their values are
     // not readable synchronously.
-    errored_with: SharedPtr<std::sync::Mutex<Option<StreamError>>>,
+    errored_with: SharedPtr<Mutex<Option<StreamError>>>,
 }
 
 debug_by_name!([O: MaybeSend + 'static] TransformStreamDefaultController<O>);
@@ -238,7 +238,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
         Self {
             readable_controller,
             shared,
-            errored_with: SharedPtr::new(std::sync::Mutex::new(None)),
+            errored_with: SharedPtr::new(Mutex::new(None)),
         }
     }
 
@@ -267,7 +267,6 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     pub fn error(&self, error: StreamError) {
         self.errored_with
             .lock()
-            .unwrap()
             .get_or_insert_with(|| error.clone());
         self.readable_controller.error(error.clone());
         self.error_writable(error);
@@ -277,7 +276,7 @@ impl<O: MaybeSend + 'static> TransformStreamDefaultController<O> {
     /// stored error once either fulfils, so calling `error()` fails it as returning `Err` does.
     async fn outcome(&self, result: StreamResult<()>) -> StreamResult<()> {
         result?;
-        let error = self.errored_with.lock().unwrap().clone();
+        let error = self.errored_with.lock().clone();
         let Some(error) = error else {
             return Ok(());
         };
@@ -458,10 +457,10 @@ struct Shared {
     writable_controller: SharedPtr<WritableStreamDefaultController>,
     /// The first error sent to the writable side from here. The writable side stores it only when
     /// its own task runs, and a write waiting in the transform has to fail with it before that.
-    writable_error: std::sync::Mutex<Option<StreamError>>,
+    writable_error: Mutex<Option<StreamError>>,
     /// The spec's `[[finishPromise]]` once a close or an abort has settled it. A `cancel()` that
     /// overlapped with either has the same outcome.
-    finished: std::sync::Mutex<Option<StreamResult<()>>>,
+    finished: Mutex<Option<StreamResult<()>>>,
     /// The writable side's task lets go of its sink when the stream fails, but runs until the last
     /// handle drops. Its end tells of that drop when there is no sink call left to notice it.
     writable_task_ended: AtomicBool,
@@ -476,7 +475,6 @@ impl Shared {
     fn error_writable(&self, error: StreamError) {
         self.writable_error
             .lock()
-            .unwrap()
             .get_or_insert_with(|| error.clone());
         self.writable_controller.error(error);
         self.backpressure.wake_all();
@@ -489,7 +487,7 @@ impl Shared {
 
     /// The writable side's error, if it was raised from the transform's side.
     fn raised_error(&self) -> Option<StreamError> {
-        self.writable_error.lock().unwrap().clone()
+        self.writable_error.lock().clone()
     }
 
     fn writable_error(&self) -> Option<StreamError> {
@@ -502,12 +500,12 @@ impl Shared {
     }
 
     fn finish(&self, outcome: &StreamResult<()>) {
-        *self.finished.lock().unwrap() = Some(outcome.clone());
+        *self.finished.lock() = Some(outcome.clone());
     }
 
     /// The outcome of a `cancel()` that the transformer no longer hears of.
     fn late_cancel(&self) -> StreamResult<()> {
-        self.finished.lock().unwrap().clone().unwrap_or(Ok(()))
+        self.finished.lock().clone().unwrap_or(Ok(()))
     }
 
     /// Whether nobody is left to use the writable side.

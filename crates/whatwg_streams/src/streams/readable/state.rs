@@ -1,10 +1,9 @@
-use super::super::platform::{BoxedStrategy, SharedPtr};
+use super::super::platform::{BoxedStrategy, Mutex, SharedPtr};
 use super::super::shared::{
     REQUESTS_PER_POLL, Release, SizePanicked, StreamResult, WakerSet, WakerSlot, remaining_capacity,
 };
 use super::{CancelRequest, StreamError};
 use futures::{channel::oneshot, future::poll_fn, task::AtomicWaker};
-use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     mem,

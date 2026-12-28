@@ -4,6 +4,7 @@ use super::streams::StreamError;
 use std::{error::Error, future::Future, io, pin::Pin};
 
 pub use futures::future::BoxFuture as PlatformFuture;
+pub use parking_lot::Mutex;
 pub use std::sync::Arc as SharedPtr;
 
 pub trait MaybeSend: Send {}
