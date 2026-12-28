@@ -118,8 +118,8 @@ for (const demo of demos) {
       throw new Error(await status.textContent());
     }
     await shows[demo.id](page);
-    const source = await page.locator('details pre').textContent();
-    assert.ok(source.includes(demo.run), 'the Rust source is shown');
+    // The page fetches its source on the side, and a short demo can finish first.
+    await page.locator('details pre', { hasText: demo.run }).waitFor({ state: 'attached' });
   });
 }
 
