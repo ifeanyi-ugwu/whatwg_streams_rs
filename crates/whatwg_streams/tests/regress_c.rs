@@ -793,10 +793,9 @@ mod tee {
 
     pub type Branch = ReadableStream<u32>;
 
-    pub fn modes() -> [BackpressureMode; 4] {
+    pub fn modes() -> [BackpressureMode; 3] {
         [
             BackpressureMode::SpecCompliant,
-            BackpressureMode::Unbounded,
             BackpressureMode::SlowestConsumer,
             BackpressureMode::Aggregate,
         ]
@@ -1500,10 +1499,9 @@ mod parallel {
         for round in 0..ROUNDS {
             let mode = [
                 BackpressureMode::SpecCompliant,
-                BackpressureMode::Unbounded,
                 BackpressureMode::SlowestConsumer,
                 BackpressureMode::Aggregate,
-            ][round % 4];
+            ][round % 3];
             let log = Log::default();
             let source = ReadableStream::builder(Numbers {
                 next: 0,
@@ -1513,7 +1511,7 @@ mod parallel {
             let (first, second) = source
                 .tee()
                 .backpressure_mode(mode)
-                .strategy(CountQueuingStrategy::new(round % 3))
+                .strategy(CountQueuingStrategy::new(round / 3 % 3))
                 .spawn_parts(tokio::spawn, tokio::spawn, tokio::spawn);
             let read_then_cancel = |branch: tee::Branch, reason: &'static str| {
                 tokio::spawn(async move {

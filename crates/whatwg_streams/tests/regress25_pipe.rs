@@ -308,7 +308,6 @@ fn ready_on_a_branch_without_a_queue_is_demand_in_every_mode() {
     run(|| async {
         for (mode, needs_both) in [
             (BackpressureMode::SpecCompliant, false),
-            (BackpressureMode::Unbounded, false),
             (BackpressureMode::Aggregate, false),
             (BackpressureMode::SlowestConsumer, true),
         ] {

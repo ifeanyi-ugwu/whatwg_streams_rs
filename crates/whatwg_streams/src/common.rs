@@ -133,13 +133,6 @@ pub enum BackpressureMode {
     /// - ⚠️ This can lead to unbounded memory use if one branch lags indefinitely.
     SpecCompliant,
 
-    /// Always pulls if at least one branch is active, ignoring per-branch limits.  
-    /// - Ignores backpressure entirely.  
-    /// - Every chunk is cloned and sent to all active branches.  
-    /// - Can quickly lead to runaway memory usage if consumers stall.  
-    /// - ⚠️ Not part of the WHATWG spec — this is a "push at all costs" mode.
-    Unbounded,
-
     /// Both branches must have buffer space before a pull is made.  
     /// - The slowest consumer throttles the entire stream.  
     /// - Prevents unbounded buffering.  
