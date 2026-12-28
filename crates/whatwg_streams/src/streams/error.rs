@@ -180,8 +180,11 @@ impl From<std::io::Error> for StreamError {
 ///
 /// The result holds a `whatwg_streams::StreamError`, which
 /// [`get_ref`](std::io::Error::get_ref) returns, and converting it back gives that same
-/// error. A `whatwg_streams::local::StreamError` is not `Send`, which `io::Error` requires, so
-/// only its kind and message are kept.
+/// error.
+///
+/// A `whatwg_streams::local::StreamError` is not `Send`, which `io::Error` requires. A state,
+/// such as `Closed`, still converts back into the same state of a
+/// `local::StreamError`. An `Other` keeps only its kind and message.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
         let kind = e

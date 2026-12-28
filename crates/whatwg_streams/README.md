@@ -537,8 +537,10 @@ async fn main() {
 
 `std::io::Error` converts into `StreamError` and back, keeping its
 `ErrorKind`. In the other direction, a `StreamError` that went through an
-`io::Error` or a boxed error comes back as the same error. Made from a
-`local::StreamError`, an `io::Error` keeps only the kind and the message.
+`io::Error` or a boxed error comes back as the same error. An `io::Error`
+made from a `local::StreamError` converts back into a `local::StreamError`
+with the same state, such as `Closed`, and keeps only the kind and the message
+of any other error.
 
 ## `Send` and `local` streams
 
