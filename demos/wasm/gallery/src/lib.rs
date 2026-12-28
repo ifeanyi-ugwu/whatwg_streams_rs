@@ -7,6 +7,7 @@ mod grayscale_png;
 mod page;
 mod png;
 mod png_transform_stream;
+mod queue_gauge;
 mod service_worker;
 mod simple_pump;
 mod simple_random_stream;
@@ -15,6 +16,7 @@ mod simple_writer;
 mod streaming_element;
 mod streaming_element_backpressure;
 mod strings_transform_stream;
+mod tee_modes;
 mod text;
 
 use wasm_bindgen::prelude::*;

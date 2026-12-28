@@ -106,5 +106,19 @@
     "from": "WHATWG-linked",
     "upstream": "https://github.com/TejasQ/basically-streams/tree/master/examples/streaming-pwa",
     "summary": "A service worker streams a page of table rows, which shows as it arrives."
+  },
+  {
+    "id": "tee-modes",
+    "run": "tee_modes",
+    "source": "tee_modes.rs",
+    "title": "Tee modes",
+    "summary": "One stream is teed to a fast and a slow reader, and the tee's mode decides how much is buffered."
+  },
+  {
+    "id": "queue-gauge",
+    "run": "queue_gauge",
+    "source": "queue_gauge.rs",
+    "title": "Queue gauge",
+    "summary": "A producer waits for room in a sink's queue, and a gauge shows how much room is left."
   }
 ]

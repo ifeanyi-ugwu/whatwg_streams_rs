@@ -58,6 +58,12 @@ const shows = {
   'service-worker': async page => assert.equal(
     await page.frameLocator('#output iframe').locator('#end').textContent({ timeout: 5000 }),
     '696 commits'),
+  'tee-modes': async page => {
+    const most = await page.locator('#output tr:last-child td').nth(2).textContent();
+    assert.ok(Number(most) > 8, `SpecCompliant buffered ${most}`);
+  },
+  'queue-gauge': async page =>
+    assert.match(await page.locator('#output p').last().textContent(), /^40 accepted, 40 written/),
 };
 
 const browser = await engines[name]();

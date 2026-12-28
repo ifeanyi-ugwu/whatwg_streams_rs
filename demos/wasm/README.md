@@ -99,7 +99,8 @@ without this crate:
 1. A module in `gallery/src/`, exporting `(output, signal) -> Result<(), JsValue>`.
 2. A page at `gallery/www/<id>/index.html`, copied from another demo's.
 3. An entry in `gallery/www/demos.json`, which the index, the page heading and the test read.
-4. A check in `smoke/run.mjs`. A demo without one fails the test.
+4. A check in `smoke/run.mjs`, and what a finished run shows in `smoke/site.mjs`. A demo without
+   them fails the test.
 
 Material copied or ported from the originals is listed in `gallery/www/assets/NOTICE.md`.
 
@@ -119,6 +120,8 @@ Material copied or ported from the originals is listed in `gallery/www/assets/NO
 | `grayscale-png` | MDN | A transform from a colour PNG to a gray one, a row at a time |
 | `fetch-progress` | WHATWG-linked | A download read chunk by chunk, with a slow transform that holds back the reading |
 | `service-worker` | WHATWG-linked | A custom source in a service worker, streaming a page |
+| `tee-modes` | none | `tee()` under three backpressure modes, with a fast and a slow reader |
+| `queue-gauge` | none | A producer held back by `enqueue_when_ready()`, and `desired_size()` as it runs |
 
 ## Notes
 
