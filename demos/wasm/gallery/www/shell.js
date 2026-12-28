@@ -59,8 +59,13 @@ async function load() {
     .catch(error => { code.textContent = message(error); });
 
   // Unlike `fetch`, `import()` resolves against this script's folder, not the page's.
-  const wasm = await import('./pkg/gallery.js');
-  await wasm.default();
+  // A browser may reuse a file for a while without asking, as GitHub Pages lets it, and the
+  // module and its wasm only fit their own build. So both are asked for by that build.
+  const { BUILD } = await import(`./pkg/build.js?${Date.now()}`);
+  const wasm = await import(`./pkg/gallery.js?${BUILD}`);
+  await wasm.default({
+    module_or_path: new URL(`./pkg/gallery_bg.wasm?${BUILD}`, import.meta.url),
+  });
   if (typeof wasm[demo.run] !== 'function') throw new Error(`the module has no ${demo.run}`);
   return wasm[demo.run];
 }
