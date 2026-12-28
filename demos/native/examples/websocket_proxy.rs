@@ -10,6 +10,9 @@
 //! `ReadableStream` (read via a BYOB reader), the send half a `WritableStream` sink. Each
 //! accepted client spawns two forwarding tasks, one per direction.
 //!
+//! The proxy forwards bytes and not messages: a frame over 4096 bytes, the size of its read
+//! buffer, leaves as several frames.
+//!
 //! Run with: `cargo run --example websocket_proxy`
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -223,9 +226,7 @@ async fn main() {
     let upstream = start_echo_server().await.expect("start echo server");
     let proxy = start_proxy(upstream).await.expect("start proxy");
 
-    if let Err(e) = run_test_client(proxy).await {
-        eprintln!("test client failed: {e}");
-    }
+    run_test_client(proxy).await.expect("test client");
 
     sleep(Duration::from_millis(200)).await; // let background tasks drain
     println!("done.");

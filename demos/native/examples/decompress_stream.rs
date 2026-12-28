@@ -1,10 +1,8 @@
 //! Streaming gzip decompression as a `TransformStream`.
 //!
-//! Compressed bytes are read from a file in fixed-size chunks and fed to a stateful
-//! `Decompress`. One input chunk can expand into more output than a single buffer holds,
-//! so `transform` loops — tracking how much the inflater consumed and produced each call
-//! — and emits every decompressed batch downstream. Pair it with `gzip_transform`, which
-//! writes `compressed_data.gz`.
+//! Compressed bytes are read from a file in fixed-size chunks and written to a
+//! `flate2::write::GzDecoder`, and what it has inflated from each chunk is enqueued. Pair it
+//! with `gzip_transform`, which writes `compressed_data.gz`.
 //!
 //! Run with: `cargo run --example decompress_stream`
 

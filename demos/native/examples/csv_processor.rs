@@ -64,7 +64,7 @@ impl Transformer<String, String> for CsvRowFilter {
     }
 }
 
-/// Appends each row as a line, opening the file on the first write.
+/// Appends each row as a line, to a file that `start` creates.
 pub struct CsvFileWriter {
     file_path: PathBuf,
     file: Option<File>,

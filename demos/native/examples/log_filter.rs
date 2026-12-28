@@ -61,7 +61,7 @@ impl Transformer<String, String> for ErrorFilter {
     }
 }
 
-/// Appends each chunk as a line, opening the file on the first write.
+/// Appends each chunk as a line, to a file that `start` creates.
 pub struct FileWriterSink {
     file_path: PathBuf,
     file: Option<File>,

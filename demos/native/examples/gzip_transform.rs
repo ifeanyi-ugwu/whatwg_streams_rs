@@ -63,7 +63,6 @@ impl ReadableSource<Vec<u8>> for TextDataSource {
 #[derive(Default)]
 pub struct GzipCompressor {
     encoder: Option<GzEncoder<Vec<u8>>>,
-    emitted: usize,
 }
 
 impl Transformer<Vec<u8>, Vec<u8>> for GzipCompressor {
@@ -85,11 +84,9 @@ impl Transformer<Vec<u8>, Vec<u8>> for GzipCompressor {
         // Flush so the inner buffer holds everything compressed so far, then emit only
         // the bytes produced since the previous chunk.
         encoder.flush()?;
-        let produced = encoder.get_ref();
-        if produced.len() > self.emitted {
-            let new_bytes = produced[self.emitted..].to_vec();
-            self.emitted = produced.len();
-            controller.enqueue(new_bytes)?;
+        let produced = std::mem::take(encoder.get_mut());
+        if !produced.is_empty() {
+            controller.enqueue(produced)?;
         }
         Ok(())
     }
@@ -99,9 +96,9 @@ impl Transformer<Vec<u8>, Vec<u8>> for GzipCompressor {
         controller: &mut TransformStreamDefaultController<Vec<u8>>,
     ) -> StreamResult<()> {
         if let Some(encoder) = self.encoder.take() {
-            let finished = encoder.finish()?;
-            if finished.len() > self.emitted {
-                controller.enqueue(finished[self.emitted..].to_vec())?;
+            let rest = encoder.finish()?;
+            if !rest.is_empty() {
+                controller.enqueue(rest)?;
             }
         }
         Ok(())

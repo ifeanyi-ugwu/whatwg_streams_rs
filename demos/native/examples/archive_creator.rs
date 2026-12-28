@@ -2,8 +2,8 @@
 //!
 //! Each input file is appended to a `tar::Builder`; after every file the newly produced
 //! tar bytes are drained (`get_mut` + `mem::take`) and written to the stream as one
-//! chunk, so the full archive is never held in memory — only the current file's tar
-//! block. The writable sink gzips each chunk straight to disk.
+//! chunk, so the archive is never held whole, only one file of it. The writable sink
+//! gzips each chunk straight to disk.
 //!
 //! Run with: `cargo run --example archive_creator`
 
@@ -73,6 +73,8 @@ async fn main() {
     for (name, content) in &input_files {
         let mut header = Header::new_gnu();
         header.set_size(content.len() as u64);
+        // Without it the unpacked files cannot be read.
+        header.set_mode(0o644);
         header.set_cksum();
         builder
             .append_data(&mut header, name, &content[..])

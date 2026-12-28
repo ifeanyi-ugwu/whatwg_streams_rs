@@ -1,9 +1,9 @@
-//! Streaming an HTTP response body through a `ReadableStream`.
+//! Streaming an HTTP response through a `ReadableStream`.
 //!
 //! A raw `TcpStream` is wrapped as a byte-producing source: each `pull` reads up to
 //! `buffer_size` bytes off the socket and enqueues them, closing when the server hangs up
-//! (the request asks for `Connection: close`). The reader consumes the response in chunks
-//! as they arrive off the wire, rather than buffering the whole body first.
+//! (the request asks for `Connection: close`). The reader consumes the response, head and
+//! body, in chunks as they arrive, rather than buffering it whole first.
 //!
 //! The server is in the same program, on a free port, and sends the body in pieces.
 //!

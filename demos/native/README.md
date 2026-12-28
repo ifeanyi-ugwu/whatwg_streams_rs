@@ -1,7 +1,7 @@
 # whatwg_streams examples
 
 A gallery of standalone programs exercising the [`whatwg_streams`](../../crates/whatwg_streams)
-crate, a Rust port of the WHATWG Streams API. Each file is self-contained; run one with:
+crate, a Rust port of the WHATWG Streams API. Each file is one program; run one with:
 
 ```bash
 cargo run --example <name>
@@ -19,7 +19,7 @@ Compression:
 
 - `gzip_transform` — streaming gzip compression, confirmed by a round-trip
 - `decompress_stream` — streaming gzip decompression (pairs with `gzip_transform`)
-- `archive_creator` — stream files into a `.tar.gz`, one tar block at a time
+- `archive_creator` — stream files into a `.tar.gz`, one file at a time
 
 Files:
 
@@ -30,11 +30,11 @@ Files:
 Pipelines:
 
 - `backpressure_demo` — watch a fast producer stall against a slow sink (prints `desired_size`)
-- `multi_stage_pipeline` — a five-stage pipeline that changes type at each step, output as gzipped NDJSON
+- `multi_stage_pipeline` — a pipeline of four transforms that changes type along the way, output as gzipped NDJSON
 
 Sockets:
 
-- `http_response` — stream an HTTP response body off a `TcpStream`
+- `http_response` — stream an HTTP response off a `TcpStream`
 - `tcp_relay` — wrap the halves of a TCP socket as a stream source and sink
 - `websocket_proxy` — a bidirectional WebSocket proxy over byte streams
 

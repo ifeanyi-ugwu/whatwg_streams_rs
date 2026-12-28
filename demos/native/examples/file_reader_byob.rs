@@ -1,9 +1,10 @@
 //! Reading a file with a BYOB reader and caller-controlled buffer sizes.
 //!
-//! A byte `ReadableStream` over a file is read through a BYOB reader: each `read` fills a
-//! buffer the caller supplies, so the caller decides how large each read is (here cycling
-//! 4 KB / 8 KB / 16 KB) and owns the allocation. The source enqueues a `Vec` of its own,
-//! and the read copies from it. `buffer_pool` reads into the buffer without that copy.
+//! A byte `ReadableStream` over a file is read through a BYOB reader: each `read` fills up
+//! to the length of a buffer the caller supplies, so the caller owns the allocation and
+//! limits each read (here cycling 4 KB / 8 KB / 16 KB). The source enqueues a `Vec` of its
+//! own of up to 8 KB, and the read copies from it. `buffer_pool` has the source read into
+//! the caller's buffer, without that copy.
 //!
 //! Run with: `cargo run --example file_reader_byob`
 
@@ -59,7 +60,7 @@ async fn main() {
     let stream = ReadableStream::builder_bytes(FileByobSource::new(&path)).spawn(tokio::spawn);
     let reader = stream.get_byob_reader();
 
-    // The caller picks each read's buffer size; BYOB fills exactly that buffer.
+    // The caller picks each read's buffer size, the most that the read can return.
     let sizes = [4096usize, 8192, 16384];
     let mut total = 0u64;
     let mut reads = 0;

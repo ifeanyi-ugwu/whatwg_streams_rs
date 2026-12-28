@@ -3,12 +3,11 @@
 //! The data is newline-delimited JSON — one object per line — the format you reach for
 //! when records must be processed incrementally. The source reads the file in byte
 //! chunks; a transform buffers them, slices out each complete line as it arrives, and
-//! deserializes it into a `Person`; the sink prints each one. At no point is more than a
-//! single line held in memory, so this scales to files far larger than RAM.
+//! deserializes it into a `Person`; the sink prints each one. The transform holds no more than
+//! a line and the rest of a chunk, so this scales to files far larger than RAM.
 //!
-//! A bracketed `[...]` JSON array cannot be streamed this way — the whole array is one
-//! value and must be parsed at once. NDJSON exists precisely to make per-record
-//! streaming possible.
+//! A bracketed `[...]` JSON array is one value, which this line by line split cannot take
+//! apart. NDJSON makes each record a value of its own.
 //!
 //! Run with: `cargo run --example json_stream`
 

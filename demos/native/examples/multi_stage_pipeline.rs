@@ -1,7 +1,7 @@
-//! A multi-stage pipeline that changes data type at each step.
+//! A pipeline of several stages, with the data type changing along the way.
 //!
-//! Raw log lines flow through five transforms before hitting a file sink:
-//!   source(String) -> parse(LogEntry) -> filter(LogEntry) -> enrich(String/JSON)
+//! Raw log lines flow through four transforms into a file sink:
+//!   source(String) -> parse(LogEntry) -> filter(LogEntry) -> enrich(String of JSON)
 //!   -> gzip(Vec<u8>) -> file
 //!
 //! Each `pipe_through` hands the next stage the previous stage's readable side, so the
@@ -190,7 +190,6 @@ impl Transformer<LogEntry, String> for MetadataEnricher {
 #[derive(Default)]
 pub struct JsonlGzipCompressor {
     encoder: Option<GzEncoder<Vec<u8>>>,
-    emitted: usize,
 }
 
 impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
@@ -210,11 +209,9 @@ impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
         let encoder = self.encoder.as_mut().expect("encoder set in start");
         writeln!(encoder, "{chunk}")?;
         encoder.flush()?;
-        let produced = encoder.get_ref();
-        if produced.len() > self.emitted {
-            let new_bytes = produced[self.emitted..].to_vec();
-            self.emitted = produced.len();
-            controller.enqueue(new_bytes)?;
+        let produced = std::mem::take(encoder.get_mut());
+        if !produced.is_empty() {
+            controller.enqueue(produced)?;
         }
         Ok(())
     }
@@ -224,9 +221,9 @@ impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
         controller: &mut TransformStreamDefaultController<Vec<u8>>,
     ) -> StreamResult<()> {
         if let Some(encoder) = self.encoder.take() {
-            let finished = encoder.finish()?;
-            if finished.len() > self.emitted {
-                controller.enqueue(finished[self.emitted..].to_vec())?;
+            let rest = encoder.finish()?;
+            if !rest.is_empty() {
+                controller.enqueue(rest)?;
             }
         }
         Ok(())
