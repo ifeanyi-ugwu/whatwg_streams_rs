@@ -3,16 +3,16 @@
 //! The data is newline-delimited JSON — one object per line — the format you reach for
 //! when records must be processed incrementally. The source reads the file in byte
 //! chunks; a transform buffers them, slices out each complete line as it arrives, and
-//! deserializes it into a `Person`; the sink prints each one. At no point is more than a
-//! single line held in memory, so this scales to files far larger than RAM.
+//! deserializes it into a `Person`; the sink prints each one. The transform holds no more than
+//! a line and the rest of a chunk, so this scales to files far larger than RAM.
 //!
-//! A bracketed `[...]` JSON array cannot be streamed this way — the whole array is one
-//! value and must be parsed at once. NDJSON exists precisely to make per-record
-//! streaming possible.
+//! A bracketed `[...]` JSON array is one value, which this line by line split cannot take
+//! apart. NDJSON makes each record a value of its own.
 //!
 //! Run with: `cargo run --example json_stream`
 
 use serde::Deserialize;
+use std::path::Path;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use whatwg_streams::{
@@ -34,7 +34,7 @@ pub struct NdjsonFileSource {
 }
 
 impl NdjsonFileSource {
-    pub async fn open(path: &str, buffer_size: usize) -> std::io::Result<Self> {
+    pub async fn open(path: &Path, buffer_size: usize) -> std::io::Result<Self> {
         Ok(Self {
             file: File::open(path).await?,
             buffer_size,
@@ -119,9 +119,9 @@ impl WritableSink<Person> for ConsoleSink {
 
 #[tokio::main]
 async fn main() {
-    let path = "people.ndjson";
+    let path = std::env::temp_dir().join("people.ndjson");
     tokio::fs::write(
-        path,
+        &path,
         "{\"name\":\"Alice\",\"age\":30}\n{\"name\":\"Bob\",\"age\":25}\n{\"name\":\"Charlie\",\"age\":35}\n",
     )
     .await
@@ -129,12 +129,14 @@ async fn main() {
 
     // A deliberately small read buffer so lines genuinely split across chunks, exercising
     // the parser's cross-chunk buffering.
-    let input = NdjsonFileSource::open(path, 16).await.expect("open ndjson");
+    let input = NdjsonFileSource::open(&path, 16)
+        .await
+        .expect("open ndjson");
     let source = ReadableStream::builder(input).spawn(tokio::spawn);
     let parser = TransformStream::builder(PersonParser::default()).spawn(tokio::spawn);
     let mut sink = WritableStream::builder(ConsoleSink).spawn(tokio::spawn);
 
-    println!("streaming people from {path}:");
+    println!("streaming people from {}:", path.display());
     let mut people = source.pipe_through(parser, None).spawn(tokio::spawn);
     people
         .pipe_to(&mut sink, None)

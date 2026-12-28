@@ -6,6 +6,7 @@
 //!
 //! Run with: `cargo run --example log_filter`
 
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use whatwg_streams::{
@@ -60,16 +61,16 @@ impl Transformer<String, String> for ErrorFilter {
     }
 }
 
-/// Appends each chunk as a line, opening the file on the first write.
+/// Appends each chunk as a line, to a file that `start` creates.
 pub struct FileWriterSink {
-    file_path: String,
+    file_path: PathBuf,
     file: Option<File>,
 }
 
 impl FileWriterSink {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            file_path: path.to_string(),
+            file_path: path.to_path_buf(),
             file: None,
         }
     }
@@ -113,10 +114,10 @@ async fn main() {
         "2024-01-01 10:20:11 INFO: Background job completed successfully",
     ];
 
-    let output_path = "filtered_errors.log";
+    let output_path = std::env::temp_dir().join("filtered_errors.log");
     let source = ReadableStream::builder(LogFileSource::new(log_data)).spawn(tokio::spawn);
     let filter = TransformStream::builder(ErrorFilter).spawn(tokio::spawn);
-    let mut sink = WritableStream::builder(FileWriterSink::new(output_path)).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(FileWriterSink::new(&output_path)).spawn(tokio::spawn);
 
     let mut errors = source.pipe_through(filter, None).spawn(tokio::spawn);
     errors
@@ -124,12 +125,13 @@ async fn main() {
         .await
         .expect("pipe should complete");
 
-    let content = tokio::fs::read_to_string(output_path)
+    let content = tokio::fs::read_to_string(&output_path)
         .await
         .expect("read back output");
     println!(
-        "wrote {} ERROR lines to {output_path}:",
-        content.lines().count()
+        "wrote {} ERROR lines to {}:",
+        content.lines().count(),
+        output_path.display()
     );
     print!("{content}");
 }

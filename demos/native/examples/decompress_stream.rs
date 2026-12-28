@@ -1,15 +1,14 @@
 //! Streaming gzip decompression as a `TransformStream`.
 //!
-//! Compressed bytes are read from a file in fixed-size chunks and fed to a stateful
-//! `Decompress`. One input chunk can expand into more output than a single buffer holds,
-//! so `transform` loops — tracking how much the inflater consumed and produced each call
-//! — and emits every decompressed batch downstream. Pair it with `gzip_transform`, which
-//! writes `compressed_data.gz`.
+//! Compressed bytes are read from a file in fixed-size chunks and written to a
+//! `flate2::write::GzDecoder`, and what it has inflated from each chunk is enqueued. Pair it
+//! with `gzip_transform`, which writes `compressed_data.gz`.
 //!
 //! Run with: `cargo run --example decompress_stream`
 
 use flate2::write::GzDecoder;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use whatwg_streams::{
@@ -25,7 +24,7 @@ pub struct CompressedFileSource {
 }
 
 impl CompressedFileSource {
-    pub async fn new(path: &str, buffer_size: usize) -> io::Result<Self> {
+    pub async fn new(path: &Path, buffer_size: usize) -> io::Result<Self> {
         Ok(Self {
             file: File::open(path).await?,
             buffer_size,
@@ -96,14 +95,14 @@ impl Transformer<Vec<u8>, Vec<u8>> for GzipDecompressor {
 
 /// Writes decompressed bytes to a file.
 pub struct DecompressedFileWriter {
-    file_path: String,
+    file_path: PathBuf,
     file: Option<File>,
 }
 
 impl DecompressedFileWriter {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            file_path: path.to_string(),
+            file_path: path.to_path_buf(),
             file: None,
         }
     }
@@ -136,16 +135,16 @@ impl WritableSink<Vec<u8>> for DecompressedFileWriter {
 
 #[tokio::main]
 async fn main() {
-    let source_path = "compressed_data.gz";
-    let dest_path = "decompressed_output.txt";
+    let source_path = std::env::temp_dir().join("compressed_data.gz");
+    let dest_path = std::env::temp_dir().join("decompressed_output.txt");
 
-    let input = CompressedFileSource::new(source_path, 1024)
+    let input = CompressedFileSource::new(&source_path, 1024)
         .await
         .expect("open compressed_data.gz (run the gzip_transform example first)");
     let source = ReadableStream::builder(input).spawn(tokio::spawn);
     let inflate = TransformStream::builder(GzipDecompressor::default()).spawn(tokio::spawn);
     let mut sink =
-        WritableStream::builder(DecompressedFileWriter::new(dest_path)).spawn(tokio::spawn);
+        WritableStream::builder(DecompressedFileWriter::new(&dest_path)).spawn(tokio::spawn);
 
     let mut plain = source.pipe_through(inflate, None).spawn(tokio::spawn);
     plain
@@ -153,9 +152,9 @@ async fn main() {
         .await
         .expect("pipe should complete");
 
-    let size = tokio::fs::metadata(dest_path)
+    let size = tokio::fs::metadata(&dest_path)
         .await
         .expect("stat output")
         .len();
-    println!("wrote {dest_path} ({size} bytes)");
+    println!("wrote {} ({size} bytes)", dest_path.display());
 }

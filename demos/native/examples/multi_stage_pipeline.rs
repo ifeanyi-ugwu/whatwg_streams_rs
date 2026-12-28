@@ -1,7 +1,7 @@
-//! A multi-stage pipeline that changes data type at each step.
+//! A pipeline of several stages, with the data type changing along the way.
 //!
-//! Raw log lines flow through five transforms before hitting a file sink:
-//!   source(String) -> parse(LogEntry) -> filter(LogEntry) -> enrich(String/JSON)
+//! Raw log lines flow through four transforms into a file sink:
+//!   source(String) -> parse(LogEntry) -> filter(LogEntry) -> enrich(String of JSON)
 //!   -> gzip(Vec<u8>) -> file
 //!
 //! Each `pipe_through` hands the next stage the previous stage's readable side, so the
@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use whatwg_streams::{
@@ -189,7 +190,6 @@ impl Transformer<LogEntry, String> for MetadataEnricher {
 #[derive(Default)]
 pub struct JsonlGzipCompressor {
     encoder: Option<GzEncoder<Vec<u8>>>,
-    emitted: usize,
 }
 
 impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
@@ -209,11 +209,9 @@ impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
         let encoder = self.encoder.as_mut().expect("encoder set in start");
         writeln!(encoder, "{chunk}")?;
         encoder.flush()?;
-        let produced = encoder.get_ref();
-        if produced.len() > self.emitted {
-            let new_bytes = produced[self.emitted..].to_vec();
-            self.emitted = produced.len();
-            controller.enqueue(new_bytes)?;
+        let produced = std::mem::take(encoder.get_mut());
+        if !produced.is_empty() {
+            controller.enqueue(produced)?;
         }
         Ok(())
     }
@@ -223,9 +221,9 @@ impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
         controller: &mut TransformStreamDefaultController<Vec<u8>>,
     ) -> StreamResult<()> {
         if let Some(encoder) = self.encoder.take() {
-            let finished = encoder.finish()?;
-            if finished.len() > self.emitted {
-                controller.enqueue(finished[self.emitted..].to_vec())?;
+            let rest = encoder.finish()?;
+            if !rest.is_empty() {
+                controller.enqueue(rest)?;
             }
         }
         Ok(())
@@ -234,14 +232,14 @@ impl Transformer<String, Vec<u8>> for JsonlGzipCompressor {
 
 /// Final stage — writes the compressed bytes to a file.
 pub struct CompressedJsonWriter {
-    path: String,
+    path: PathBuf,
     file: Option<File>,
 }
 
 impl CompressedJsonWriter {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            path: path.to_string(),
+            path: path.to_path_buf(),
             file: None,
         }
     }
@@ -274,7 +272,7 @@ impl WritableSink<Vec<u8>> for CompressedJsonWriter {
 
 #[tokio::main]
 async fn main() {
-    let output_file = "processed_logs.jsonl.gz";
+    let output_file = std::env::temp_dir().join("processed_logs.jsonl.gz");
 
     let source = ReadableStream::builder(LogDataSource::new()).spawn(tokio::spawn);
     let parser = TransformStream::builder(LogParser).spawn(tokio::spawn);
@@ -284,7 +282,7 @@ async fn main() {
     let enricher = TransformStream::builder(MetadataEnricher::default()).spawn(tokio::spawn);
     let compressor = TransformStream::builder(JsonlGzipCompressor::default()).spawn(tokio::spawn);
     let mut writer =
-        WritableStream::builder(CompressedJsonWriter::new(output_file)).spawn(tokio::spawn);
+        WritableStream::builder(CompressedJsonWriter::new(&output_file)).spawn(tokio::spawn);
 
     println!("running: source -> parse -> filter(ERROR,WARN) -> enrich -> gzip -> file");
     let parsed = source.pipe_through(parser, None).spawn(tokio::spawn);
@@ -296,11 +294,11 @@ async fn main() {
         .await
         .expect("pipeline should complete");
 
-    verify_output(output_file).await;
+    verify_output(&output_file).await;
 }
 
 /// Decompresses the output and reports how many entries survived the filter.
-async fn verify_output(path: &str) {
+async fn verify_output(path: &Path) {
     use flate2::read::GzDecoder;
     use std::io::Read;
 
@@ -318,7 +316,8 @@ async fn verify_output(path: &str) {
         .collect();
 
     println!(
-        "wrote {path} ({} bytes): {} entries, levels {:?}",
+        "wrote {} ({} bytes): {} entries, levels {:?}",
+        path.display(),
         compressed.len(),
         entries.len(),
         entries.iter().map(|e| &e.entry.level).collect::<Vec<_>>(),

@@ -2,7 +2,7 @@
 //!
 //! `read_owned` transfers an owned buffer into the stream; the source fills it
 //! directly (via `byob_request` / `respond`) and ownership returns to the caller,
-//! so the file's bytes land straight in the caller's buffer with no queue copy.
+//! so the stream copies nothing on the way. (`tokio::fs::File` has a buffer of its own.)
 //! Because the buffer comes back, it can be reused: each read borrows a buffer
 //! from a pool and returns it afterwards, so steady state allocates nothing. The
 //! "buffers available for reuse" line shows a returned buffer being handed back
@@ -72,7 +72,7 @@ pub struct FileByteSource {
 impl ReadableByteSource for FileByteSource {
     async fn pull(&mut self, controller: &mut ReadableByteStreamController) -> StreamResult<()> {
         if let Some(mut req) = controller.byob_request() {
-            // Zero-copy: read the file straight into the reader's pooled buffer.
+            // Read the file into the reader's pooled buffer, with no queue in between.
             let n = self.file.read(&mut req).await?;
             if n == 0 {
                 controller.close()?;
@@ -95,14 +95,14 @@ impl ReadableByteSource for FileByteSource {
 
 #[tokio::main]
 async fn main() {
-    let demo_path = "buffer_pool_demo.txt";
-    tokio::fs::write(demo_path, "Hello buffer pool!\n".repeat(512))
+    let demo_path = std::env::temp_dir().join("buffer_pool_demo.txt");
+    tokio::fs::write(&demo_path, "Hello buffer pool!\n".repeat(512))
         .await
         .expect("write demo file");
 
     // 4 KB buffers so the ~9.5 KB file takes several reads and buffer reuse is visible.
     let pool = BufferPool::new(4 * 1024, 4);
-    let file = File::open(demo_path).await.expect("open demo file");
+    let file = File::open(&demo_path).await.expect("open demo file");
     let stream = ReadableStream::builder_bytes(FileByteSource { file }).spawn(tokio::spawn);
     let reader = stream.get_byob_reader();
 
@@ -122,5 +122,5 @@ async fn main() {
     }
     println!("read {total} bytes total");
 
-    let _ = tokio::fs::remove_file(demo_path).await;
+    let _ = tokio::fs::remove_file(&demo_path).await;
 }
