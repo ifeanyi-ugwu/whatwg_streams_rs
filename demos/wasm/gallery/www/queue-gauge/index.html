@@ -7,12 +7,13 @@
     <link rel="stylesheet" href="../style.css">
   </head>
   <body data-demo="queue-gauge">
-    <p>A producer offers 40 chunks, one every 50 ms, to a sink that takes its time.
+    <p>A producer offers 40 chunks, at most one every 50 ms, to a sink that takes its time.
       <code>enqueue_when_ready()</code> waits while the queue is full, and the gauge shows
-      <code>desired_size()</code>. The delay can be changed during a run.</p>
-    <p><label>High-water mark <input type="range" id="mark" min="1" max="16" value="8"
+      <code>desired_size()</code>. The delay can be changed during a run. Keep the tab in view: a browser slows the timers of a
+      hidden one.</p>
+    <p><label>High-water mark <input type="range" autocomplete="off" id="mark" min="1" max="16" value="8"
       oninput="this.nextElementSibling.value = this.value"> <output>8</output></label>
-    <label>Sink delay <input type="range" id="delay" min="0" max="200" value="100"
+    <label>Sink delay <input type="range" autocomplete="off" id="delay" min="0" max="200" value="100"
       oninput="this.nextElementSibling.value = this.value"> <output>100</output> ms</label></p>
     <div id="output"></div>
     <script type="module" src="../shell.js"></script>

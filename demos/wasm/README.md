@@ -8,7 +8,7 @@ Browser demos of the WHATWG Streams API, compiled from Rust to WebAssembly with
 MDN's [`dom-examples/streams`](https://github.com/mdn/dom-examples/tree/main/streams)
 gallery — runnable live at
 [mdn.github.io/dom-examples/streams](https://mdn.github.io/dom-examples/streams/) —
-reimplemented in Rust.
+reimplemented in Rust, plus two demos of what the crate adds.
 
 This gallery is its own Cargo workspace, separate from the root, because `.cargo/config.toml` builds
 everything in it for wasm32. It holds:

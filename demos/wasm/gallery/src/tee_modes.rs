@@ -8,7 +8,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Element, HtmlElement, HtmlProgressElement, HtmlSelectElement};
 use whatwg_streams::local::{
     ReadableSource, ReadableStream, ReadableStreamDefaultController, ReadableStreamDefaultReader,
-    StreamResult,
+    StreamError, StreamResult,
 };
 use whatwg_streams::{BackpressureMode, CountQueuingStrategy};
 use whatwg_streams_web::{abort_signal, js_value};
@@ -79,20 +79,28 @@ impl Counts {
     }
 }
 
-struct Numbers(Rc<Counts>);
+struct Numbers {
+    counts: Rc<Counts>,
+    cancelled: Rc<Cell<bool>>,
+}
 
 impl ReadableSource<u32> for Numbers {
     async fn pull(
         &mut self,
         controller: &mut ReadableStreamDefaultController<u32>,
     ) -> StreamResult<()> {
-        let next = self.0.pulled.get() + 1;
-        self.0.pulled.set(next);
-        self.0.show();
+        let next = self.counts.pulled.get() + 1;
+        self.counts.pulled.set(next);
+        self.counts.show();
         controller.enqueue(next)?;
         if next == CHUNKS {
             controller.close()?;
         }
+        Ok(())
+    }
+
+    async fn cancel(&mut self, _reason: Option<StreamError>) -> StreamResult<()> {
+        self.cancelled.set(true);
         Ok(())
     }
 }
@@ -136,14 +144,18 @@ pub async fn tee_modes(output: HtmlElement, signal: web_sys::AbortSignal) -> Res
     });
     counts.show();
 
+    let cancelled = Rc::new(Cell::new(false));
     // The source keeps no queue of its own, so every chunk pulled is in a branch.
-    let (fast, slow) = ReadableStream::builder(Numbers(counts.clone()))
-        .strategy(CountQueuingStrategy::new(0))
-        .spawn(spawn_local)
-        .tee()
-        .backpressure_mode(mode)
-        .strategy(CountQueuingStrategy::new(mark))
-        .spawn(spawn_local);
+    let (fast, slow) = ReadableStream::builder(Numbers {
+        counts: counts.clone(),
+        cancelled: cancelled.clone(),
+    })
+    .strategy(CountQueuingStrategy::new(0))
+    .spawn(spawn_local)
+    .tee()
+    .backpressure_mode(mode)
+    .strategy(CountQueuingStrategy::new(mark))
+    .spawn(spawn_local);
     let (fast, slow) = (fast.get_reader(), slow.get_reader());
     let reading = async {
         futures::join!(
@@ -158,6 +170,14 @@ pub async fn tee_modes(output: HtmlElement, signal: web_sys::AbortSignal) -> Res
             let (first, second) =
                 futures::join!(fast.cancel(Some(reason.clone())), slow.cancel(Some(reason)));
             first.and(second).map_err(js_value)?;
+            let source = if cancelled.get() {
+                "The source was cancelled"
+            } else {
+                "The source had already closed"
+            };
+            counts.line.set_text_content(Some(&format!(
+                "{source}. The buffered chunks shown below are discarded."
+            )));
             Err(signal.reason())
         }
     }

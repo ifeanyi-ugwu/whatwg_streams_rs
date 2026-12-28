@@ -412,6 +412,7 @@ const checks = {
       await status(page, 'cancelled');
       const shown = await page.locator('#output').innerText();
       assert.ok((await table())[1][0] < 40);
+      assert.match(await page.locator('#output p').textContent(), /^The source was cancelled/);
       await wait(400);
       assert.equal(await page.locator('#output').innerText(), shown, 'nothing moves after a cancel');
       await page.click('#reset');
@@ -421,7 +422,8 @@ const checks = {
   },
 
   async 'queue-gauge'(page, open) {
-    const line = page.locator('#output p').last();
+    const counts = page.locator('#output p').nth(1);
+    const sink = page.locator('#output p').nth(2);
     const room = () => page.locator('#output progress').evaluate(bar => bar.value);
     const start = async (mark, delay) => {
       await open();
@@ -432,7 +434,8 @@ const checks = {
     const run = async (mark, delay) => {
       await start(mark, delay);
       await status(page, 'done');
-      const [accepted, written, waits, least] = (await line.textContent()).match(/\d+/g).map(Number);
+      const [accepted, waits, least] = (await counts.textContent()).match(/\d+/g).map(Number);
+      const written = Number.parseInt(await sink.textContent(), 10);
       assert.deepEqual([accepted, written, await room()], [40, 40, mark]);
       return { waits, least };
     };
@@ -449,15 +452,24 @@ const checks = {
     await slide(page, '#delay', 0);
     await page.waitForFunction(() => document.querySelector('#output progress').value >= 7, null,
       { timeout: 1000 });
-    assert.ok(Number((await line.textContent()).match(/\d+/)[0]) < 40, 'during the run');
+    assert.ok(Number.parseInt(await counts.textContent(), 10) < 40, 'during the run');
+
+    // Once the producer is done, only the reading of each frame shows the queue emptying.
+    await start(8, 100);
+    await page.waitForFunction(() => {
+      const text = document.querySelectorAll('#output p')[1]?.textContent;
+      const room = document.querySelector('#output progress')?.value;
+      return text?.startsWith('40 accepted') && room >= 3 && room <= 6;
+    }, null, { polling: 20 });
+    await status(page, 'done');
 
     await start(8, 200);
     await page.waitForFunction(() => document.querySelector('#output progress')?.value === 0);
     await page.click('#cancel');
     await status(page, 'cancelled');
-    const shown = await line.textContent();
+    const shown = await sink.textContent();
     await wait(500);
-    assert.equal(await line.textContent(), shown, 'nothing is written after a cancel');
+    assert.equal(await sink.textContent(), shown, 'nothing is written after a cancel');
     await page.click('#reset');
     await status(page, 'ready');
     assert.equal(await count(page, '#output > *'), 0);

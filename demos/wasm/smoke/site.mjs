@@ -62,8 +62,11 @@ const shows = {
     const most = await page.locator('#output tr:last-child td').nth(2).textContent();
     assert.ok(Number(most) > 8, `SpecCompliant buffered ${most}`);
   },
-  'queue-gauge': async page =>
-    assert.match(await page.locator('#output p').last().textContent(), /^40 accepted, 40 written/),
+  'queue-gauge': async page => {
+    const [, counts, sink] = await page.locator('#output p').allTextContents();
+    assert.match(counts, /^40 accepted, [1-9]\d* waits for room, least room 0$/);
+    assert.match(sink, /^40 written/);
+  },
 };
 
 const browser = await engines[name]();
