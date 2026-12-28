@@ -78,7 +78,7 @@ BROWSER=firefox node site.mjs http://localhost:8080/gallery/www/
 ## Publishing
 
 On `main`, the same workflow publishes `gallery/www/` to GitHub Pages after the tests pass, then
-runs `site.mjs` against the public address. A failure there
+runs `site.mjs` against the public address in Chrome, Firefox and WebKit. A failure there
 leaves the published site as it is, with no way back but another change. Pages lets a browser reuse
 a file for ten minutes, so a returning visitor may see old pages for that long. The wasm and its
 JavaScript are asked for by their build, so those two match.
