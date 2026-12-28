@@ -9,6 +9,7 @@
 
 use flate2::{Compression, write::GzEncoder};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use whatwg_streams::{
@@ -109,15 +110,15 @@ impl Transformer<Vec<u8>, Vec<u8>> for GzipCompressor {
 
 /// Writes compressed bytes to a file.
 pub struct CompressedFileWriter {
-    path: String,
+    path: PathBuf,
     file: Option<File>,
     bytes_written: usize,
 }
 
 impl CompressedFileWriter {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            path: path.to_string(),
+            path: path.to_path_buf(),
             file: None,
             bytes_written: 0,
         }
@@ -152,11 +153,11 @@ impl WritableSink<Vec<u8>> for CompressedFileWriter {
 
 #[tokio::main]
 async fn main() {
-    let output_file = "compressed_data.gz";
+    let output_file = std::env::temp_dir().join("compressed_data.gz");
     let source = ReadableStream::builder(TextDataSource::sample_data()).spawn(tokio::spawn);
     let gzip = TransformStream::builder(GzipCompressor::default()).spawn(tokio::spawn);
     let mut sink =
-        WritableStream::builder(CompressedFileWriter::new(output_file)).spawn(tokio::spawn);
+        WritableStream::builder(CompressedFileWriter::new(&output_file)).spawn(tokio::spawn);
 
     let mut compressed = source.pipe_through(gzip, None).spawn(tokio::spawn);
     compressed
@@ -164,16 +165,16 @@ async fn main() {
         .await
         .expect("pipe should complete");
 
-    let size = tokio::fs::metadata(output_file)
+    let size = tokio::fs::metadata(&output_file)
         .await
         .expect("stat output")
         .len();
-    println!("wrote {output_file} ({size} bytes)");
-    verify_roundtrip(output_file).await;
+    println!("wrote {} ({size} bytes)", output_file.display());
+    verify_roundtrip(&output_file).await;
 }
 
 /// Reads the compressed file back and decompresses it to confirm integrity.
-async fn verify_roundtrip(path: &str) {
+async fn verify_roundtrip(path: &Path) {
     use flate2::read::GzDecoder;
     use std::io::Read;
 

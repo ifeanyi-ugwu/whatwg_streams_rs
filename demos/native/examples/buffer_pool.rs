@@ -95,14 +95,14 @@ impl ReadableByteSource for FileByteSource {
 
 #[tokio::main]
 async fn main() {
-    let demo_path = "buffer_pool_demo.txt";
-    tokio::fs::write(demo_path, "Hello buffer pool!\n".repeat(512))
+    let demo_path = std::env::temp_dir().join("buffer_pool_demo.txt");
+    tokio::fs::write(&demo_path, "Hello buffer pool!\n".repeat(512))
         .await
         .expect("write demo file");
 
     // 4 KB buffers so the ~9.5 KB file takes several reads and buffer reuse is visible.
     let pool = BufferPool::new(4 * 1024, 4);
-    let file = File::open(demo_path).await.expect("open demo file");
+    let file = File::open(&demo_path).await.expect("open demo file");
     let stream = ReadableStream::builder_bytes(FileByteSource { file }).spawn(tokio::spawn);
     let reader = stream.get_byob_reader();
 
@@ -122,5 +122,5 @@ async fn main() {
     }
     println!("read {total} bytes total");
 
-    let _ = tokio::fs::remove_file(demo_path).await;
+    let _ = tokio::fs::remove_file(&demo_path).await;
 }

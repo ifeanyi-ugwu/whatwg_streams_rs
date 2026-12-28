@@ -2,8 +2,8 @@
 //!
 //! A byte `ReadableStream` over a file is read through a BYOB reader: each `read` fills a
 //! buffer the caller supplies, so the caller decides how large each read is (here cycling
-//! 4 KB / 8 KB / 16 KB) and owns the allocation. The source reads straight into that
-//! buffer, with no intermediate per-chunk `Vec`.
+//! 4 KB / 8 KB / 16 KB) and owns the allocation. The source enqueues a `Vec` of its own,
+//! and the read copies from it. `buffer_pool` reads into the buffer without that copy.
 //!
 //! Run with: `cargo run --example file_reader_byob`
 
@@ -14,7 +14,7 @@ use whatwg_streams::{
     ReadableByteSource, ReadableByteStreamController, ReadableStream, StreamResult,
 };
 
-/// Byte source that reads a file into each provided BYOB buffer.
+/// Byte source that reads a file, up to 8 KB a pull.
 pub struct FileByobSource {
     file: Option<File>,
     path: PathBuf,
@@ -51,12 +51,12 @@ impl ReadableByteSource for FileByobSource {
 
 #[tokio::main]
 async fn main() {
-    let path = "byob_sample.txt";
-    tokio::fs::write(path, "A".repeat(64 * 1024))
+    let path = std::env::temp_dir().join("byob_sample.txt");
+    tokio::fs::write(&path, "A".repeat(64 * 1024))
         .await
         .expect("write sample file");
 
-    let stream = ReadableStream::builder_bytes(FileByobSource::new(path)).spawn(tokio::spawn);
+    let stream = ReadableStream::builder_bytes(FileByobSource::new(&path)).spawn(tokio::spawn);
     let reader = stream.get_byob_reader();
 
     // The caller picks each read's buffer size; BYOB fills exactly that buffer.
@@ -80,5 +80,5 @@ async fn main() {
     }
 
     println!("done: {total} bytes in {reads} reads");
-    let _ = tokio::fs::remove_file(path).await;
+    let _ = tokio::fs::remove_file(&path).await;
 }

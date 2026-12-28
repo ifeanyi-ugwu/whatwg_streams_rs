@@ -6,6 +6,7 @@
 //!
 //! Run with: `cargo run --example csv_processor`
 
+use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use whatwg_streams::{
@@ -65,14 +66,14 @@ impl Transformer<String, String> for CsvRowFilter {
 
 /// Appends each row as a line, opening the file on the first write.
 pub struct CsvFileWriter {
-    file_path: String,
+    file_path: PathBuf,
     file: Option<File>,
 }
 
 impl CsvFileWriter {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            file_path: path.to_string(),
+            file_path: path.to_path_buf(),
             file: None,
         }
     }
@@ -114,14 +115,14 @@ async fn main() {
         "4,Dan,user",
     ];
 
-    let output_path = "filtered_admins.csv";
+    let output_path = std::env::temp_dir().join("filtered_admins.csv");
     let source = ReadableStream::builder(CsvSource::new(rows)).spawn(tokio::spawn);
     let filter = TransformStream::builder(CsvRowFilter {
         column: 2,
         value: "admin".into(),
     })
     .spawn(tokio::spawn);
-    let mut sink = WritableStream::builder(CsvFileWriter::new(output_path)).spawn(tokio::spawn);
+    let mut sink = WritableStream::builder(CsvFileWriter::new(&output_path)).spawn(tokio::spawn);
 
     let mut admins = source.pipe_through(filter, None).spawn(tokio::spawn);
     admins
@@ -129,9 +130,9 @@ async fn main() {
         .await
         .expect("pipe should complete");
 
-    let content = tokio::fs::read_to_string(output_path)
+    let content = tokio::fs::read_to_string(&output_path)
         .await
         .expect("read back output");
-    println!("wrote admin rows to {output_path}:");
+    println!("wrote admin rows to {}:", output_path.display());
     print!("{content}");
 }

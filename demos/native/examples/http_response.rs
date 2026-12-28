@@ -5,12 +5,14 @@
 //! (the request asks for `Connection: close`). The reader consumes the response in chunks
 //! as they arrive off the wire, rather than buffering the whole body first.
 //!
-//! Requires network access (connects to example.com:80).
+//! The server is in the same program, on a free port, and sends the body in pieces.
 //!
 //! Run with: `cargo run --example http_response`
 
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::sleep;
 use whatwg_streams::{
     ReadableSource, ReadableStream, ReadableStreamDefaultController, StreamResult,
 };
@@ -47,12 +49,34 @@ impl ReadableSource<Vec<u8>> for HttpResponseSource {
     }
 }
 
+/// Answers one request with three lines, a moment apart, then hangs up.
+async fn serve(listener: TcpListener) -> std::io::Result<()> {
+    let (mut socket, _) = listener.accept().await?;
+    // A request this small arrives in one read on a local socket.
+    let mut request = [0; 1024];
+    if socket.read(&mut request).await? == 0 {
+        return Ok(());
+    }
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+        .await?;
+    for line in ["first\n", "second\n", "third\n"] {
+        sleep(Duration::from_millis(100)).await;
+        socket.write_all(line.as_bytes()).await?;
+    }
+    socket.shutdown().await
+}
+
 #[tokio::main]
 async fn main() {
-    let mut stream = TcpStream::connect("example.com:80")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("connect to example.com:80");
-    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        .expect("bind a free port");
+    let address = listener.local_addr().expect("the bound address");
+    tokio::spawn(serve(listener));
+
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     stream.write_all(request).await.expect("send request");
 
     let response =

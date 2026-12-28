@@ -10,19 +10,20 @@
 use flate2::{Compression, write::GzEncoder};
 use std::fs::File as StdFile;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use tar::{Builder, Header};
 use whatwg_streams::{StreamResult, WritableSink, WritableStream, WritableStreamDefaultController};
 
 /// Gzips each written chunk straight into a file.
 pub struct TarGzWriter {
-    file_path: String,
+    file_path: PathBuf,
     encoder: Option<GzEncoder<StdFile>>,
 }
 
 impl TarGzWriter {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &Path) -> Self {
         Self {
-            file_path: path.to_string(),
+            file_path: path.to_path_buf(),
             encoder: None,
         }
     }
@@ -62,8 +63,8 @@ async fn main() {
         ("file3.txt", b"Final file data here."),
     ];
 
-    let archive_file = "archive_output.tar.gz";
-    let sink = WritableStream::builder(TarGzWriter::new(archive_file)).spawn(tokio::spawn);
+    let archive_file = std::env::temp_dir().join("archive_output.tar.gz");
+    let sink = WritableStream::builder(TarGzWriter::new(&archive_file)).spawn(tokio::spawn);
     let writer = sink.get_writer();
 
     // The builder writes into an owned Vec; after each file, drain what it produced and
@@ -87,9 +88,9 @@ async fn main() {
     writer.write(trailer).await.expect("write tar trailer");
     writer.close().await.expect("close archive");
 
-    let size = tokio::fs::metadata(archive_file)
+    let size = tokio::fs::metadata(&archive_file)
         .await
         .expect("stat archive")
         .len();
-    println!("created {archive_file} ({size} bytes)");
+    println!("created {} ({size} bytes)", archive_file.display());
 }

@@ -1,8 +1,8 @@
 //! A bidirectional WebSocket proxy built from byte streams.
 //!
-//! Everything runs locally, so the demo is self-contained:
-//!   - an echo server on ws://127.0.0.1:9001 (the upstream),
-//!   - a proxy on ws://127.0.0.1:8080 that forwards binary frames client <-> upstream,
+//! Everything runs locally, on free ports, so the demo is self-contained:
+//!   - an echo server (the upstream),
+//!   - a proxy that forwards binary frames client <-> upstream,
 //!   - a built-in test client that connects to the proxy, sends a payload, and reads the
 //!     echoed reply back.
 //!
@@ -14,6 +14,7 @@
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::fmt::Display;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
@@ -100,9 +101,12 @@ where
 }
 
 /// Accepts proxy clients; each spawns two forwarding tasks (client->upstream, upstream->client).
-pub async fn start_proxy() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind("127.0.0.1:8080").await?;
-    println!("proxy listening on ws://127.0.0.1:8080");
+pub async fn start_proxy(
+    upstream: SocketAddr,
+) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    println!("proxy listening on ws://{address}");
 
     tokio::spawn(async move {
         while let Ok((tcp, _peer)) = listener.accept().await {
@@ -110,7 +114,7 @@ pub async fn start_proxy() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let Ok(client_ws) = accept_async(tcp).await else {
                     return;
                 };
-                let Ok((upstream_ws, _)) = connect_async("ws://127.0.0.1:9001").await else {
+                let Ok((upstream_ws, _)) = connect_async(format!("ws://{upstream}")).await else {
                     eprintln!("proxy: upstream connect failed");
                     return;
                 };
@@ -158,13 +162,14 @@ pub async fn start_proxy() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
-    Ok(())
+    Ok(address)
 }
 
 /// Local echo server: sends every binary/text frame straight back.
-pub async fn start_echo_server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind("127.0.0.1:9001").await?;
-    println!("echo server listening on ws://127.0.0.1:9001");
+pub async fn start_echo_server() -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    println!("echo server listening on ws://{address}");
 
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
@@ -182,14 +187,12 @@ pub async fn start_echo_server() -> Result<(), Box<dyn std::error::Error + Send 
         }
     });
 
-    Ok(())
+    Ok(address)
 }
 
 /// Connects to the proxy, sends a binary payload, and waits for the echoed reply.
-async fn run_test_client() -> Result<(), Box<dyn std::error::Error>> {
-    sleep(Duration::from_millis(200)).await; // let the listeners bind
-
-    let (mut ws, _) = connect_async("ws://127.0.0.1:8080").await?;
+async fn run_test_client(proxy: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut ws, _) = connect_async(format!("ws://{proxy}")).await?;
     println!("client connected to proxy");
 
     let payload = b"Hello from client through proxy".to_vec();
@@ -217,10 +220,10 @@ async fn run_test_client() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() {
-    start_echo_server().await.expect("start echo server");
-    start_proxy().await.expect("start proxy");
+    let upstream = start_echo_server().await.expect("start echo server");
+    let proxy = start_proxy(upstream).await.expect("start proxy");
 
-    if let Err(e) = run_test_client().await {
+    if let Err(e) = run_test_client(proxy).await {
         eprintln!("test client failed: {e}");
     }
 
