@@ -127,7 +127,7 @@ struct FlavoursDifferInSend;
 /// fn is_bounded(mode: whatwg_streams::BackpressureMode) -> bool {
 ///     use whatwg_streams::BackpressureMode::*;
 ///     match mode {
-///         SpecCompliant | Unbounded => false,
+///         SpecCompliant => false,
 ///         SlowestConsumer | Aggregate => true,
 ///         _ => unimplemented!(),
 ///     }
@@ -138,7 +138,7 @@ struct FlavoursDifferInSend;
 /// fn is_bounded(mode: whatwg_streams::BackpressureMode) -> bool {
 ///     use whatwg_streams::BackpressureMode::*;
 ///     match mode {
-///         SpecCompliant | Unbounded => false,
+///         SpecCompliant => false,
 ///         SlowestConsumer | Aggregate => true,
 ///     }
 /// }

@@ -8,6 +8,11 @@ alphas and `0.1.0`. `"=0.1.0-alpha.12"` holds them back. Breaking changes are ma
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** `BackpressureMode::Unbounded`. Since alpha.12 it has behaved as `SpecCompliant` does, because a tee reads
+  its source only when a branch asks for a chunk. Use `SpecCompliant` in its place.
+
 ## [0.1.0-alpha.13] - 2026-12-27
 
 ### Changed
