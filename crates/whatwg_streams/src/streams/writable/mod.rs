@@ -13,14 +13,13 @@ pub use self::{
 use self::controller::{Failure, Requests};
 use self::task::{StreamTask, stream_task};
 use super::error::StreamError;
-use super::platform::{BoxedStrategy, MaybeSend, SharedPtr};
+use super::platform::{BoxedStrategy, MaybeSend, Mutex, SharedPtr};
 use super::shared::{
     Release, SizePanicked, StreamResult, WakerSet, WakerSlot, debug_by_name, remaining_capacity,
 };
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use futures::future::{self, poll_fn};
-use parking_lot::Mutex;
 use pin_project::pin_project;
 use std::future::Future;
 use std::mem;

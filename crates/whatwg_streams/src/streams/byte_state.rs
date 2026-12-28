@@ -1,11 +1,10 @@
-use super::platform::SharedPtr;
+use super::platform::{Mutex, SharedPtr};
 use super::{
     error::StreamError,
     shared::{REQUESTS_PER_POLL, Release, StreamResult, WakerSet, WakerSlot, remaining_capacity},
 };
 use bytes::{Bytes, BytesMut};
 use futures::{future::poll_fn, task::AtomicWaker};
-use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     iter, mem,

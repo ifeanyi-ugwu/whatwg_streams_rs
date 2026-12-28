@@ -1,5 +1,7 @@
 use super::super::byte_state::{ByteRead, ByteStreamState, Loan, TeeRead};
-use super::super::platform::{BoxedStrategy, MaybeSend, MaybeSync, PlatformFuture, SharedPtr};
+use super::super::platform::{
+    BoxedStrategy, MaybeSend, MaybeSync, Mutex, PlatformFuture, SharedPtr,
+};
 use super::super::shared::{StreamResult, debug_by_name};
 use super::{
     ByteStream, DefaultStream, ReadableByteSource, ReadableByteStreamController, ReadableSource,
@@ -14,7 +16,6 @@ use futures::{
     future::{Either, maybe_done, poll_fn, select},
     task::AtomicWaker,
 };
-use parking_lot::Mutex;
 use std::{
     error::Error,
     fmt,

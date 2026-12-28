@@ -1,9 +1,8 @@
 use super::super::error::StreamError;
-use super::super::platform::SharedPtr;
+use super::super::platform::{Mutex, SharedPtr};
 use super::super::shared::{AbortController, AbortSignal, StreamResult, debug_by_name};
 use super::Completion;
 use futures::task::AtomicWaker;
-use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,5 +1,5 @@
 use super::error::StreamError;
-use super::platform::SharedPtr;
+use super::platform::{Mutex, SharedPtr};
 use futures::future::{Either, FutureExt, poll_fn, select};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +32,7 @@ pub const REQUESTS_PER_POLL: usize = 128;
 /// No waker is woken or dropped while the set is locked: either can run the waiting task, or its
 /// destructor, on the spot, and that may come back to this set.
 #[derive(Clone, Default)]
-pub struct WakerSet(SharedPtr<parking_lot::Mutex<Wakers>>);
+pub struct WakerSet(SharedPtr<Mutex<Wakers>>);
 
 #[derive(Default)]
 struct Wakers {
@@ -165,7 +165,7 @@ pub(crate) use debug_by_name;
 #[derive(Default)]
 struct AbortInner {
     aborted: AtomicBool,
-    reason: parking_lot::Mutex<Option<StreamError>>,
+    reason: Mutex<Option<StreamError>>,
     wakers: WakerSet,
 }
 

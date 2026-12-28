@@ -301,8 +301,8 @@ async fn cancel_after_the_transform_task_is_gone_keeps_its_reason() {
             let shared = SharedPtr::new(Shared {
                 backpressure: Backpressure::new(1),
                 writable_controller: writable.controller().clone(),
-                writable_error: std::sync::Mutex::new(None),
-                finished: std::sync::Mutex::new(None),
+                writable_error: Mutex::new(None),
+                finished: Mutex::new(None),
                 writable_task_ended: AtomicBool::new(false),
                 enqueue_refused: Default::default(),
                 writable_gone_waker: futures::task::AtomicWaker::new(),
@@ -336,8 +336,8 @@ async fn a_command_that_cannot_be_sent_fails_with_the_writable_sides_error() {
     let _ = shared.set(SharedPtr::new(Shared {
         backpressure: Backpressure::new(1),
         writable_controller: writable_controller.clone(),
-        writable_error: std::sync::Mutex::new(None),
-        finished: std::sync::Mutex::new(None),
+        writable_error: Mutex::new(None),
+        finished: Mutex::new(None),
         writable_task_ended: AtomicBool::new(false),
         enqueue_refused: AtomicBool::new(false),
         writable_gone_waker: futures::task::AtomicWaker::new(),
