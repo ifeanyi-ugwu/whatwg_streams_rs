@@ -41,7 +41,12 @@ pub enum StreamError {
     WriterReleased,
     /// A call was given a value it cannot take. The text says which and why.
     InvalidArgument(&'static str),
-    /// The task that drives the stream panicked, or its runtime dropped it.
+    /// The task that drives the stream ended early: it panicked, or it was dropped by its runtime or by
+    /// the function given to `spawn`. A stream that had already failed keeps its earlier error.
+    ///
+    /// A panic gives this error only where panics unwind. With `panic = "abort"`, a native program
+    /// ends instead. `wasm32-unknown-unknown` aborts by default, and there a call waiting on the
+    /// stream never finishes.
     TaskDropped,
     /// An error from a source, a sink, a transformer or a caller.
     /// [`downcast_ref`](Self::downcast_ref) returns it with its own type.

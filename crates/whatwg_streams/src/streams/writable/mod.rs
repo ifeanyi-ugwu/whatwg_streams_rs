@@ -634,6 +634,8 @@ impl<T> WritableObserver<T> {
 /// reason of an `abort()`. The call the sink was running returns it too, although the sink did not
 /// finish. The `abort()` whose reason failed the stream is the exception: it returns
 /// `TaskDropped`, because the sink never reported on it.
+///
+/// After a panic, these calls return only where panics unwind; see [`StreamError::TaskDropped`].
 #[pin_project]
 pub struct WritableStream<T: MaybeSend + 'static> {
     pub(crate) handle: WritableHandle<T>,
