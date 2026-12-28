@@ -10,14 +10,16 @@
     <h1>whatwg_streams demos</h1>
     <p>
       The official Streams demos, rebuilt in Rust and compiled to WebAssembly. Each page does what
-      its original does, with the data carried by the streams of the
+      its original does, and two more show what the crate adds. The data is carried by the streams of
+      the
       <a href="https://github.com/ifeanyi-ugwu/whatwg_streams_rs">whatwg_streams</a> crate.
     </p>
     <ul id="demos"></ul>
     <p>
       WHATWG's list also links to
       <a href="https://github.com/AnthumChris/fetch-progress-indicators">progress indicators with
-      service workers and fetch</a>. The last two demos above cover what it does.
+      service workers and fetch</a>. The progress bar and service worker demos
+      cover what it does.
     </p>
     <p><a href="assets/NOTICE.md">Material from the originals, and its licences</a></p>
     <script type="module">
@@ -34,7 +36,7 @@
           const link = document.createElement('a');
           link.href = `${demo.id}/`;
           link.textContent = demo.title;
-          item(link, ` (${demo.from}): ${demo.summary}`);
+          item(link, ` (${demo.from ?? 'new here'}): ${demo.summary}`);
         }
       } catch (error) {
         item(`Failed to load the list: ${error.message}`);

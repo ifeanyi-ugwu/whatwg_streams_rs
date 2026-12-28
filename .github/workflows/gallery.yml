@@ -122,7 +122,7 @@ jobs:
     needs: gallery
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       pages: write
@@ -156,3 +156,13 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           node site.mjs "$SITE"
+
+      # Playwright's builds, so WebKit stands in for Safari.
+      - name: Run every demo in Firefox and WebKit
+        working-directory: demos/wasm/smoke
+        env:
+          SITE: ${{ steps.pages.outputs.page_url }}
+        run: |
+          npx playwright-core install --with-deps firefox webkit
+          BROWSER=firefox node site.mjs "$SITE"
+          BROWSER=webkit node site.mjs "$SITE"

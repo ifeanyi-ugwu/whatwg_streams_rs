@@ -119,3 +119,17 @@ pub async fn show_picture(
     }
     Ok(())
 }
+
+/// The control of the page with this id.
+pub fn control<T: JsCast>(id: &str) -> Result<T, JsValue> {
+    document()?
+        .get_element_by_id(id)
+        .and_then(|element| element.dyn_into().ok())
+        .ok_or_else(|| js_sys::Error::new(&format!("the page has no control {id}")).into())
+}
+
+/// The number a slider is set to.
+pub fn range(id: &str) -> Result<usize, JsValue> {
+    let input: web_sys::HtmlInputElement = control(id)?;
+    Ok(input.value_as_number() as usize)
+}

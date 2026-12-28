@@ -47,6 +47,7 @@ web-sys = { version = "0.3", features = [
     "ResponseInit",
     "HtmlProgressElement",
     "HtmlInputElement",
+    "HtmlSelectElement",
     "Headers",
 ] }
 whatwg_streams = { workspace = true, features = ["local"] }

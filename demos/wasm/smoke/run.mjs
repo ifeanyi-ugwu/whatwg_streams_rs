@@ -379,7 +379,102 @@ const settled = async state => {
   return state.sent;
 };
 
+const slide = (page, id, value) =>
+  page.locator(id).evaluate((input, to) => { input.value = to; }, value);
+
 const checks = {
+  async 'tee-modes'(page, open) {
+    const table = () => page.locator('#output tr').evaluateAll(rows => rows.slice(1).map(row =>
+      [...row.querySelectorAll('td')].slice(0, 3).map(cell => Number(cell.textContent))));
+    const run = async (mode, mark) => {
+      await open();
+      await page.selectOption('#mode', mode);
+      await slide(page, '#mark', mark);
+      await page.click('#start');
+      await status(page, 'done');
+      const [fast, slow] = await table();
+      assert.deepEqual([fast[0], fast[1], slow[0], slow[1]], [40, 0, 40, 0], mode);
+      assert.equal(fast[2], mark, `${mode}: the fast branch`);
+      return slow[2];
+    };
+    const spec = await run('SpecCompliant', 4);
+    assert.ok(spec >= 25, `SpecCompliant buffered ${spec}`);
+    assert.equal(await run('SlowestConsumer', 4), 4);
+    assert.equal(await run('Aggregate', 4), 8);
+    assert.equal(await run('SlowestConsumer', 1), 1);
+
+    for (const mode of ['SpecCompliant', 'SlowestConsumer', 'Aggregate']) {
+      await open();
+      await page.selectOption('#mode', mode);
+      await page.click('#start');
+      await page.locator('#output tr:last-child td', { hasText: '3' }).first().waitFor();
+      await page.click('#cancel');
+      await status(page, 'cancelled');
+      const shown = await page.locator('#output').innerText();
+      assert.ok((await table())[1][0] < 40);
+      assert.match(await page.locator('#output p').textContent(), /^The source was cancelled/);
+      await wait(400);
+      assert.equal(await page.locator('#output').innerText(), shown, 'nothing moves after a cancel');
+      await page.click('#reset');
+      await status(page, 'ready');
+      assert.equal(await count(page, '#output > *'), 0);
+    }
+  },
+
+  async 'queue-gauge'(page, open) {
+    const counts = page.locator('#output p').nth(1);
+    const sink = page.locator('#output p').nth(2);
+    const room = () => page.locator('#output progress').evaluate(bar => bar.value);
+    const start = async (mark, delay) => {
+      await open();
+      await slide(page, '#mark', mark);
+      await slide(page, '#delay', delay);
+      await page.click('#start');
+    };
+    const run = async (mark, delay) => {
+      await start(mark, delay);
+      await status(page, 'done');
+      const [accepted, waits, least] = (await counts.textContent()).match(/\d+/g).map(Number);
+      const written = Number.parseInt(await sink.textContent(), 10);
+      assert.deepEqual([accepted, written, await room()], [40, 40, mark]);
+      return { waits, least };
+    };
+    const quick = await run(8, 0);
+    assert.deepEqual(quick, { waits: 0, least: 7 });
+    const slow = await run(8, 100);
+    const single = await run(1, 100);
+    assert.equal(slow.least, 0);
+    assert.ok(slow.waits > 0 && slow.waits < single.waits, `${slow.waits} and ${single.waits} waits`);
+
+    // The sink's delay can be changed during a run.
+    await start(8, 200);
+    await page.waitForFunction(() => document.querySelector('#output progress')?.value === 0);
+    await slide(page, '#delay', 0);
+    await page.waitForFunction(() => document.querySelector('#output progress').value >= 7, null,
+      { timeout: 1000 });
+    assert.ok(Number.parseInt(await counts.textContent(), 10) < 40, 'during the run');
+
+    // Once the producer is done, only the reading of each frame shows the queue emptying.
+    await start(8, 100);
+    await page.waitForFunction(() => {
+      const text = document.querySelectorAll('#output p')[1]?.textContent;
+      const room = document.querySelector('#output progress')?.value;
+      return text?.startsWith('40 accepted') && room >= 3 && room <= 6;
+    }, null, { polling: 20 });
+    await status(page, 'done');
+
+    await start(8, 200);
+    await page.waitForFunction(() => document.querySelector('#output progress')?.value === 0);
+    await page.click('#cancel');
+    await status(page, 'cancelled');
+    const shown = await sink.textContent();
+    await wait(500);
+    assert.equal(await sink.textContent(), shown, 'nothing is written after a cancel');
+    await page.click('#reset');
+    await status(page, 'ready');
+    assert.equal(await count(page, '#output > *'), 0);
+  },
+
   async 'fetch-progress'(page, open) {
     const data = '/assets/png-logo.png';
     const { length } = await readFile(join(root, data));
@@ -1137,7 +1232,9 @@ for (const demo of demos) {
       await status(page, 'ready');
     };
     await open();
-    assert.equal(await page.getAttribute('nav a:nth-child(2)', 'href'), demo.upstream);
+    const original = page.locator('nav a:nth-child(2)');
+    if (demo.upstream) assert.equal(await original.getAttribute('href'), demo.upstream);
+    else assert.equal(await original.count(), 0, 'a demo of ours has no original');
     await page.locator('details pre', { hasText: demo.run }).waitFor({ state: 'attached' });
     await check(page, open);
   });

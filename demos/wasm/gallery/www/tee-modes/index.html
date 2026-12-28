@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tee modes</title>
+    <link rel="stylesheet" href="../style.css">
+  </head>
+  <body data-demo="tee-modes">
+    <p>A source of 40 chunks is split in two with <code>tee()</code>. One reader waits 20 ms
+      after each chunk and the other 100 ms. The browser's own <code>tee()</code> behaves as
+      <code>SpecCompliant</code> does. Keep the tab in view: a browser slows the timers of a hidden
+      one.</p>
+    <p><label>Mode <select id="mode" autocomplete="off"><option>SpecCompliant</option><option>SlowestConsumer</option><option>Aggregate</option></select></label>
+    <label>High-water mark <input type="range" autocomplete="off" id="mark" min="1" max="8" value="4"
+      oninput="this.nextElementSibling.value = this.value"> <output>4</output></label></p>
+    <div id="output"></div>
+    <script type="module" src="../shell.js"></script>
+  </body>
+</html>

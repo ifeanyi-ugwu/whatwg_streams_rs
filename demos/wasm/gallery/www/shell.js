@@ -43,8 +43,10 @@ async function load() {
 
   document.title = `${demo.title} · whatwg_streams demos`;
   const links = element('nav', {},
-    element('a', { href: '../', textContent: 'All demos' }),
-    element('a', { href: demo.upstream, textContent: `The ${demo.from} original` }));
+    element('a', { href: '../', textContent: 'All demos' }));
+  if (demo.upstream) {
+    links.append(element('a', { href: demo.upstream, textContent: `The ${demo.from} original` }));
+  }
   document.body.prepend(links, element('h1', { textContent: demo.title }),
     element('p', { textContent: demo.summary }));
 
