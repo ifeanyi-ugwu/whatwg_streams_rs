@@ -1,6 +1,7 @@
 //! The streaming element, written to in step with the screen: the sink writes a budget of
 //! text, waits for the next frame, and resizes the budget. While it waits, the pipe reads
-//! nothing, which holds the download back.
+//! nothing from the download. The browser may still take the bytes from the server and keep
+//! them.
 //
 // The pacing is ported to Rust from tags/streaming-element-backpressure.js of
 // https://github.com/whatwg/streams:

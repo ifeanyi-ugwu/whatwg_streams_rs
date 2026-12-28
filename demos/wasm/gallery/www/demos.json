@@ -24,7 +24,7 @@
     "title": "Streaming element with backpressure",
     "from": "WHATWG",
     "upstream": "https://streams.spec.whatwg.org/demos/streaming-element-backpressure.html",
-    "summary": "The same, with a sink that writes in step with the screen. A download faster than the screen waits for it."
+    "summary": "The same, with a sink that writes in step with the screen. The download is read no faster than the screen shows it."
   },
   {
     "id": "strings-transform-stream",
