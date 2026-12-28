@@ -505,7 +505,7 @@ const checks = {
 
     // A worker that cannot load its wasm fails the run, and the next run tries again.
     const WASM = '/pkg/gallery_bg.wasm';
-    overrides.set(WASM, (response, body, type) => response.req.url.includes('?')
+    overrides.set(WASM, (response, body, type) => response.req.headers.referer?.endsWith('/sw.js')
       ? response.writeHead(503).end()
       : response.writeHead(200, type).end(body));
     assert.match(await run('failed'), /did not install/);
@@ -793,8 +793,10 @@ const checks = {
       pngChunk('IDAT', deflateSync(Buffer.alloc(4096 * (4096 * 4 + 1)))), pngChunk('IEND')]);
     onFetch(data, changed(() => flat));
     await open();
-    const memory = () => page.evaluate(async () =>
-      (await (await import('../pkg/gallery.js')).default()).memory.buffer.byteLength);
+    const memory = () => page.evaluate(async () => {
+      const { BUILD } = await import('../pkg/build.js');
+      return (await (await import(`../pkg/gallery.js?${BUILD}`)).default()).memory.buffer.byteLength;
+    });
     const before = await memory();
     await page.click('#start');
     await status(page, 'done');
@@ -1145,7 +1147,8 @@ await test('a panic is shown as a crash', async page => {
   await page.goto(`${origin}/${demos[0].id}/`);
   await status(page, 'ready');
   await page.evaluate(async () => {
-    const wasm = await import('../pkg/gallery.js');
+    const { BUILD } = await import('../pkg/build.js');
+    const wasm = await import(`../pkg/gallery.js?${BUILD}`);
     try { wasm.crash(); } catch { /* the trap that ends the call */ }
   });
   assert.match(await status(page, 'crashed'), /reload the page: panicked at .*asked for/s);

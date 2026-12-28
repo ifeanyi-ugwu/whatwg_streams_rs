@@ -1,5 +1,6 @@
 //! A download fills a progress bar as its chunks are read, then shows the picture. A switch puts
-//! a slow network in between: a transform that waits, so the download waits with it.
+//! a slow network in between: a transform that waits, so nothing more is read from the
+//! download. The browser may still take the bytes from the server and keep them.
 
 use crate::page;
 use wasm_bindgen::{JsCast, prelude::*};

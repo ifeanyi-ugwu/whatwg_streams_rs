@@ -1,5 +1,7 @@
 # whatwg_streams — wasm demos
 
+**Run them at <https://ifeanyi-ugwu.github.io/whatwg_streams_rs/>.**
+
 Browser demos of the WHATWG Streams API, compiled from Rust to WebAssembly with
 [`wasm-bindgen`](https://rustwasm.github.io/wasm-bindgen/) and driving the
 [`whatwg_streams`](../../crates/whatwg_streams) crate. The set mirrors the WHATWG spec demos and
@@ -64,6 +66,34 @@ npm test
 `.github/workflows/gallery.yml` runs both, with the
 bridge's tests, on a change to the demos or the crate.
 
+`npm test` breaks and slows downloads with its own server, so it runs only against this folder.
+`site.mjs` runs each demo once against a gallery served anywhere, in Chrome, Firefox or WebKit:
+
+```bash
+node site.mjs https://ifeanyi-ugwu.github.io/whatwg_streams_rs/
+npx playwright-core install firefox webkit   # once, for the next line
+BROWSER=firefox node site.mjs http://localhost:8080/gallery/www/
+```
+
+## Publishing
+
+On `main`, the same workflow publishes `gallery/www/` to GitHub Pages after the tests pass, then
+runs `site.mjs` against the public address. A failure there
+leaves the published site as it is, with no way back but another change. Pages lets a browser reuse
+a file for ten minutes, so a returning visitor may see old pages for that long. The wasm and its
+JavaScript are asked for by their build, so those two match.
+
+## Browsers
+
+Every demo has been run in Chrome and in Playwright's builds of Firefox and WebKit, not in Safari
+itself. `service-worker` needs a browser with module service workers. Two things differ, with or
+without this crate:
+
+- A demo that waits stops reading, and the browser decides whether the server waits too. Chrome
+  stops taking from the server once its own buffers are full, which over HTTP/2, as Pages answers,
+  is more than these files hold. Firefox and WebKit go on downloading into memory.
+- In Firefox, Cancel in `service-worker` stops the rows and leaves the download open.
+
 ## Adding a demo
 
 1. A module in `gallery/src/`, exporting `(output, signal) -> Result<(), JsValue>`.
@@ -87,7 +117,7 @@ Material copied or ported from the originals is listed in `gallery/www/assets/NO
 | `simple-writer` | MDN | A writer that waits on `ready()` before each byte |
 | `png-transform-stream` | MDN | `tee()`, and a transform from bytes to PNG chunks |
 | `grayscale-png` | MDN | A transform from a colour PNG to a gray one, a row at a time |
-| `fetch-progress` | WHATWG-linked | A download read chunk by chunk, with a slow transform that holds it back |
+| `fetch-progress` | WHATWG-linked | A download read chunk by chunk, with a slow transform that holds back the reading |
 | `service-worker` | WHATWG-linked | A custom source in a service worker, streaming a page |
 
 ## Notes

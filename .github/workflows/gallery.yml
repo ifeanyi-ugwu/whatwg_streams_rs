@@ -9,6 +9,7 @@ on:
       # Cargo reads the root manifest on the way to the crate.
       - "Cargo.toml"
       - "!**/*.md"
+      - "demos/wasm/gallery/www/**"
   push:
     branches: [main]
     paths:
@@ -18,11 +19,14 @@ on:
       # Cargo reads the root manifest on the way to the crate.
       - "Cargo.toml"
       - "!**/*.md"
+      # The site serves this folder, its markdown too.
+      - "demos/wasm/gallery/www/**"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main may be publishing the site.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   checks: read
@@ -60,13 +64,13 @@ jobs:
           fi
 
       - name: Install Rust
-        if: steps.changes.outputs.untested == 'true'
+        if: steps.changes.outputs.untested == 'true' || github.ref == 'refs/heads/main'
         run: >-
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           --component rustfmt,clippy --target wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.changes.outputs.untested == 'true'
+        if: steps.changes.outputs.untested == 'true' || github.ref == 'refs/heads/main'
         with:
           workspaces: demos/wasm
 
@@ -80,7 +84,7 @@ jobs:
           cargo clippy --locked -p whatwg_streams_web -p gallery --all-targets -- -D warnings
 
       - name: Install wasm-pack
-        if: steps.changes.outputs.untested == 'true'
+        if: steps.changes.outputs.untested == 'true' || github.ref == 'refs/heads/main'
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
@@ -92,7 +96,7 @@ jobs:
         run: wasm-pack test --node interop --locked
 
       - name: Build the gallery
-        if: steps.changes.outputs.untested == 'true'
+        if: steps.changes.outputs.untested == 'true' || github.ref == 'refs/heads/main'
         run: demos/wasm/build.sh
 
       # Drives the Chrome that the runner image has.
@@ -102,3 +106,53 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm test
+
+      # Lets the deploy job tell when the public address has this build.
+      - name: Mark the site with its commit
+        if: github.ref == 'refs/heads/main'
+        run: echo "$GITHUB_SHA" > demos/wasm/gallery/www/version.txt
+
+      - name: Keep the site for the deploy job
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: demos/wasm/gallery/www
+
+  deploy:
+    needs: gallery
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: pages
+        uses: actions/deploy-pages@v5
+
+      - uses: actions/checkout@v7
+
+      - name: Wait for the new site
+        env:
+          SITE: ${{ steps.pages.outputs.page_url }}
+        run: |
+          for attempt in $(seq 24); do
+            # A query of its own gets past a cached answer.
+            [ "$(curl -fsS "${SITE%/}/version.txt?$GITHUB_SHA.$attempt")" = "$GITHUB_SHA" ] && exit 0
+            sleep 5
+          done
+          echo "The public address does not have $GITHUB_SHA" >&2
+          exit 1
+
+      - name: Run every demo at the public address
+        working-directory: demos/wasm/smoke
+        env:
+          SITE: ${{ steps.pages.outputs.page_url }}
+        run: |
+          npm ci --no-audit --no-fund
+          node site.mjs "$SITE"
