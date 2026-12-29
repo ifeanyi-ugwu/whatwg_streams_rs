@@ -33,11 +33,27 @@ fn io_error_conversion_keeps_the_wrapped_error() {
 }
 
 #[test]
-fn io_error_from_a_stream_state_has_kind_other() {
-    let converted = io::Error::from(StreamError::TaskDropped);
+fn io_error_from_a_stream_state_has_a_kind_for_it() {
+    use io::ErrorKind::{BrokenPipe, Other};
 
-    assert_eq!(converted.kind(), io::ErrorKind::Other);
-    assert_eq!(converted.to_string(), StreamError::TaskDropped.to_string());
+    for (state, kind) in [
+        (StreamError::Canceled, Other),
+        (StreamError::Aborted, Other),
+        (StreamError::Closing, BrokenPipe),
+        (StreamError::Closed, BrokenPipe),
+        (StreamError::DestinationClosed, BrokenPipe),
+        (StreamError::Errored, Other),
+        (StreamError::Terminated, Other),
+        (StreamError::WritableDropped, Other),
+        (StreamError::ReaderReleased, Other),
+        (StreamError::WriterReleased, Other),
+        (StreamError::InvalidArgument("too large"), Other),
+        (StreamError::TaskDropped, BrokenPipe),
+    ] {
+        let converted = io::Error::from(state.clone());
+
+        assert_eq!(converted.kind(), kind, "{state:?}");
+    }
 }
 
 #[test]

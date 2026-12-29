@@ -122,6 +122,21 @@ fn an_io_error_gives_back_the_stream_error_it_holds() {
 }
 
 #[test]
+fn an_async_read_of_a_stream_whose_task_was_dropped_is_a_broken_pipe() {
+    run(|| async {
+        let source = Push::<ReadableByteStreamController>::new();
+        let mut stream = ReadableStream::builder_bytes(source).spawn(drop);
+        let mut buf = [0; 8];
+
+        let read = timeout(futures::AsyncReadExt::read(&mut stream, &mut buf)).await;
+
+        let failed = read.unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(StreamError::from(failed), StreamError::TaskDropped);
+    });
+}
+
+#[test]
 fn a_state_comes_back_from_an_io_error() {
     for state in [
         StreamError::Canceled,
@@ -336,7 +351,10 @@ fn a_refused_async_write_close_is_a_broken_pipe() {
 
         let refused = refused.unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
-        assert_eq!(StreamError::from(refused), StreamError::Closing);
+        let state = StreamError::from(refused);
+        assert_eq!(state, StreamError::Closing);
+        let again = std::io::Error::from(state);
+        assert_eq!(again.kind(), std::io::ErrorKind::BrokenPipe);
     });
 }
 

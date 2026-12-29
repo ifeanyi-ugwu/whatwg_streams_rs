@@ -172,8 +172,13 @@ impl From<std::io::Error> for StreamError {
     }
 }
 
-/// Keeps the [`ErrorKind`](std::io::ErrorKind) of a wrapped `io::Error`; every other
-/// `StreamError` becomes [`ErrorKind::Other`](std::io::ErrorKind::Other).
+/// `Closing`, `Closed`, `DestinationClosed` and `TaskDropped` become
+/// [`ErrorKind::BrokenPipe`](std::io::ErrorKind::BrokenPipe). A wrapped `io::Error` keeps its
+/// [`ErrorKind`](std::io::ErrorKind), and every other `StreamError` becomes
+/// [`ErrorKind::Other`](std::io::ErrorKind::Other).
+///
+/// The kind does not say which end failed. `AsyncRead` also gives `BrokenPipe` when the task of the
+/// stream it reads ended early, and the data is then incomplete.
 ///
 /// `Interrupted` and `WouldBlock` become `Other`: a stream stays errored, so a caller
 /// that retries on either would never stop.
@@ -187,14 +192,17 @@ impl From<std::io::Error> for StreamError {
 /// `local::StreamError`. An `Other` keeps only its kind and message.
 impl From<StreamError> for std::io::Error {
     fn from(e: StreamError) -> Self {
-        let kind = e
-            .downcast_ref::<std::io::Error>()
-            .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
-        let kind = match kind {
-            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {
-                std::io::ErrorKind::Other
-            }
-            kind => kind,
+        use std::io::ErrorKind;
+
+        let kind = match &e {
+            StreamError::Closing
+            | StreamError::Closed
+            | StreamError::DestinationClosed
+            | StreamError::TaskDropped => ErrorKind::BrokenPipe,
+            _ => match e.downcast_ref::<std::io::Error>().map(Self::kind) {
+                None | Some(ErrorKind::Interrupted | ErrorKind::WouldBlock) => ErrorKind::Other,
+                Some(kind) => kind,
+            },
         };
         io_error(kind, e)
     }
