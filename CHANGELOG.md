@@ -8,6 +8,10 @@ alphas and `0.1.0`. `"=0.1.0-alpha.12"` holds them back. Breaking changes are ma
 
 ## [Unreleased]
 
+### Changed
+
+- A build with `local` alone does not depend on `parking_lot`.
+
 ### Fixed
 
 - Under `local`, an `io::Error` made from a state such as `StreamError::Closed` converts back to that state. It used

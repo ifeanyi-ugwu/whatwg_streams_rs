@@ -9,7 +9,7 @@ exclude = ["tests/", "examples/"]
 
 [features]
 default = ["send"]
-send = []          # Arc-based streams at the root of the crate, which can move between threads
+send = ["dep:parking_lot"] # Arc-based streams at the root of the crate, which can move between threads
 local = []         # Rc-based streams in `whatwg_streams::local`, which stay on one thread
 
 [package.metadata.docs.rs]
@@ -18,10 +18,12 @@ all-features = true
 [dependencies]
 bytes = "1"
 futures = "0.3.31"
-parking_lot = "0.12.4"
+parking_lot = { version = "0.12.4", optional = true }
 pin-project = "1.1.10"
 
 [dev-dependencies]
+# The unit tests lock with it under `local` too.
+parking_lot = "0.12.4"
 #tokio = "1.44.2"
 # Compiles the README's smol example.
 smol = "2"
