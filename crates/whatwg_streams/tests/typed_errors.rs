@@ -510,6 +510,21 @@ fn a_closed_destination_is_named_upstream() {
 }
 
 #[test]
+fn an_async_write_into_a_cancelled_transform_is_a_broken_pipe() {
+    run(|| async {
+        let transform = TransformStream::builder(IdentityTransformer::<Vec<u8>>::new());
+        let (readable, mut upstream) = transform.spawn(spawn).split();
+        timeout(readable.cancel(None)).await.unwrap();
+
+        let refused = timeout(futures::AsyncWriteExt::write(&mut upstream, b"late")).await;
+
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(StreamError::from(refused), StreamError::Canceled);
+    });
+}
+
+#[test]
 fn an_async_write_into_a_closed_destination_is_a_broken_pipe() {
     run(|| async {
         let transform = TransformStream::builder(IdentityTransformer::<Vec<u8>>::new());

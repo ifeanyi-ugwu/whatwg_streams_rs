@@ -536,8 +536,9 @@ async fn main() {
 ```
 
 `std::io::Error` converts into `StreamError` and back, keeping its
-`ErrorKind`. A `StreamError` that says a stream is closing or closed, or that
-its task ended early, becomes a `BrokenPipe`. In the other direction, a `StreamError` that went through an
+`ErrorKind`. A `StreamError` that says a stream is closing or closed, that its
+task ended early, or that the readable side of a transform is gone, becomes a
+`BrokenPipe`. In the other direction, a `StreamError` that went through an
 `io::Error` or a boxed error comes back as the same error. An `io::Error`
 made from a `local::StreamError` converts back into a `local::StreamError`
 with the same state, such as `Closed`, and keeps only the kind and the message

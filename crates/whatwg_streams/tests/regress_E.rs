@@ -37,7 +37,7 @@ fn io_error_from_a_stream_state_has_a_kind_for_it() {
     use io::ErrorKind::{BrokenPipe, Other};
 
     for (state, kind) in [
-        (StreamError::Canceled, Other),
+        (StreamError::Canceled, BrokenPipe),
         (StreamError::Aborted, Other),
         (StreamError::Closing, BrokenPipe),
         (StreamError::Closed, BrokenPipe),
