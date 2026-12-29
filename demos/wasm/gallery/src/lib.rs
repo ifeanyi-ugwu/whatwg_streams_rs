@@ -28,8 +28,9 @@ pub fn crash() {
     panic!("a panic asked for");
 }
 
-/// A panic stops the wasm program, so the run's promise never settles. The page is told here. A
-/// panic in the service worker reaches only the worker's console.
+/// A panic aborts the call that was running without unwinding it, so a run waiting on that work
+/// never settles. The page is told here. A panic in the service worker reaches only the worker's
+/// console.
 #[wasm_bindgen(start)]
 fn report_panics() {
     std::panic::set_hook(Box::new(|info| {

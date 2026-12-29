@@ -5,8 +5,8 @@ members = [
     "gallery",
 ]
 
-# A panic stops a wasm program where it is, and its pending reads never finish. Crates opt in with
-# `[lints] workspace = true`.
+# A panic in these builds aborts without unwinding, and the reads waiting on the work it cut short
+# never finish. Crates opt in with `[lints] workspace = true`.
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
