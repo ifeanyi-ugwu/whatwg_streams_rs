@@ -1,11 +1,11 @@
 use super::super::error::StreamError;
-use super::super::platform::{self, MaybeSend};
+use super::super::platform::MaybeSend;
 use super::super::shared::StreamResult;
 use super::{PendingFlush, Shared, StreamCommand, StreamState, WritableStream};
 use crate::common::FromByteSlice;
 use futures::channel::oneshot;
 use futures::{AsyncWrite, FutureExt};
-use std::io::{Error as IoError, ErrorKind};
+use std::io::Error as IoError;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -83,16 +83,6 @@ fn poll_completion<T>(
         .map(|result| result.unwrap_or_else(|_| Err(shared.error_without_task())))
 }
 
-fn io_error(error: StreamError) -> IoError {
-    match error {
-        StreamError::Closing
-        | StreamError::Closed
-        | StreamError::DestinationClosed
-        | StreamError::TaskDropped => platform::io_error(ErrorKind::BrokenPipe, error),
-        _ => error.into(),
-    }
-}
-
 impl<T> AsyncWrite for WritableStream<T>
 where
     T: FromByteSlice + MaybeSend + 'static,
@@ -107,18 +97,18 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        ready!(self.handle.shared.poll_accepting(&self.ready_waiter, cx)).map_err(io_error)?;
+        ready!(self.handle.shared.poll_accepting(&self.ready_waiter, cx))?;
         self.handle
             .submit_write(T::from_byte_slice(buf), None)
-            .map_err(|refused| io_error(refused.error))?;
+            .map_err(|refused| refused.error)?;
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
-        futures::Sink::poll_flush(self, cx).map_err(io_error)
+        futures::Sink::poll_flush(self, cx).map_err(IoError::from)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
-        futures::Sink::poll_close(self, cx).map_err(io_error)
+        futures::Sink::poll_close(self, cx).map_err(IoError::from)
     }
 }

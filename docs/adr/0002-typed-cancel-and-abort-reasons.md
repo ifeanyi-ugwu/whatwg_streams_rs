@@ -66,10 +66,11 @@ wrapped error there would print the message twice in any report that walks the c
 **Conversions do not nest.** `other`, `other_boxed` and the `From` impls return a
 `StreamError` that they are given, or that an `io::Error` holds, as it is. An error that went
 through `AsyncRead`, or through `?` into a boxed error, therefore still answers
-`downcast_ref`, and a state is still its variant. The `io::Error` that `AsyncWrite` makes for a
-closing, closed or dead stream has the kind `BrokenPipe` for all three, and holds the
-`StreamError` that says which. A transform's writer gets the same kind if the pipe after the
-transform found its destination closed.
+`downcast_ref`, and a state is still its variant. An `io::Error` made from `Closing`,
+`Closed`, `DestinationClosed` or `TaskDropped` has the kind `BrokenPipe`, and holds the state
+that says which. The kind depends on the error alone, so `AsyncRead`, `AsyncWrite` and a
+conversion by hand give the same one, and it survives a conversion back and forth. A
+transform's writer gets it too if the pipe after the transform found its destination closed.
 
 **States are variants.** A call refused because of the stream's state returns `Closing`,
 `Closed` or `Errored`. A transform ends its sides with `Terminated` or `WritableDropped`,
@@ -115,8 +116,9 @@ Costs and limits:
   through `AsyncRead` or `AsyncWrite` keeps its message, and its `ErrorKind` if it wrapped an
   `io::Error`.
 - **An `io::Error` loses a kind that is not its `StreamError`'s** when it is converted back,
-  because only the `StreamError` is kept. That is so for one made by hand, and for the
-  `BrokenPipe` of an `AsyncWrite`.
+  because only the `StreamError` is kept. That is so for one made by hand.
+- **`BrokenPipe` does not say which end failed.** `AsyncRead` gives it when the task of its
+  stream ended early. Code that takes the kind for a closed output has to check the state.
 - **Two reasons made from the same text are not equal.** Reasons compared by content as
   strings. An `Other` compares by identity, because different errors can have the same
   message.
