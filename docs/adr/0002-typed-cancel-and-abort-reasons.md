@@ -66,8 +66,8 @@ wrapped error there would print the message twice in any report that walks the c
 **Conversions do not nest.** `other`, `other_boxed` and the `From` impls return a
 `StreamError` that they are given, or that an `io::Error` holds, as it is. An error that went
 through `AsyncRead`, or through `?` into a boxed error, therefore still answers
-`downcast_ref`, and a state is still its variant. An `io::Error` made from `Closing`,
-`Closed`, `DestinationClosed` or `TaskDropped` has the kind `BrokenPipe`, and holds the state
+`downcast_ref`, and a state is still its variant. An `io::Error` made from `Canceled`,
+`Closing`, `Closed`, `DestinationClosed` or `TaskDropped` has the kind `BrokenPipe`, and holds the state
 that says which. The kind depends on the error alone, so `AsyncRead`, `AsyncWrite` and a
 conversion by hand give the same one, and it survives a conversion back and forth. A
 transform's writer gets it too if the pipe after the transform found its destination closed.

@@ -172,7 +172,7 @@ impl From<std::io::Error> for StreamError {
     }
 }
 
-/// `Closing`, `Closed`, `DestinationClosed` and `TaskDropped` become
+/// `Canceled`, `Closing`, `Closed`, `DestinationClosed` and `TaskDropped` become
 /// [`ErrorKind::BrokenPipe`](std::io::ErrorKind::BrokenPipe). A wrapped `io::Error` keeps its
 /// [`ErrorKind`](std::io::ErrorKind), and every other `StreamError` becomes
 /// [`ErrorKind::Other`](std::io::ErrorKind::Other).
@@ -195,7 +195,8 @@ impl From<StreamError> for std::io::Error {
         use std::io::ErrorKind;
 
         let kind = match &e {
-            StreamError::Closing
+            StreamError::Canceled
+            | StreamError::Closing
             | StreamError::Closed
             | StreamError::DestinationClosed
             | StreamError::TaskDropped => ErrorKind::BrokenPipe,

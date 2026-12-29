@@ -18,10 +18,11 @@ alphas and `0.1.0`. `"=0.1.0-alpha.12"` holds them back. Breaking changes are ma
   to come back as `Other` with the state's message, so a match on the state after `AsyncRead` or `AsyncWrite`
   failed. An `Other` still keeps only its kind and message.
   As under `send`, such a `StreamError` does not downcast to `io::Error`. Match on the state.
-- An `io::Error` made from `StreamError::Closing`, `Closed`, `DestinationClosed` or `TaskDropped` has the kind
-  `BrokenPipe`, as the errors of `AsyncWrite` do. It used to be `Other`, so under `send` the kind was lost when an
-  `AsyncWrite` error was converted to a `StreamError` and back. `AsyncRead` changes with it: a read of a stream whose
-  task ended early, such as by a panic, fails with `BrokenPipe`.
+- An `io::Error` made from `StreamError::Canceled`, `Closing`, `Closed`, `DestinationClosed` or `TaskDropped` has the
+  kind `BrokenPipe`. It used to be `Other`, so under `send` the kind was lost when an `AsyncWrite` error was converted
+  to a `StreamError` and back. `AsyncRead` changes with it: a read of a stream whose task ended early, such as by a
+  panic, fails with `BrokenPipe`. So does an `AsyncWrite` into a transform whose readable side was dropped, or cancelled
+  without a reason, which used to fail with `Other`.
 
 ### Removed
 
