@@ -355,6 +355,7 @@ mod erroring {
     fn an_error_that_a_close_discards_can_use_the_stream_as_it_drops() {
         thread_local! {
             static WRITER: RefCell<Option<WritableStreamDefaultWriter<u32>>> = const { RefCell::new(None) };
+            static CONTROLLER: RefCell<Option<WritableStreamDefaultController>> = const { RefCell::new(None) };
             static SEEN: Cell<Option<isize>> = const { Cell::new(None) };
         }
 
@@ -369,6 +370,10 @@ mod erroring {
         impl Drop for LooksBack {
             fn drop(&mut self) {
                 let size = WRITER.with_borrow(|writer| writer.as_ref().unwrap().desired_size());
+                // Does nothing, as the stream has closed, but takes the lock of its failures.
+                if let Some(controller) = CONTROLLER.take() {
+                    controller.error(StreamError::Aborted);
+                }
                 SEEN.set(size);
             }
         }
@@ -380,6 +385,7 @@ mod erroring {
             WRITER.set(Some(writer));
             settle().await;
             let controller = probe.controller.lock().unwrap().clone().unwrap();
+            CONTROLLER.set(Some(controller.clone()));
             controller.error(StreamError::other(LooksBack));
             settle().await;
 
