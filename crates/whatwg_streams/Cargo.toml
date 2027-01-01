@@ -58,6 +58,10 @@ name = "compile_tests"
 required-features = ["send"]
 
 [[test]]
+name = "calls_from_user_code"
+required-features = ["send"]
+
+[[test]]
 name = "cancel_that_errors"
 required-features = ["send"]
 
@@ -91,6 +95,10 @@ required-features = ["send"]
 
 [[test]]
 name = "public_surface"
+required-features = ["send"]
+
+[[test]]
+name = "reentrancy"
 required-features = ["send"]
 
 [[test]]
